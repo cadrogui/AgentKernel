@@ -495,11 +495,13 @@ const MAX_MEMO_KEY_BYTES: usize = 64 * 1024;
 pub(crate) struct ClassifyCtx {
     lex_mode: LexMode,
     piped_stdin: bool,
+    piped_base_only: bool,
+    in_exact_only: bool,
     saw_piped_producer: bool,
     input_bytes: usize,
     inherited_redirect_bytes: usize,
-    synthetic_work_bytes: usize,
-    synthetic_work_count: usize,
+    synthetic_work: shell::SyntheticWork,
+    synthetic_exact_work: shell::SyntheticWork,
     redirect_scan_left: usize,
     redirect_scan_exhausted: bool,
     budget: usize,
@@ -535,11 +537,13 @@ impl ClassifyCtx {
         Self {
             lex_mode,
             piped_stdin,
+            piped_base_only: false,
+            in_exact_only: false,
             saw_piped_producer: false,
             input_bytes,
             inherited_redirect_bytes: 0,
-            synthetic_work_bytes: 0,
-            synthetic_work_count: 0,
+            synthetic_work: shell::SyntheticWork::default(),
+            synthetic_exact_work: shell::SyntheticWork::default(),
             redirect_scan_left: shell::redirect_scan_budget(input_bytes),
             redirect_scan_exhausted: false,
             budget,
@@ -555,6 +559,12 @@ impl ClassifyCtx {
         }
     }
 
+    pub(crate) fn new_with_piped_base_only(input_bytes: usize, lex_mode: LexMode) -> Self {
+        let mut ctx = Self::new_with_options(input_bytes, lex_mode, true);
+        ctx.piped_base_only = true;
+        ctx
+    }
+
     #[cfg(test)]
     pub(crate) fn new_without_cache_with_options(
         input_bytes: usize,
@@ -562,6 +572,16 @@ impl ClassifyCtx {
         piped_stdin: bool,
     ) -> Self {
         let mut ctx = Self::new_with_options(input_bytes, lex_mode, piped_stdin);
+        ctx.memo_enabled = false;
+        ctx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_without_cache_with_piped_base_only(
+        input_bytes: usize,
+        lex_mode: LexMode,
+    ) -> Self {
+        let mut ctx = Self::new_with_piped_base_only(input_bytes, lex_mode);
         ctx.memo_enabled = false;
         ctx
     }
@@ -580,6 +600,40 @@ impl ClassifyCtx {
 
     pub(crate) fn is_redirect_scan_exhausted(&self) -> bool {
         self.redirect_scan_exhausted
+    }
+
+    pub(crate) fn exact_work_used(&self) -> bool {
+        self.synthetic_exact_work.is_used()
+    }
+
+    pub(crate) fn is_base_work_limited(&self) -> bool {
+        self.synthetic_work.is_limited()
+    }
+
+    fn piped_eval_mode(&self) -> shell::PipedEvalMode {
+        if !self.piped_stdin {
+            shell::PipedEvalMode::Off
+        } else if self.piped_base_only {
+            shell::PipedEvalMode::BaseOnly
+        } else if self.in_exact_only {
+            shell::PipedEvalMode::ExactOnly
+        } else {
+            shell::PipedEvalMode::Both
+        }
+    }
+
+    pub(crate) fn with_exact_only<R>(
+        &mut self,
+        exact_only: bool,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let prev = self.in_exact_only;
+        if exact_only {
+            self.in_exact_only = true;
+        }
+        let res = f(self);
+        self.in_exact_only = prev;
+        res
     }
 
     pub(crate) fn charge_redirect_scan(&mut self, redirects: &[Redirect]) -> bool {
@@ -675,6 +729,9 @@ impl ClassifyCtx {
     }
 
     fn put_simple(&mut self, words: &[String], value: &C) {
+        if self.in_exact_only {
+            return;
+        }
         #[cfg(test)]
         if !self.memo_enabled {
             return;
@@ -709,6 +766,9 @@ impl ClassifyCtx {
     }
 
     fn put_nested(&mut self, src: &str, value: &C) {
+        if self.in_exact_only {
+            return;
+        }
         #[cfg(test)]
         if !self.memo_enabled {
             return;
@@ -768,15 +828,15 @@ pub(crate) fn classify_text_ctx(command: &str, ctx: &mut ClassifyCtx) -> C {
         return C::new(R3, crate::RiskReason::Unknown, command.trim());
     }
     let mode = ctx.lex_mode();
-    let piped_stdin = ctx.piped_stdin();
+    let piped_mode = ctx.piped_eval_mode();
     let read_input_bytes = ctx.input_bytes;
     let parsed = shell::parse_for_eval(
         command,
         mode,
-        piped_stdin,
+        piped_mode,
         read_input_bytes,
-        &mut ctx.synthetic_work_bytes,
-        &mut ctx.synthetic_work_count,
+        &mut ctx.synthetic_work,
+        &mut ctx.synthetic_exact_work,
     );
     ctx.note_parsed(&parsed);
     if parsed.truncated {
@@ -787,6 +847,27 @@ pub(crate) fn classify_text_ctx(command: &str, ctx: &mut ClassifyCtx) -> C {
     if ctx.is_redirect_scan_exhausted() {
         return C::new(R0, ReadOnly, "");
     }
+    if result.unknown
+        && let Some(hit) = r3_pattern(command, command.trim())
+    {
+        return result.max(hit);
+    }
+    result
+}
+
+/// Evalúa un [`shell::Parsed`] ya armado con el motor del clasificador (solo tests, C2).
+#[cfg(test)]
+pub(crate) fn classify_parsed_for_test(command: &str, parsed: &shell::Parsed) -> C {
+    let mut ctx = ClassifyCtx::new_with_options(command.len(), LexMode::New, true);
+    if parsed.truncated {
+        ctx.exhaust();
+        return C::new(R3, crate::RiskReason::Unknown, command.trim());
+    }
+    let result = classify_parsed_ctx(&parsed.commands, command.trim(), &mut ctx);
+    assert!(
+        !ctx.is_redirect_scan_exhausted(),
+        "classify_parsed_for_test agotó redirect_scan en {command:?}"
+    );
     if result.unknown
         && let Some(hit) = r3_pattern(command, command.trim())
     {
@@ -1090,9 +1171,10 @@ fn classify_base_unwrapped(
                         {
                             return worst.max(C::new(R3, crate::RiskReason::Unknown, original));
                         }
-                        worst = worst
-                            .max(nested(&r.target, &original, ctx))
-                            .max(opaque(&r.target, &original, ctx));
+                        let inner = ctx.with_exact_only(r.exact_only, |ctx| {
+                            nested(&r.target, &original, ctx).max(opaque(&r.target, &original, ctx))
+                        });
+                        worst = worst.max(inner);
                     }
                 }
             }
@@ -2943,7 +3025,8 @@ fn inline_code(
             if r.synthetic && !ctx.charge(r.target.len().saturating_add(SYNTHETIC_EVAL_BASE_COST)) {
                 return worst.max(C::new(R3, crate::RiskReason::Unknown, subject));
             }
-            worst = worst.max(opaque(&r.target, subject, ctx));
+            let inner = ctx.with_exact_only(r.exact_only, |ctx| opaque(&r.target, subject, ctx));
+            worst = worst.max(inner);
         }
         if let Some(hd) = &r.heredoc
             && !hd.body.is_empty()
@@ -3000,7 +3083,8 @@ fn ssh(args: &[&str], redirects: &[Redirect], subject: &str, ctx: &mut ClassifyC
             if r.synthetic && !ctx.charge(r.target.len().saturating_add(SYNTHETIC_EVAL_BASE_COST)) {
                 return worst.max(C::new(R3, crate::RiskReason::Unknown, subject));
             }
-            worst = worst.max(nested(&r.target, subject, ctx).max(C::new(R2, ProdChange, subject)));
+            let inner = ctx.with_exact_only(r.exact_only, |ctx| nested(&r.target, subject, ctx));
+            worst = worst.max(inner.max(C::new(R2, ProdChange, subject)));
         }
         if let Some(hd) = &r.heredoc
             && !hd.body.is_empty()
@@ -3035,15 +3119,15 @@ fn nested_with_redirects(
         return fill_subject(cached, subject);
     }
     let mode = ctx.lex_mode();
-    let piped_stdin = ctx.piped_stdin();
+    let piped_mode = ctx.piped_eval_mode();
     let read_input_bytes = ctx.input_bytes;
     let mut parsed = shell::parse_for_eval(
         src,
         mode,
-        piped_stdin,
+        piped_mode,
         read_input_bytes,
-        &mut ctx.synthetic_work_bytes,
-        &mut ctx.synthetic_work_count,
+        &mut ctx.synthetic_work,
+        &mut ctx.synthetic_exact_work,
     );
     ctx.note_parsed(&parsed);
     if parsed.truncated {
@@ -3066,6 +3150,9 @@ fn nested_with_redirects(
                 redirects: inherited_redirects.to_vec(),
                 terminator: crate::shell::Terminator::End,
                 piped_to_next: false,
+                piped_base: false,
+                group: None,
+                stage: None,
             });
         } else {
             for cmd in &mut parsed.commands {
@@ -3106,9 +3193,10 @@ fn shell_c(args: &[&str], redirects: &[Redirect], subject: &str, ctx: &mut Class
             if r.synthetic && !ctx.charge(r.target.len().saturating_add(SYNTHETIC_EVAL_BASE_COST)) {
                 return worst.max(C::new(R3, crate::RiskReason::Unknown, subject));
             }
-            worst = worst
-                .max(nested(&r.target, subject, ctx))
-                .max(opaque(&r.target, subject, ctx));
+            let inner = ctx.with_exact_only(r.exact_only, |ctx| {
+                nested(&r.target, subject, ctx).max(opaque(&r.target, subject, ctx))
+            });
+            worst = worst.max(inner);
         }
     }
     worst
@@ -4500,10 +4588,33 @@ fn container_command(
             let guess = image.strip_suffix("-cli").unwrap_or(image);
             let mut words = vec![guess];
             words.extend(&command);
-            let guessed = words_of(&words, redirects, ctx);
             // Solo si la imagen nombra un programa conocido (`aws-cli` → `aws`).
-            if !guessed.unknown {
-                worst = worst.max(guessed);
+            // Si hay sintéticos `exact_only`, evaluamos primero como `main` (sin ellos) y después
+            // con ellos bajo `with_exact_only`, para que un `exact_only` desconocido no descarte
+            // un R3 / R2 conocido que `main` ya veía (T-22c-2b-2b r5 C1).
+            if redirects.iter().any(|r| r.exact_only) {
+                let base_redirects: Vec<Redirect> = redirects
+                    .iter()
+                    .filter(|r| !r.exact_only)
+                    .cloned()
+                    .collect();
+                let base_guessed = words_of(&words, &base_redirects, ctx);
+                let base_known = !base_guessed.unknown;
+                if base_known {
+                    worst = worst.max(base_guessed);
+                }
+                if !ctx.is_redirect_scan_exhausted() {
+                    let exact_guessed =
+                        ctx.with_exact_only(true, |ctx| words_of(&words, redirects, ctx));
+                    if base_known || !exact_guessed.unknown {
+                        worst = worst.max(exact_guessed);
+                    }
+                }
+            } else {
+                let guessed = words_of(&words, redirects, ctx);
+                if !guessed.unknown {
+                    worst = worst.max(guessed);
+                }
             }
         }
     }

