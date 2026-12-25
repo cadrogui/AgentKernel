@@ -2,8 +2,10 @@
 //! despachador. Por defecto solo se permiten direcciones públicas; la allowlist de configuración
 //! habilita rangos explícitos.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 
+use ak_net_guard::AddrGuardError;
+pub use ak_net_guard::is_public;
 use ipnet::IpNet;
 use reqwest::Url;
 
@@ -21,6 +23,15 @@ pub enum GuardError {
     Blocked(IpAddr),
     #[error("el host no resolvió a ninguna dirección")]
     NoAddress,
+}
+
+impl From<AddrGuardError> for GuardError {
+    fn from(err: AddrGuardError) -> Self {
+        match err {
+            AddrGuardError::Blocked(ip) => Self::Blocked(ip),
+            AddrGuardError::NoAddress => Self::NoAddress,
+        }
+    }
 }
 
 /// Validación sintáctica: esquema, host presente, sin credenciales ni fragmento.
@@ -68,79 +79,11 @@ pub fn check_destination(raw: &str, allow_http: bool, allow: &[IpNet]) -> Result
 /// Todas las direcciones tienen que estar permitidas: una sola bloqueada rechaza el destino
 /// (un DNS que devuelve una pública y una privada no sirve para esquivar la guarda).
 pub fn check_addrs(addrs: &[SocketAddr], allow: &[IpNet]) -> Result<(), GuardError> {
-    if addrs.is_empty() {
-        return Err(GuardError::NoAddress);
-    }
-    for addr in addrs {
-        check_ip(addr.ip(), allow)?;
-    }
-    Ok(())
+    ak_net_guard::check_addrs(addrs, allow).map_err(Into::into)
 }
 
 pub fn check_ip(ip: IpAddr, allow: &[IpNet]) -> Result<(), GuardError> {
-    if allow.iter().any(|net| net.contains(&ip)) || is_public(ip) {
-        Ok(())
-    } else {
-        Err(GuardError::Blocked(ip))
-    }
-}
-
-/// Dirección enrutable en Internet: fuera de loopback, privadas, link-local (metadata de nube
-/// incluida), CGNAT, documentación, multicast y demás rangos especiales.
-pub fn is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_v4(v4),
-        IpAddr::V6(v6) => is_public_v6(v6),
-    }
-}
-
-fn is_public_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_multicast()
-        || a == 0
-        // CGNAT 100.64.0.0/10
-        || (a == 100 && (64..=127).contains(&b))
-        // 192.0.0.0/24 (IETF) y 192.88.99.0/24 (6to4 relay)
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 192 && b == 88 && c == 99)
-        // Benchmarking 198.18.0.0/15
-        || (a == 198 && (b == 18 || b == 19))
-        // Reservado 240.0.0.0/4
-        || a >= 240)
-}
-
-fn is_public_v6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_public_v4(v4);
-    }
-    let segments = ip.segments();
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_multicast()
-        // SIIT ::ffff:0:a.b.c.d (::ffff:0:0/96)
-        || (segments[..4].iter().all(|s| *s == 0) && segments[4] == 0xffff && segments[5] == 0)
-        // IPv4-compatible (::a.b.c.d, obsoleta)
-        || (segments[..6].iter().all(|s| *s == 0))
-        // ULA fc00::/7 (incluye la metadata fd00:ec2::254)
-        || (segments[0] & 0xfe00) == 0xfc00
-        // Link-local fe80::/10 y site-local fec0::/10
-        || (segments[0] & 0xffc0) == 0xfe80
-        || (segments[0] & 0xffc0) == 0xfec0
-        // NAT64 64:ff9b::/96 y 64:ff9b:1::/48
-        || (segments[0] == 0x64 && segments[1] == 0xff9b)
-        // Discard 100::/64
-        || (segments[0] == 0x100 && segments[1..4].iter().all(|s| *s == 0))
-        // 2001::/23 (Teredo, ORCHID, benchmarking...) y documentación 2001:db8::/32
-        || (segments[0] == 0x2001 && segments[1] < 0x200)
-        || (segments[0] == 0x2001 && segments[1] == 0xdb8)
-        // 6to4 2002::/16: embebe una IPv4 arbitraria
-        || segments[0] == 0x2002)
+    ak_net_guard::check_ip(ip, allow).map_err(Into::into)
 }
 
 #[cfg(test)]

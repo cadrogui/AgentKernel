@@ -21,6 +21,7 @@ ak-notify = { path = "crates/notify" }
 ak-ingress = { path = "crates/ingress" }
 ak-drivers = { path = "crates/drivers" }
 ak-ledger = { path = "crates/ledger" }
+ak-net-guard = { path = "crates/net-guard" }
 ak-policy = { path = "crates/policy" }
 ak-rules = { path = "crates/rules" }
 ak-scheduler = { path = "crates/scheduler" }
