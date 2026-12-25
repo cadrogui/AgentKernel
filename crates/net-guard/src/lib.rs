@@ -83,27 +83,22 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
         return is_public_v4(v4);
     }
     let segments = ip.segments();
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_multicast()
-        // SIIT ::ffff:0:a.b.c.d (::ffff:0:0/96)
-        || (segments[..4].iter().all(|s| *s == 0) && segments[4] == 0xffff && segments[5] == 0)
-        // IPv4-compatible (::a.b.c.d, obsoleta)
-        || (segments[..6].iter().all(|s| *s == 0))
-        // ULA fc00::/7 (incluye la metadata fd00:ec2::254)
-        || (segments[0] & 0xfe00) == 0xfc00
-        // Link-local fe80::/10 y site-local fec0::/10
-        || (segments[0] & 0xffc0) == 0xfe80
-        || (segments[0] & 0xffc0) == 0xfec0
-        // NAT64 64:ff9b::/96 y 64:ff9b:1::/48
-        || (segments[0] == 0x64 && segments[1] == 0xff9b)
-        // Discard 100::/64
-        || (segments[0] == 0x100 && segments[1..4].iter().all(|s| *s == 0))
-        // 2001::/23 (Teredo, ORCHID, benchmarking...) y documentación 2001:db8::/32
-        || (segments[0] == 0x2001 && segments[1] < 0x200)
-        || (segments[0] == 0x2001 && segments[1] == 0xdb8)
-        // 6to4 2002::/16: embebe una IPv4 arbitraria
-        || segments[0] == 0x2002)
+    // Solo se aceptan direcciones Global Unicast (2000::/3, RFC 4291 §2.4).
+    // Esto rechaza automáticamente ::, ::1, multicast (ff00::/8), ULA (fc00::/7),
+    // link-local (fe80::/10), site-local (fec0::/10), NAT64 (64:ff9b::/96 y /48),
+    // discard (100::/64), SIIT (::ffff:0:0/96), IPv4-compatible (::/96),
+    // SRv6 interno (5f00::/16, RFC 9602) y espacio IETF no asignado.
+    if (segments[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    !(
+        // 2001::/23 (Teredo, ORCHID, benchmarking...) y documentación 2001:db8::/32 (RFC 3849)
+        (segments[0] == 0x2001 && (segments[1] < 0x200 || segments[1] == 0xdb8))
+            // 6to4 2002::/16: embebe una IPv4 arbitraria
+            || segments[0] == 0x2002
+            // Documentación 3fff::/20 (RFC 9637)
+            || (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0)
+    )
 }
 
 #[cfg(test)]
@@ -146,6 +141,12 @@ mod tests {
             "2001:db8::1",
             "2002:7f00:1::1",
             "2001::1",
+            "3fff::1",
+            "3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "5f00::1",
+            "0200::1",
+            "1fff:ffff::1",
+            "4000::1",
         ] {
             assert!(!is_public(ip(blocked)), "{blocked} debía bloquearse");
             assert_eq!(
@@ -157,7 +158,9 @@ mod tests {
             "1.1.1.1",
             "8.8.8.8",
             "93.184.216.34",
+            "2000::1",
             "2606:4700::1111",
+            "3fff:1000::1",
             "::ffff:1.1.1.1",
         ] {
             assert!(is_public(ip(public)), "{public} es pública");
