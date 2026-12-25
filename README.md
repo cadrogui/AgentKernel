@@ -13,7 +13,7 @@ La idea en una línea: un sistema operativo con compilador JIT. El LLM es el int
 ## Estructura
 
 - `crates/`: todo el código Rust (plano de control y de ejecución). Workspace Cargo con 24 crates (`ak-<nombre>`, incluido `ak-telemetry`); la mayoría todavía son esqueletos.
-- `scripts/`: `lint-arch.sh` (guarda del invariante 1) y su prueba negativa; `sandbox-build.sh`, `sandbox-build-args.sh` y `sandbox-verify.sh` (imagen del sandbox).
+- `scripts/`: `lint-arch.sh` (guarda del invariante 1) y su prueba negativa; `sandbox-build.sh`, `sandbox-build-args.sh` y `sandbox-verify.sh` (imagen del sandbox); `sandbox-net.sh` y `egress-verify.sh` (red interna y verificación hermética del proxy de egress).
 - `.githooks/`: pre-commit con fmt y clippy (`just install-hooks`).
 - `.github/`: CI (`workflows/ci.yml`) y `CODEOWNERS`.
 - `python/`: solo el adaptador de Teams y, si hace falta, el arnés del Agent SDK.
@@ -171,6 +171,7 @@ Con `AK_SANDBOX=docker` cada corrida es un contenedor `ak-run-<run_id>` de la im
 - `just demo-docker`: el demo con cada corrida en su contenedor (claude FALSO, sin red).
 - `just test-sandbox`: tests con Docker real (contenedor, OOM, timeout, red, proxy, reconciliador con 5 workers muertos).
 - `just sandbox-net [up|down] [red]`: red interna `ak-sandbox` y proxy `ak-sandbox-egress` (tinyproxy, `infra/egress/allowlist`). Usarla con `AK_SANDBOX_NETWORK=ak-sandbox AK_SANDBOX_PROXY=http://ak-sandbox-egress:3128`.
+- `just egress-verify [--egress-dir <dir>] [--strict]`: verifica herméticamente sin salir a Internet qué permite y qué bloquea `infra/egress/`.
 
 ## Adaptador de Slack (E7-S1, E7-S3, ADR-0027)
 

@@ -17,6 +17,16 @@ proxy="${net}-egress"
 out="${net}-out"
 image="${AK_EGRESS_IMAGE:-ak-egress:dev}"
 
+start_proxy() {
+    docker run -d --name "$proxy" --network "$out" \
+        --label ak.sandbox-net="$net" \
+        --cap-drop ALL --security-opt no-new-privileges \
+        --memory 128m --pids-limit 64 --restart unless-stopped \
+        --log-opt max-size=10m --log-opt max-file=3 \
+        "$image" >/dev/null
+    docker network connect "$net" "$proxy"
+}
+
 case "$action" in
     up)
         docker network inspect "$net" >/dev/null 2>&1 \
@@ -24,12 +34,31 @@ case "$action" in
         docker network inspect "$out" >/dev/null 2>&1 \
             || docker network create --label ak.sandbox-net="$net" "$out" >/dev/null
         if ! docker container inspect "$proxy" >/dev/null 2>&1; then
-            docker run -d --name "$proxy" --network "$out" \
-                --label ak.sandbox-net="$net" \
-                --cap-drop ALL --security-opt no-new-privileges \
-                --memory 128m --pids-limit 64 --restart unless-stopped \
-                "$image" >/dev/null
-            docker network connect "$net" "$proxy"
+            start_proxy
+        else
+            expected_image_id="$(docker image inspect -f '{{.Id}}' "$image")"
+            current_image_id="$(docker container inspect -f '{{.Image}}' "$proxy")"
+            if [ "$current_image_id" != "$expected_image_id" ]; then
+                others=""
+                while IFS= read -r cname; do
+                    [ -n "$cname" ] || continue
+                    if [ "$cname" != "$proxy" ]; then
+                        if [ -z "$others" ]; then
+                            others="$cname"
+                        else
+                            others="${others}, ${cname}"
+                        fi
+                    fi
+                done <<EOF
+$(docker network inspect -f '{{range .Containers}}{{println .Name}}{{end}}' "$net")
+EOF
+                if [ -n "$others" ]; then
+                    echo "error: el proxy ${proxy} usa una imagen distinta a ${image}, pero hay otros contenedores en la red ${net} (${others}); no se recrea mientras haya una corrida activa" >&2
+                    exit 1
+                fi
+                docker rm -f "$proxy" >/dev/null
+                start_proxy
+            fi
         fi
         echo "red $net lista; proxy http://$proxy:3128"
         ;;

@@ -7,6 +7,7 @@ image="${AK_SANDBOX_IMAGE:-ak-sandbox:dev}"
 cli_bin="${AK_CLAUDE_BIN:-/usr/local/bin/claude}"
 network="${AK_SANDBOX_NETWORK:-ak-sandbox}"
 proxy="${network}-egress"
+egress_image="${AK_EGRESS_IMAGE:-ak-egress:dev}"
 roles_dir="${AK_ROLES_DIR:-roles}"
 prices_file="${AK_PRICES_FILE:-policies/prices.toml}"
 token_file="${AK_CLAUDE_TOKEN_FILE:-$HOME/.config/agentkernel/claude.env}"
@@ -96,7 +97,15 @@ if [ "$docker_ok" -eq 1 ]; then
     proxy_running=""
     if proxy_running="$(docker container inspect -f '{{.State.Running}}' "$proxy" 2>/dev/null)" \
         && [ "$proxy_running" = "true" ]; then
-        ok "proxy de egress ${proxy} corriendo"
+        expected_egress_id="$(docker image inspect -f '{{.Id}}' "$egress_image" 2>/dev/null || true)"
+        proxy_image_id="$(docker container inspect -f '{{.Image}}' "$proxy" 2>/dev/null || true)"
+        if [ -z "$expected_egress_id" ]; then
+            missing "imagen Docker ${egress_image} (corre 'just egress-build' y 'just sandbox-net up')"
+        elif [ "$proxy_image_id" != "$expected_egress_id" ]; then
+            missing "proxy de egress ${proxy} usa una imagen distinta a ${egress_image} (corre 'just sandbox-net up')"
+        else
+            ok "proxy de egress ${proxy} corriendo con la imagen actual (${egress_image})"
+        fi
     else
         missing "proxy de egress ${proxy} corriendo (corre 'just sandbox-net up')"
     fi
