@@ -3,6 +3,10 @@
 # (T-02 / RH-01). Compatible con bash 3.2 (macOS). Solo lectura: nunca lee ni imprime el token.
 set -euo pipefail
 
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=scripts/egress-image-fingerprint.sh
+source "${script_dir}/egress-image-fingerprint.sh"
+
 image="${AK_SANDBOX_IMAGE:-ak-sandbox:dev}"
 cli_bin="${AK_CLAUDE_BIN:-/usr/local/bin/claude}"
 network="${AK_SANDBOX_NETWORK:-ak-sandbox}"
@@ -28,6 +32,26 @@ missing() {
     failed=1
 }
 
+check_egress_proxy() {
+    local proxy_running="" cmp_rc=0 cmp_detail=""
+    if proxy_running="$(docker container inspect -f '{{.State.Running}}' "$proxy" 2>/dev/null)" \
+        && [ "$proxy_running" = "true" ]; then
+        cmp_detail="$(egress_proxy_compare "$proxy" "$egress_image")" || cmp_rc=$?
+        if [ "$cmp_rc" -eq 0 ]; then
+            ok "proxy de egress ${proxy} corriendo con la imagen actual (${egress_image})"
+        elif [ "$cmp_rc" -eq 2 ]; then
+            missing "no se pudo calcular la huella de la imagen esperada ${egress_image} (${cmp_detail}; se trata como distinta; corre 'just egress-build' y 'just sandbox-net up')"
+        elif [ "$cmp_rc" -eq 3 ]; then
+            missing "no se pudo calcular la huella de la imagen del contenedor ${proxy} (${cmp_detail}; se trata como distinta; corre 'just sandbox-net up')"
+        else
+            missing "proxy de egress ${proxy} usa una imagen distinta a ${egress_image} (corre 'just sandbox-net up')"
+        fi
+    else
+        missing "proxy de egress ${proxy} corriendo (corre 'just sandbox-net up')"
+    fi
+}
+
+main() {
 # 1. Docker responde y existe la imagen del sandbox.
 docker_ok=0
 if docker info >/dev/null 2>&1; then
@@ -94,21 +118,7 @@ if [ "$docker_ok" -eq 1 ]; then
         missing "red Docker ${network} (corre 'just sandbox-net up')"
     fi
 
-    proxy_running=""
-    if proxy_running="$(docker container inspect -f '{{.State.Running}}' "$proxy" 2>/dev/null)" \
-        && [ "$proxy_running" = "true" ]; then
-        expected_egress_id="$(docker image inspect -f '{{.Id}}' "$egress_image" 2>/dev/null || true)"
-        proxy_image_id="$(docker container inspect -f '{{.Image}}' "$proxy" 2>/dev/null || true)"
-        if [ -z "$expected_egress_id" ]; then
-            missing "imagen Docker ${egress_image} (corre 'just egress-build' y 'just sandbox-net up')"
-        elif [ "$proxy_image_id" != "$expected_egress_id" ]; then
-            missing "proxy de egress ${proxy} usa una imagen distinta a ${egress_image} (corre 'just sandbox-net up')"
-        else
-            ok "proxy de egress ${proxy} corriendo con la imagen actual (${egress_image})"
-        fi
-    else
-        missing "proxy de egress ${proxy} corriendo (corre 'just sandbox-net up')"
-    fi
+    check_egress_proxy
 else
     missing "red Docker ${network} (docker no responde)"
     missing "proxy de egress ${proxy} corriendo (docker no responde)"
@@ -358,3 +368,8 @@ else
 fi
 
 exit "$failed"
+}
+
+if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
+    main "$@"
+fi

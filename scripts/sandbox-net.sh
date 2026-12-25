@@ -11,6 +11,10 @@
 # (`just egress-build`).
 set -euo pipefail
 
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=scripts/egress-image-fingerprint.sh
+source "${script_dir}/egress-image-fingerprint.sh"
+
 action="${1:?uso: $0 up|down [red]}"
 net="${2:-ak-sandbox}"
 proxy="${net}-egress"
@@ -36,9 +40,21 @@ case "$action" in
         if ! docker container inspect "$proxy" >/dev/null 2>&1; then
             start_proxy
         else
-            expected_image_id="$(docker image inspect -f '{{.Id}}' "$image")"
-            current_image_id="$(docker container inspect -f '{{.Image}}' "$proxy")"
-            if [ "$current_image_id" != "$expected_image_id" ]; then
+            cmp_rc=0
+            cmp_detail=""
+            cmp_detail="$(egress_proxy_compare "$proxy" "$image")" || cmp_rc=$?
+            if [ "$cmp_rc" -ne 0 ]; then
+                case "$cmp_rc" in
+                    2)
+                        reason="no se pudo calcular la huella de la imagen esperada ${image} (${cmp_detail}); se trata como distinta"
+                        ;;
+                    3)
+                        reason="no se pudo calcular la huella de la imagen del contenedor ${proxy} (${cmp_detail}); se trata como distinta"
+                        ;;
+                    *)
+                        reason="el proxy ${proxy} usa una configuración distinta a ${image}"
+                        ;;
+                esac
                 others=""
                 while IFS= read -r cname; do
                     [ -n "$cname" ] || continue
@@ -53,8 +69,15 @@ case "$action" in
 $(docker network inspect -f '{{range .Containers}}{{println .Name}}{{end}}' "$net")
 EOF
                 if [ -n "$others" ]; then
-                    echo "error: el proxy ${proxy} usa una imagen distinta a ${image}, pero hay otros contenedores en la red ${net} (${others}); no se recrea mientras haya una corrida activa" >&2
+                    echo "error: ${reason}, pero hay otros contenedores en la red ${net} (${others}); no se recrea mientras haya una corrida activa" >&2
                     exit 1
+                fi
+                if [ "$cmp_rc" -eq 2 ]; then
+                    echo "error: ${reason}; no se recrea ${proxy} porque la imagen esperada no es válida" >&2
+                    exit 1
+                fi
+                if [ "$cmp_rc" -eq 3 ]; then
+                    echo "aviso: ${reason}; recreando ${proxy} con ${image}" >&2
                 fi
                 docker rm -f "$proxy" >/dev/null
                 start_proxy
