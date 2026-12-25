@@ -12,6 +12,31 @@ const FILE_TOKEN_SENTINEL: &str = "AK_FAKE_FILE_TOKEN_SENTINEL_7744";
 const OPERATOR_PASS_SENTINEL: &str = "AK_FAKE_OPERATOR_PASS_5588";
 const DEFAULT_OPERATOR_URL: &str =
     "postgres://agentkernel_op:AK_FAKE_OPERATOR_PASS_5588@127.0.0.1:5433/agentkernel";
+// Huellas sintéticas con el formato exacto de dos líneas que valida `egress_validate_fingerprint_output`.
+const EGRESS_FP_CURRENT: &str = "\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  /etc/tinyproxy/tinyproxy.conf\n\
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  /etc/tinyproxy/allowlist";
+const EGRESS_FP_STALE: &str = "\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  /etc/tinyproxy/tinyproxy.conf\n\
+cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  /etc/tinyproxy/allowlist";
+
+#[derive(Clone, Copy)]
+enum EgressImageFingerprint {
+    /// `docker image inspect` y `docker run` devuelven la huella válida indicada.
+    Valid(&'static str),
+    /// `docker image inspect` falla (imagen de egress ausente).
+    MissingImage,
+}
+
+#[derive(Clone, Copy)]
+enum EgressContainerFingerprint {
+    /// `docker exec` devuelve las dos líneas `sha256sum` indicadas.
+    Valid(&'static str),
+    /// `docker exec` falla con código distinto de 0.
+    ExecError,
+    /// `docker exec` sale 0 pero devuelve una salida que no cumple el formato esperado.
+    MalformedOutput,
+}
 
 enum TokenFileLocation {
     OutsideRepo,
@@ -43,6 +68,8 @@ struct PreflightFixture {
     docker_suid_dumpable_ok: bool,
     docker_network_ok: bool,
     docker_proxy_running: bool,
+    docker_egress_image: EgressImageFingerprint,
+    docker_egress_container: EgressContainerFingerprint,
     real_role_exists: bool,
     keychain_ok: bool,
     token_file: Option<TokenFileFixture>,
@@ -62,6 +89,8 @@ impl Default for PreflightFixture {
             docker_suid_dumpable_ok: true,
             docker_network_ok: true,
             docker_proxy_running: true,
+            docker_egress_image: EgressImageFingerprint::Valid(EGRESS_FP_CURRENT),
+            docker_egress_container: EgressContainerFingerprint::Valid(EGRESS_FP_CURRENT),
             real_role_exists: true,
             keychain_ok: true,
             token_file: None,
@@ -155,13 +184,35 @@ fn run_preflight(fixture: &PreflightFixture) -> RunResult {
         fs::write(work_dir.join("policies/prices.toml"), "# precios\n").expect("prices.toml");
     }
 
+    let (egress_image_rc, egress_image_fp) = match fixture.docker_egress_image {
+        EgressImageFingerprint::Valid(fp) => (0, fp),
+        EgressImageFingerprint::MissingImage => (1, ""),
+    };
+    let (egress_container_rc, egress_container_out) = match fixture.docker_egress_container {
+        EgressContainerFingerprint::Valid(fp) => (0, fp),
+        EgressContainerFingerprint::ExecError => (1, ""),
+        EgressContainerFingerprint::MalformedOutput => (0, "salida inesperada sin hashes"),
+    };
+
     let docker_script = format!(
         "#!/usr/bin/env bash\n\
          case \"$1\" in\n\
            info) exit {info_rc} ;;\n\
-           image) exit {image_rc} ;;\n\
+           image)\n\
+             if [ \"${{2:-}}\" = \"inspect\" ] && [ \"${{3:-}}\" = \"ak-egress:dev\" ]; then\n\
+               exit {egress_image_rc}\n\
+             fi\n\
+             exit {image_rc} ;;\n\
            run)\n\
              printf '%s\\n' \"$@\" >> '{run_log}'\n\
+             case \"$*\" in\n\
+               *--entrypoint*/bin/sh*ak-egress:dev*sha256sum*)\n\
+                 if [ {egress_image_rc} -eq 0 ]; then\n\
+                   printf '%s\\n' '{egress_image_fp}'\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 1 ;;\n\
+             esac\n\
              if [ {perms_ok} -eq 1 ]; then\n\
                printf 'PERMS=OK\\n'\n\
              else\n\
@@ -173,6 +224,16 @@ fn run_preflight(fixture: &PreflightFixture) -> RunResult {
                printf 'SUID=FAIL:fs.suid_dumpable=1 (esperado 0)\\n'\n\
              fi\n\
              exit 0 ;;\n\
+           exec)\n\
+             case \"$*\" in\n\
+               */bin/sh*sha256sum*)\n\
+                 if [ {egress_container_rc} -eq 0 ]; then\n\
+                   printf '%s\\n' '{egress_container_out}'\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 1 ;;\n\
+               *) exit 1 ;;\n\
+             esac ;;\n\
            network) exit {net_rc} ;;\n\
            container)\n\
              if [ {proxy_running} -eq 1 ]; then\n\
@@ -186,6 +247,10 @@ fn run_preflight(fixture: &PreflightFixture) -> RunResult {
          esac\n",
         info_rc = if fixture.docker_info_ok { 0 } else { 1 },
         image_rc = if fixture.docker_image_ok { 0 } else { 1 },
+        egress_image_rc = egress_image_rc,
+        egress_image_fp = egress_image_fp,
+        egress_container_rc = egress_container_rc,
+        egress_container_out = egress_container_out,
         run_log = docker_run_log.display(),
         perms_ok = if fixture.docker_cli_perms_ok { 1 } else { 0 },
         suid_ok = if fixture.docker_suid_dumpable_ok {
@@ -257,6 +322,7 @@ fn run_preflight(fixture: &PreflightFixture) -> RunResult {
         .env_remove("AK_SANDBOX_IMAGE")
         .env_remove("AK_CLAUDE_BIN")
         .env_remove("AK_SANDBOX_NETWORK")
+        .env_remove("AK_EGRESS_IMAGE")
         .env_remove("AK_ROLES_DIR")
         .env_remove("AK_PRICES_FILE")
         .env_remove("AK_OPERATOR_DATABASE_URL");
@@ -451,6 +517,110 @@ fn stopped_egress_proxy_exits_one() {
             .contains("falta: proxy de egress ak-sandbox-egress"),
         "{}",
         result.stdout()
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn egress_proxy_matching_fingerprint_reports_current_image() {
+    let result = run_preflight(&PreflightFixture::default());
+    assert!(
+        result.output.status.success(),
+        "esperaba salida 0 con huellas iguales, salió {:?}:\n{}",
+        result.output.status.code(),
+        result.combined()
+    );
+    let out = result.stdout();
+    assert!(
+        out.contains(
+            "ok: proxy de egress ak-sandbox-egress corriendo con la imagen actual (ak-egress:dev)"
+        ),
+        "esperaba confirmación de imagen actual del proxy de egress:\n{out}"
+    );
+    assert!(!out.contains("falta:"), "{out}");
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn egress_proxy_with_different_config_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        docker_egress_container: EgressContainerFingerprint::Valid(EGRESS_FP_STALE),
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    let out = result.stdout();
+    assert!(
+        out.contains(
+            "falta: proxy de egress ak-sandbox-egress usa una imagen distinta a ak-egress:dev"
+        ) && out.contains("just sandbox-net up"),
+        "esperaba falla por configuración distinta del proxy con instrucción de remediación:\n{out}"
+    );
+    assert!(
+        !out.contains("ok: proxy de egress"),
+        "no debe reportar ok cuando las huellas difieren:\n{out}"
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn missing_egress_image_fingerprint_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        docker_egress_image: EgressImageFingerprint::MissingImage,
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    let out = result.stdout();
+    assert!(
+        out.contains("falta: no se pudo calcular la huella de la imagen esperada ak-egress:dev")
+            && out.contains("just egress-build")
+            && out.contains("just sandbox-net up"),
+        "esperaba falla por huella de imagen esperada no calculable:\n{out}"
+    );
+    assert!(
+        !out.contains("ok: proxy de egress"),
+        "no debe reportar ok cuando falta la imagen esperada:\n{out}"
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn unreadable_egress_container_fingerprint_on_exec_error_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        docker_egress_container: EgressContainerFingerprint::ExecError,
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    let out = result.stdout();
+    assert!(
+        out.contains(
+            "falta: no se pudo calcular la huella de la imagen del contenedor ak-sandbox-egress"
+        ) && out.contains("just sandbox-net up"),
+        "esperaba falla por huella del contenedor no calculable tras error de docker exec:\n{out}"
+    );
+    assert!(
+        !out.contains("ok: proxy de egress"),
+        "no debe reportar ok cuando falla docker exec:\n{out}"
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn unreadable_egress_container_fingerprint_on_malformed_output_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        docker_egress_container: EgressContainerFingerprint::MalformedOutput,
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    let out = result.stdout();
+    assert!(
+        out.contains(
+            "falta: no se pudo calcular la huella de la imagen del contenedor ak-sandbox-egress"
+        ) && out.contains("just sandbox-net up"),
+        "esperaba falla por salida malformada de huella del contenedor:\n{out}"
+    );
+    assert!(
+        !out.contains("ok: proxy de egress"),
+        "no debe reportar ok cuando la salida del contenedor no son las dos líneas sha256sum:\n{out}"
     );
     assert_no_token_read(&result);
 }
