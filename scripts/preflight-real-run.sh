@@ -3,10 +3,15 @@
 # (T-02 / RH-01). Compatible con bash 3.2 (macOS). Solo lectura: nunca lee ni imprime el token.
 set -euo pipefail
 
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=scripts/egress-image-fingerprint.sh
+source "${script_dir}/egress-image-fingerprint.sh"
+
 image="${AK_SANDBOX_IMAGE:-ak-sandbox:dev}"
 cli_bin="${AK_CLAUDE_BIN:-/usr/local/bin/claude}"
 network="${AK_SANDBOX_NETWORK:-ak-sandbox}"
 proxy="${network}-egress"
+egress_image="${AK_EGRESS_IMAGE:-ak-egress:dev}"
 roles_dir="${AK_ROLES_DIR:-roles}"
 prices_file="${AK_PRICES_FILE:-policies/prices.toml}"
 token_file="${AK_CLAUDE_TOKEN_FILE:-$HOME/.config/agentkernel/claude.env}"
@@ -27,6 +32,26 @@ missing() {
     failed=1
 }
 
+check_egress_proxy() {
+    local proxy_running="" cmp_rc=0 cmp_detail=""
+    if proxy_running="$(docker container inspect -f '{{.State.Running}}' "$proxy" 2>/dev/null)" \
+        && [ "$proxy_running" = "true" ]; then
+        cmp_detail="$(egress_proxy_compare "$proxy" "$egress_image")" || cmp_rc=$?
+        if [ "$cmp_rc" -eq 0 ]; then
+            ok "proxy de egress ${proxy} corriendo con la imagen actual (${egress_image})"
+        elif [ "$cmp_rc" -eq 2 ]; then
+            missing "no se pudo calcular la huella de la imagen esperada ${egress_image} (${cmp_detail}; se trata como distinta; corre 'just egress-build' y 'just sandbox-net up')"
+        elif [ "$cmp_rc" -eq 3 ]; then
+            missing "no se pudo calcular la huella de la imagen del contenedor ${proxy} (${cmp_detail}; se trata como distinta; corre 'just sandbox-net up')"
+        else
+            missing "proxy de egress ${proxy} usa una imagen distinta a ${egress_image} (corre 'just sandbox-net up')"
+        fi
+    else
+        missing "proxy de egress ${proxy} corriendo (corre 'just sandbox-net up')"
+    fi
+}
+
+main() {
 # 1. Docker responde y existe la imagen del sandbox.
 docker_ok=0
 if docker info >/dev/null 2>&1; then
@@ -93,13 +118,7 @@ if [ "$docker_ok" -eq 1 ]; then
         missing "red Docker ${network} (corre 'just sandbox-net up')"
     fi
 
-    proxy_running=""
-    if proxy_running="$(docker container inspect -f '{{.State.Running}}' "$proxy" 2>/dev/null)" \
-        && [ "$proxy_running" = "true" ]; then
-        ok "proxy de egress ${proxy} corriendo"
-    else
-        missing "proxy de egress ${proxy} corriendo (corre 'just sandbox-net up')"
-    fi
+    check_egress_proxy
 else
     missing "red Docker ${network} (docker no responde)"
     missing "proxy de egress ${proxy} corriendo (docker no responde)"
@@ -349,3 +368,8 @@ else
 fi
 
 exit "$failed"
+}
+
+if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
+    main "$@"
+fi
