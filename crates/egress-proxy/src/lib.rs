@@ -15,8 +15,11 @@ pub mod tls;
 
 pub use config::{
     Allowlist, ConfigError, ENV_ALLOW_CIDRS, ENV_ALLOWLIST_FILE, ENV_CLIENT_CIDR, ENV_LISTEN_ADDR,
-    ProxyConfig, ProxyLimits,
+    ENV_LISTEN_PORT, ProxyConfig, ProxyLimits, discover_local_ip_in_cidr,
 };
 pub use log::{ConnectionLog, LogSink, StartupLog, StdoutLogSink, sanitize_host};
-pub use proxy::{ProxyError, SystemConnector, UpstreamConnector, serve, serve_on};
+pub use proxy::{
+    DEFAULT_MAX_DNS_CONCURRENCY, DnsBusyError, ProxyError, SystemConnector, UpstreamConnector,
+    serve, serve_on,
+};
 pub use tls::{ClientHelloInfo, ClientHelloReader, FeedStatus, TlsHelloError, parse_client_hello};

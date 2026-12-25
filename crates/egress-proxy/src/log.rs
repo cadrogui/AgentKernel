@@ -54,6 +54,9 @@ pub struct ConnectionLog {
     pub bytes_tx: u64,
     pub bytes_rx: u64,
     pub duration_ms: u64,
+    /// Cantidad de rechazos omitidos por el freno de registro antes de emitir esta línea.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suppressed: Option<u64>,
 }
 
 /// Emite el registro de arranque. Si `allow_cidrs` no está vacía, incluye advertencia explícita.
@@ -94,6 +97,32 @@ pub fn emit_connection(
     bytes_rx: u64,
     duration_ms: u64,
 ) {
+    emit_connection_with_suppressed(
+        sink,
+        src,
+        host,
+        port,
+        outcome,
+        bytes_tx,
+        bytes_rx,
+        duration_ms,
+        None,
+    );
+}
+
+/// Emite el registro de cierre de conexión incluyendo opcionalmente el conteo de eventos omitidos.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_connection_with_suppressed(
+    sink: &dyn LogSink,
+    src: SocketAddr,
+    host: Option<&str>,
+    port: Option<u16>,
+    outcome: &'static str,
+    bytes_tx: u64,
+    bytes_rx: u64,
+    duration_ms: u64,
+    suppressed: Option<u64>,
+) {
     let entry = ConnectionLog {
         ts: now_rfc3339(),
         event: "connection",
@@ -104,6 +133,7 @@ pub fn emit_connection(
         bytes_tx,
         bytes_rx,
         duration_ms,
+        suppressed: suppressed.filter(|&n| n > 0),
     };
     if let Ok(line) = serde_json::to_string(&entry) {
         sink.emit_line(&line);
@@ -111,14 +141,15 @@ pub fn emit_connection(
 }
 
 /// Sanea y acota el nombre pedido por el cliente antes de escribirlo al log:
-/// reemplaza caracteres de control y no-ASCII imprimibles por `?` y trunca a 253 bytes.
+/// deja pasar solo caracteres propios de un nombre de host o IP literal (`[A-Za-z0-9.:\-\[\]]`),
+/// reemplaza el resto por `?` y trunca a 253 bytes.
 pub fn sanitize_host(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(MAX_LOGGED_HOST_LEN));
     for ch in raw.chars() {
         if out.len() >= MAX_LOGGED_HOST_LEN {
             break;
         }
-        if ch.is_ascii() && (0x21..=0x7e).contains(&(ch as u32)) {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | ':' | '-' | '[' | ']') {
             out.push(ch);
         } else {
             out.push('?');

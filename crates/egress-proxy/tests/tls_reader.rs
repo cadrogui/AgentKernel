@@ -70,16 +70,62 @@ fn valid_client_hello_split_across_two_tls_records() {
 
 #[test]
 fn rejects_client_hello_larger_than_32_kib() {
-    // 32 KiB + relleno en 3 registros TLS válidos (cada uno <= 16384 B).
+    // 32 KiB + relleno en 3 registros TLS válidos (cada uno <= 16384 B), sin repetir tipos de extensión.
     let builder = ClientHelloBuilder::default()
         .with_sni("permitido.example")
-        .with_extension(0x0015, vec![0u8; 16_000])
-        .with_extension(0x0015, vec![0u8; 17_000]);
+        .with_extension(0x0015, vec![0u8; 33_000]);
     let records = builder.build_records(16_384);
     assert_eq!(
         parse_client_hello(&records, DEFAULT_CLIENT_HELLO_MAX_BYTES),
         Err(TlsHelloError::TooLarge)
     );
+}
+
+#[test]
+fn rejects_client_hello_legacy_version_out_of_range() {
+    for valid_ver in [0x0301u16, 0x0302, 0x0303] {
+        let mut b = ClientHelloBuilder::default().with_sni("permitido.example");
+        b.client_version = valid_ver;
+        let rec = b.build_single_record();
+        assert_eq!(
+            parse_client_hello(&rec, DEFAULT_CLIENT_HELLO_MAX_BYTES)
+                .unwrap()
+                .sni,
+            "permitido.example"
+        );
+    }
+
+    for bad_ver in [0x0300u16, 0x0000, 0x0304, 0xffff] {
+        let mut b = ClientHelloBuilder::default().with_sni("permitido.example");
+        b.client_version = bad_ver;
+        let rec = b.build_single_record();
+        assert_eq!(
+            parse_client_hello(&rec, DEFAULT_CLIENT_HELLO_MAX_BYTES),
+            Err(TlsHelloError::InvalidClientVersion(bad_ver)),
+            "legacy_version 0x{bad_ver:04x} debía rechazarse"
+        );
+    }
+}
+
+#[test]
+fn rejects_any_duplicate_extension_type() {
+    for ext_type in [0x0010u16, 0x0015, 0x002b, 0x0029, 0x9999] {
+        let data = if ext_type == 0x0010 {
+            encode_alpn_extension(&[b"h2"])
+        } else {
+            vec![0x01, 0x02]
+        };
+        let rec = ClientHelloBuilder::default()
+            .with_sni("permitido.example")
+            .with_extension(ext_type, data.clone())
+            .with_extension(ext_type, data)
+            .build_single_record();
+        assert_eq!(
+            parse_client_hello(&rec, DEFAULT_CLIENT_HELLO_MAX_BYTES),
+            Err(TlsHelloError::DuplicateExtension(ext_type)),
+            "extensión duplicada 0x{ext_type:04x} debía rechazarse"
+        );
+    }
 }
 
 #[test]

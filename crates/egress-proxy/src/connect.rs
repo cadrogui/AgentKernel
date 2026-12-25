@@ -78,20 +78,20 @@ pub fn parse_connect_request(
 
     let (raw_host, raw_port) = split_authority(target).ok_or_else(|| ConnectRejection {
         outcome: "denied_host",
-        requested_host: Some(target.to_owned()),
+        requested_host: Some(extract_raw_host(target)),
         requested_port: None,
     })?;
 
     let port: u16 = if raw_port.bytes().all(|b| b.is_ascii_digit()) {
         raw_port.parse().map_err(|_| ConnectRejection {
             outcome: "denied_port",
-            requested_host: Some(raw_host.to_owned()),
+            requested_host: Some(extract_raw_host(target)),
             requested_port: None,
         })?
     } else {
         return Err(ConnectRejection {
             outcome: "denied_port",
-            requested_host: Some(raw_host.to_owned()),
+            requested_host: Some(extract_raw_host(target)),
             requested_port: None,
         });
     };
@@ -99,14 +99,14 @@ pub fn parse_connect_request(
     if port != ALLOWED_PORT || raw_port != "443" {
         return Err(ConnectRejection {
             outcome: "denied_port",
-            requested_host: Some(raw_host.to_owned()),
+            requested_host: Some(extract_raw_host(target)),
             requested_port: Some(port),
         });
     }
 
     let host = validate_request_host(raw_host).map_err(|_| ConnectRejection {
         outcome: "denied_host",
-        requested_host: Some(raw_host.to_owned()),
+        requested_host: Some(extract_raw_host(target)),
         requested_port: Some(port),
     })?;
 
@@ -215,32 +215,40 @@ fn host_header_matches(header_value: &str, expected_host: &str) -> bool {
     }
 }
 
+/// Extrae únicamente el componente de host de `target` para el registro de rechazos,
+/// eliminando esquema, credenciales (`userinfo@`), ruta, parámetros y fragmento.
+/// Un destino en origin-form (`/ruta`) no contiene host y devuelve cadena vacía.
 fn extract_raw_host(target: &str) -> String {
-    if let Some((host, _)) = split_authority(target) {
-        return host.to_owned();
+    if target.starts_with('/') {
+        return String::new();
     }
-    // Para métodos no-CONNECT con URL completa (`http://host/ruta`), extraer solo el host sin ruta.
-    if let Some((_, rest)) = target.split_once("://") {
-        let authority = rest.split('/').next().unwrap_or("");
-        let authority = authority.split('?').next().unwrap_or(authority);
-        let authority = authority.split('#').next().unwrap_or(authority);
-        if let Some((h, _)) = split_authority(authority) {
-            return h.to_owned();
-        }
-        return authority.to_owned();
-    }
-    String::new()
+    let rest = target
+        .split_once("://")
+        .map_or(target, |(_, after_scheme)| after_scheme);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, after_at)| after_at);
+    let host = split_authority(hostport).map_or(hostport, |(h, _)| h);
+    host.to_owned()
 }
 
 fn extract_raw_port(target: &str) -> Option<u16> {
-    if let Some((_, port)) = split_authority(target) {
+    if target.starts_with('/') {
+        return None;
+    }
+    let (scheme, rest) = match target.split_once("://") {
+        Some((s, r)) => (Some(s), r),
+        None => (None, target),
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, after_at)| after_at);
+    if let Some((_, port)) = split_authority(hostport) {
         return port.parse().ok();
     }
-    if let Some((scheme, rest)) = target.split_once("://") {
-        let authority = rest.split('/').next().unwrap_or("");
-        if let Some((_, port)) = split_authority(authority) {
-            return port.parse().ok();
-        }
+    if let Some(scheme) = scheme {
         if scheme.eq_ignore_ascii_case("http") {
             return Some(80);
         }

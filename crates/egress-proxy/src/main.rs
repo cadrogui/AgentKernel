@@ -5,8 +5,26 @@ use std::process::ExitCode;
 
 use ak_egress_proxy::{ProxyConfig, serve};
 
-#[tokio::main]
-async fn main() -> ExitCode {
+const WORKER_THREADS: usize = 2;
+const MAX_BLOCKING_THREADS: usize = 16;
+
+fn main() -> ExitCode {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(WORKER_THREADS)
+        .max_blocking_threads(MAX_BLOCKING_THREADS)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("ak-egress-proxy: no se pudo iniciar el runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> ExitCode {
     let config = match ProxyConfig::from_env() {
         Ok(config) => config,
         Err(err) => {

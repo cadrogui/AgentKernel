@@ -15,6 +15,9 @@ pub const TLS_MAX_RECORD_LEN: usize = 16_384;
 /// Rango permitido para `legacy_record_version` (SSL 3.0..TLS 1.2).
 pub const TLS_MIN_RECORD_VERSION: u16 = 0x0300;
 pub const TLS_MAX_RECORD_VERSION: u16 = 0x0303;
+/// Rango permitido para `ClientHello.legacy_version` (TLS 1.0..TLS 1.2; excluye SSL 3.0).
+pub const TLS_MIN_CLIENT_VERSION: u16 = 0x0301;
+pub const TLS_MAX_CLIENT_VERSION: u16 = 0x0303;
 
 const EXT_SERVER_NAME: u16 = 0x0000;
 const EXT_ALPN: u16 = 0x0010;
@@ -41,6 +44,8 @@ pub enum TlsHelloError {
     InvalidRecordType(u8),
     #[error("versión de registro TLS fuera de rango: 0x{0:04x}")]
     InvalidRecordVersion(u16),
+    #[error("versión legacy_version del ClientHello fuera de rango (0x0301..=0x0303): 0x{0:04x}")]
+    InvalidClientVersion(u16),
     #[error("longitud de registro TLS fuera de rango (1..=16384): {0}")]
     InvalidRecordLength(usize),
     #[error("el primer mensaje handshake no es ClientHello: 0x{0:02x}")]
@@ -55,6 +60,8 @@ pub enum TlsHelloError {
     SniMissing,
     #[error("extensión SNI duplicada")]
     DuplicateSniExtension,
+    #[error("extensión TLS duplicada: 0x{0:04x}")]
+    DuplicateExtension(u16),
     #[error("la extensión SNI debe contener exactamente una entrada")]
     MultipleSniEntries,
     #[error("entrada SNI inválida: {0}")]
@@ -259,7 +266,10 @@ fn parse_client_hello_body(body: &[u8]) -> Result<ClientHelloInfo, TlsHelloError
     let mut cur = Cursor::new(body);
 
     // legacy_version (2) + random (32)
-    let _legacy_version = cur.read_u16("falta legacy_version")?;
+    let legacy_version = cur.read_u16("falta legacy_version")?;
+    if !(TLS_MIN_CLIENT_VERSION..=TLS_MAX_CLIENT_VERSION).contains(&legacy_version) {
+        return Err(TlsHelloError::InvalidClientVersion(legacy_version));
+    }
     let _random = cur.read_exact(32, "falta random")?;
 
     // legacy_session_id <0..32>
@@ -302,7 +312,9 @@ fn parse_client_hello_body(body: &[u8]) -> Result<ClientHelloInfo, TlsHelloError
 
     let mut sni: Option<String> = None;
     let mut alpn: Vec<String> = Vec::new();
-    let mut seen_alpn = false;
+    // Mapa de bits en pila (65536 bits = 8 KiB, O(1), cero asignaciones en heap) para rechazar
+    // cualquier tipo de extensión repetido (RFC 5246 §7.4.1.4 y RFC 8446 §4.2).
+    let mut seen_exts = [0u64; 1024];
 
     while ext_cur.remaining() > 0 {
         let ext_type = ext_cur.read_u16("cabecera de extensión truncada")?;
@@ -313,18 +325,21 @@ fn parse_client_hello_body(body: &[u8]) -> Result<ClientHelloInfo, TlsHelloError
             return Err(TlsHelloError::EchForbidden(ext_type));
         }
 
+        let word = usize::from(ext_type >> 6);
+        let bit = 1u64 << (ext_type & 63);
+        if (seen_exts[word] & bit) != 0 {
+            if ext_type == EXT_SERVER_NAME {
+                return Err(TlsHelloError::DuplicateSniExtension);
+            }
+            return Err(TlsHelloError::DuplicateExtension(ext_type));
+        }
+        seen_exts[word] |= bit;
+
         match ext_type {
             EXT_SERVER_NAME => {
-                if sni.is_some() {
-                    return Err(TlsHelloError::DuplicateSniExtension);
-                }
                 sni = Some(parse_sni_extension(ext_data)?);
             }
             EXT_ALPN => {
-                if seen_alpn {
-                    return Err(TlsHelloError::Malformed("extensión ALPN duplicada"));
-                }
-                seen_alpn = true;
                 alpn = parse_alpn_extension(ext_data)?;
             }
             // Extensiones desconocidas (GREASE, relleno, key_share, etc.) se ignoran siempre.

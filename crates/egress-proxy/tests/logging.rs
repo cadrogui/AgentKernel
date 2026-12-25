@@ -93,7 +93,7 @@ async fn rejected_request_never_logs_paths_or_headers_and_sanitizes_host() {
     )
     .await;
 
-    // 1. GET con ruta y cabecera Authorization: no deben aparecer en el log.
+    // 1. GET con URL completa, ruta, query y cabecera Authorization -> host esperado sin ruta.
     let mut c1 = TcpStream::connect(proxy.addr).await.unwrap();
     c1.write_all(
         b"GET http://permitido.example/ruta-secreta?token=xyz HTTP/1.1\r\nAuthorization: Bearer supersecreto\r\n\r\n",
@@ -107,11 +107,11 @@ async fn rejected_request_never_logs_paths_or_headers_and_sanitizes_host() {
     );
     drop(c1);
 
-    // 2. Host con caracteres de control y longitud excesiva (> 253 bytes).
-    let long_host = format!("malo\x1b[31m\x07\t{}.example", "a".repeat(300));
+    // 2. GET en origin-form con `:443` en la query -> sin host (cadena vacía).
     let mut c2 = TcpStream::connect(proxy.addr).await.unwrap();
-    let req = format!("CONNECT {long_host}:443 HTTP/1.1\r\n\r\n");
-    c2.write_all(req.as_bytes()).await.unwrap();
+    c2.write_all(b"GET /ruta-secreta?token=SECRETO:443 HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
     assert!(
         read_http_response(&mut c2)
             .await
@@ -119,25 +119,85 @@ async fn rejected_request_never_logs_paths_or_headers_and_sanitizes_host() {
     );
     drop(c2);
 
-    let conn_logs = proxy.logs.wait_for_connections(2).await;
-    assert_eq!(conn_logs.len(), 2);
+    // 3. CONNECT con ruta y `:443` detrás -> solo host, sin ruta ni parámetros.
+    let mut c3 = TcpStream::connect(proxy.addr).await.unwrap();
+    c3.write_all(b"CONNECT permitido.example/ruta-secreta?token=SECRETO:443 HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    assert!(
+        read_http_response(&mut c3)
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    drop(c3);
+
+    // 4. CONNECT con ruta y sin puerto -> solo host.
+    let mut c4 = TcpStream::connect(proxy.addr).await.unwrap();
+    c4.write_all(b"CONNECT permitido.example/ruta-secreta?token=SECRETO HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    assert!(
+        read_http_response(&mut c4)
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    drop(c4);
+
+    // 5. GET con credenciales (userinfo@) -> solo host, sin usuario ni clave.
+    let mut c5 = TcpStream::connect(proxy.addr).await.unwrap();
+    c5.write_all(b"GET http://usuario:CLAVE_SECRETA@permitido.example:80/ruta HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    assert!(
+        read_http_response(&mut c5)
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    drop(c5);
+
+    // 6. Host con caracteres de control y longitud excesiva (> 253 bytes).
+    let long_host = format!("malo\x1b[31m\x07\t{}.example", "a".repeat(300));
+    let mut c6 = TcpStream::connect(proxy.addr).await.unwrap();
+    let req = format!("CONNECT {long_host}:443 HTTP/1.1\r\n\r\n");
+    c6.write_all(req.as_bytes()).await.unwrap();
+    assert!(
+        read_http_response(&mut c6)
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    drop(c6);
+
+    let conn_logs = proxy.logs.wait_for_connections(6).await;
+    assert_eq!(conn_logs.len(), 6);
+
+    assert_eq!(conn_logs[0]["host"], "permitido.example");
+    assert_eq!(conn_logs[1]["host"], "");
+    assert_eq!(conn_logs[2]["host"], "permitido.example");
+    assert_eq!(conn_logs[3]["host"], "permitido.example");
+    assert_eq!(conn_logs[4]["host"], "permitido.example");
 
     for raw_line in proxy.logs.lines() {
-        assert!(
-            !raw_line.contains("ruta-secreta"),
-            "filtró ruta: {raw_line}"
-        );
-        assert!(
-            !raw_line.contains("supersecreto"),
-            "filtró cabecera: {raw_line}"
-        );
-        assert!(!raw_line.contains("token=xyz"), "filtró query: {raw_line}");
+        for forbidden in [
+            "ruta-secreta",
+            "supersecreto",
+            "SECRETO",
+            "CLAVE_SECRETA",
+            "usuario",
+            "token=",
+        ] {
+            assert!(
+                !raw_line.contains(forbidden),
+                "el registro filtró {forbidden:?}: {raw_line}"
+            );
+        }
     }
 
-    let logged_host = conn_logs[1]["host"].as_str().unwrap();
+    let logged_host = conn_logs[5]["host"].as_str().unwrap();
     assert!(logged_host.len() <= 253);
     assert!(
-        logged_host.bytes().all(|b| (0x21..=0x7e).contains(&b)),
+        logged_host
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | ':' | '-' | '[' | ']' | '?')),
         "host sin sanear: {logged_host:?}"
     );
 }
@@ -146,6 +206,11 @@ async fn rejected_request_never_logs_paths_or_headers_and_sanitizes_host() {
 fn sanitize_host_strips_controls_and_caps_length() {
     let s = sanitize_host("a\x00b\x1bc\td\neñ");
     assert_eq!(s, "a?b?c?d?e?");
+    assert_eq!(
+        sanitize_host("user@host.example/path?k=v#f"),
+        "user?host.example?path?k?v?f"
+    );
+    assert_eq!(sanitize_host("[2001:db8::1]"), "[2001:db8::1]");
     let long = "x".repeat(400);
     assert_eq!(sanitize_host(&long).len(), 253);
 }

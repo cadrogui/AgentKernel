@@ -4,9 +4,10 @@ mod common;
 
 use std::sync::Arc;
 
+use ak_egress_proxy::config::validate_request_host;
 use ak_egress_proxy::{
     Allowlist, ConfigError, ENV_ALLOW_CIDRS, ENV_ALLOWLIST_FILE, ENV_CLIENT_CIDR, ENV_LISTEN_ADDR,
-    ProxyConfig, ProxyLimits,
+    ENV_LISTEN_PORT, ProxyConfig, ProxyError, ProxyLimits, serve,
 };
 use common::{MockConnector, RunningProxy};
 
@@ -29,7 +30,7 @@ fn missing_required_env_vars_refuse_startup() {
             (ENV_CLIENT_CIDR, "127.0.0.0/8"),
             (ENV_ALLOWLIST_FILE, list_str),
         ])),
-        Err(ConfigError::MissingEnv(ENV_LISTEN_ADDR))
+        Err(ConfigError::MissingListenEnv)
     ));
     assert!(matches!(
         ProxyConfig::from_vars(vars(&[
@@ -76,6 +77,9 @@ fn invalid_allowlist_entries_fail_reporting_exact_line_number() {
         ("carácter inválido", "malo_host.example"),
         ("puerto incluido", "permitido.example:443"),
         ("TLD numérico", "host.123"),
+        ("IPv4 hexadecimal parcial", "127.0.0.0x1"),
+        ("IPv4 hexadecimal completa", "0x5d.0xb8.0xd8.0x22"),
+        ("TLD empezando con dígito", "host.0abc"),
     ];
 
     for (desc, bad_line) in cases {
@@ -88,6 +92,11 @@ fn invalid_allowlist_entries_fail_reporting_exact_line_number() {
             other => panic!("error inesperado para {desc}: {other:?}"),
         }
     }
+
+    // También en pedidos CONNECT / SNI se rechazan direcciones en notación hexadecimal.
+    assert!(validate_request_host("127.0.0.0x1").is_err());
+    assert!(validate_request_host("0x5d.0xb8.0xd8.0x22").is_err());
+    assert!(validate_request_host("xn--nxasmq6b.xn--p1ai").is_ok());
 
     // Etiqueta mayor a 63 bytes.
     let long_label = format!("{}.example", "a".repeat(64));
@@ -166,4 +175,97 @@ async fn startup_logs_configured_allow_cidrs_with_warning() {
     assert_eq!(startup_logs.len(), 1);
     assert_eq!(startup_logs[0]["warning"], "allow_cidrs_active");
     assert_eq!(startup_logs[0]["allow_cidrs"][0], "127.0.0.1/32");
+}
+
+#[tokio::test]
+async fn wildcard_listen_addr_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let list_path = dir.path().join("allowlist");
+    std::fs::write(&list_path, "permitido.example\n").unwrap();
+    let list_str = list_path.to_str().unwrap();
+
+    for bad_addr in ["0.0.0.0:3128", "[::]:3128"] {
+        assert!(
+            matches!(
+                ProxyConfig::from_vars(vars(&[
+                    (ENV_LISTEN_ADDR, bad_addr),
+                    (ENV_CLIENT_CIDR, "127.0.0.0/8"),
+                    (ENV_ALLOWLIST_FILE, list_str),
+                ])),
+                Err(ConfigError::InvalidEnv {
+                    name: ENV_LISTEN_ADDR,
+                    ..
+                })
+            ),
+            "{bad_addr} debía rechazarse"
+        );
+    }
+
+    // Defensa en profundidad: `serve` también rechaza direcciones sin especificar.
+    let cfg = ProxyConfig {
+        listen_addr: "0.0.0.0:0".parse().unwrap(),
+        client_cidr: "127.0.0.0/8".parse().unwrap(),
+        allowlist: Allowlist::parse("permitido.example\n").unwrap(),
+        allow_cidrs: Vec::new(),
+        limits: ProxyLimits::default(),
+    };
+    assert!(matches!(
+        serve(cfg, std::future::pending()).await,
+        Err(ProxyError::UnspecifiedListenAddr(_))
+    ));
+}
+
+#[test]
+fn listen_port_discovers_local_ip_and_rejects_conflicts_or_missing_interface() {
+    let dir = tempfile::tempdir().unwrap();
+    let list_path = dir.path().join("allowlist");
+    std::fs::write(&list_path, "permitido.example\n").unwrap();
+    let list_str = list_path.to_str().unwrap();
+
+    // Con las dos variables definidas -> error.
+    assert!(matches!(
+        ProxyConfig::from_vars(vars(&[
+            (ENV_LISTEN_ADDR, "127.0.0.1:3128"),
+            (ENV_LISTEN_PORT, "3128"),
+            (ENV_CLIENT_CIDR, "127.0.0.0/8"),
+            (ENV_ALLOWLIST_FILE, list_str),
+        ])),
+        Err(ConfigError::ConflictingListenEnv)
+    ));
+
+    // Solo AK_EGRESS_LISTEN_PORT sobre 127.0.0.0/8 -> descubre dirección local en el CIDR.
+    let cfg = ProxyConfig::from_vars(vars(&[
+        (ENV_LISTEN_PORT, "3128"),
+        (ENV_CLIENT_CIDR, "127.0.0.0/8"),
+        (ENV_ALLOWLIST_FILE, list_str),
+    ]))
+    .unwrap();
+    assert_eq!(cfg.listen_addr.port(), 3128);
+    assert!(!cfg.listen_addr.ip().is_unspecified());
+    assert!(cfg.client_cidr.contains(&cfg.listen_addr.ip()));
+
+    // Puerto 0 o no numérico -> InvalidEnv.
+    for bad_port in ["0", "abc", "70000"] {
+        assert!(matches!(
+            ProxyConfig::from_vars(vars(&[
+                (ENV_LISTEN_PORT, bad_port),
+                (ENV_CLIENT_CIDR, "127.0.0.0/8"),
+                (ENV_ALLOWLIST_FILE, list_str),
+            ])),
+            Err(ConfigError::InvalidEnv {
+                name: ENV_LISTEN_PORT,
+                ..
+            })
+        ));
+    }
+
+    // CIDR sin ninguna interfaz local -> NoLocalAddressInCidr.
+    assert!(matches!(
+        ProxyConfig::from_vars(vars(&[
+            (ENV_LISTEN_PORT, "3128"),
+            (ENV_CLIENT_CIDR, "198.51.100.0/24"),
+            (ENV_ALLOWLIST_FILE, list_str),
+        ])),
+        Err(ConfigError::NoLocalAddressInCidr { .. })
+    ));
 }

@@ -341,20 +341,20 @@ impl TestUpstream {
 }
 
 /// Instancia del proxy en ejecución sobre `127.0.0.1:0` para pruebas punta a punta.
-pub struct RunningProxy {
+pub struct RunningProxy<C: UpstreamConnector = MockConnector> {
     pub addr: SocketAddr,
-    pub connector: Arc<MockConnector>,
+    pub connector: Arc<C>,
     pub logs: Arc<RecordingLogSink>,
     _shutdown: oneshot::Sender<()>,
 }
 
-impl RunningProxy {
+impl<C: UpstreamConnector> RunningProxy<C> {
     pub async fn start(
         hosts: &[&str],
         client_cidr: &str,
         allow_cidrs: &[&str],
         limits: ProxyLimits,
-        connector: Arc<MockConnector>,
+        connector: Arc<C>,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

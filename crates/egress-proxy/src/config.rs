@@ -1,14 +1,17 @@
 //! Configuración del proxy de egress y carga de la lista de destinos permitidos (ADR-0076 §5).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ipnet::IpNet;
 
-/// Dirección IP y puerto de escucha (sin valor por defecto; obligatoria).
+/// Dirección IP y puerto de escucha (`ip:puerto`; mutuamente excluyente con `AK_EGRESS_LISTEN_PORT`).
 pub const ENV_LISTEN_ADDR: &str = "AK_EGRESS_LISTEN_ADDR";
+/// Puerto de escucha descubriendo la IP local dentro de `AK_EGRESS_CLIENT_CIDR`
+/// (mutuamente excluyente con `AK_EGRESS_LISTEN_ADDR`).
+pub const ENV_LISTEN_PORT: &str = "AK_EGRESS_LISTEN_PORT";
 /// Subred CIDR desde la cual se aceptan clientes (sin valor por defecto; obligatoria).
 pub const ENV_CLIENT_CIDR: &str = "AK_EGRESS_CLIENT_CIDR";
 /// Ruta al archivo de nombres permitidos (sin valor por defecto; obligatoria).
@@ -34,8 +37,16 @@ pub const DEFAULT_MAX_TX_BYTES: u64 = 256 * 1024 * 1024;
 pub enum ConfigError {
     #[error("falta la variable obligatoria {0}")]
     MissingEnv(&'static str),
+    #[error(
+        "debe definirse exactamente una de {ENV_LISTEN_ADDR} o {ENV_LISTEN_PORT} (no se definió ninguna)"
+    )]
+    MissingListenEnv,
+    #[error("no se pueden definir {ENV_LISTEN_ADDR} y {ENV_LISTEN_PORT} a la vez")]
+    ConflictingListenEnv,
     #[error("valor inválido en {name}: {value:?}")]
     InvalidEnv { name: &'static str, value: String },
+    #[error("no se encontró ninguna dirección IP local perteneciente a {cidr}")]
+    NoLocalAddressInCidr { cidr: IpNet },
     #[error("no se pudo leer la lista de destinos ({path}): {source}")]
     AllowlistIo {
         path: PathBuf,
@@ -159,16 +170,6 @@ impl ProxyConfig {
     ) -> Result<Self, ConfigError> {
         let vars: BTreeMap<String, String> = vars.into_iter().collect();
 
-        let listen_raw = required_var(&vars, ENV_LISTEN_ADDR)?;
-        let listen_addr: SocketAddr =
-            listen_raw
-                .trim()
-                .parse()
-                .map_err(|_| ConfigError::InvalidEnv {
-                    name: ENV_LISTEN_ADDR,
-                    value: listen_raw.to_owned(),
-                })?;
-
         let cidr_raw = required_var(&vars, ENV_CLIENT_CIDR)?;
         let client_cidr: IpNet = cidr_raw
             .trim()
@@ -177,6 +178,40 @@ impl ProxyConfig {
                 name: ENV_CLIENT_CIDR,
                 value: cidr_raw.to_owned(),
             })?;
+
+        let listen_addr_raw = optional_non_empty_var(&vars, ENV_LISTEN_ADDR);
+        let listen_port_raw = optional_non_empty_var(&vars, ENV_LISTEN_PORT);
+        let listen_addr = match (listen_addr_raw, listen_port_raw) {
+            (Some(_), Some(_)) => return Err(ConfigError::ConflictingListenEnv),
+            (None, None) => return Err(ConfigError::MissingListenEnv),
+            (Some(raw), None) => {
+                let addr: SocketAddr = raw.trim().parse().map_err(|_| ConfigError::InvalidEnv {
+                    name: ENV_LISTEN_ADDR,
+                    value: raw.to_owned(),
+                })?;
+                if addr.ip().is_unspecified() {
+                    return Err(ConfigError::InvalidEnv {
+                        name: ENV_LISTEN_ADDR,
+                        value: raw.to_owned(),
+                    });
+                }
+                addr
+            }
+            (None, Some(raw)) => {
+                let port: u16 = raw.trim().parse().map_err(|_| ConfigError::InvalidEnv {
+                    name: ENV_LISTEN_PORT,
+                    value: raw.to_owned(),
+                })?;
+                if port == 0 {
+                    return Err(ConfigError::InvalidEnv {
+                        name: ENV_LISTEN_PORT,
+                        value: raw.to_owned(),
+                    });
+                }
+                let local_ip = discover_local_ip_in_cidr(client_cidr)?;
+                SocketAddr::new(local_ip, port)
+            }
+        };
 
         let allowlist_path = PathBuf::from(required_var(&vars, ENV_ALLOWLIST_FILE)?.trim());
         let allowlist = Allowlist::from_file(&allowlist_path)?;
@@ -197,6 +232,50 @@ impl ProxyConfig {
             limits: ProxyLimits::default(),
         })
     }
+}
+
+fn optional_non_empty_var<'a>(
+    vars: &'a BTreeMap<String, String>,
+    name: &'static str,
+) -> Option<&'a str> {
+    vars.get(name)
+        .map(String::as_str)
+        .filter(|v| !v.trim().is_empty())
+}
+
+/// Descubre la dirección IP local de la interfaz que pertenece a `cidr` consultando la tabla de
+/// rutas del sistema mediante `UdpSocket::connect` (no envía ningún paquete por red ni usa `unsafe`).
+pub fn discover_local_ip_in_cidr(cidr: IpNet) -> Result<IpAddr, ConfigError> {
+    let (bind_addr, probe_ip) = match cidr {
+        IpNet::V4(net) => {
+            let probe = net.hosts().next().unwrap_or_else(|| net.addr());
+            (
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                IpAddr::V4(probe),
+            )
+        }
+        IpNet::V6(net) => {
+            let probe = net.hosts().next().unwrap_or_else(|| net.addr());
+            (
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+                IpAddr::V6(probe),
+            )
+        }
+    };
+
+    let socket =
+        UdpSocket::bind(bind_addr).map_err(|_| ConfigError::NoLocalAddressInCidr { cidr })?;
+    socket
+        .connect(SocketAddr::new(probe_ip, 9))
+        .map_err(|_| ConfigError::NoLocalAddressInCidr { cidr })?;
+    let local_ip = socket
+        .local_addr()
+        .map_err(|_| ConfigError::NoLocalAddressInCidr { cidr })?
+        .ip();
+    if local_ip.is_unspecified() || !cidr.contains(&local_ip) {
+        return Err(ConfigError::NoLocalAddressInCidr { cidr });
+    }
+    Ok(local_ip)
 }
 
 fn required_var<'a>(
@@ -265,7 +344,7 @@ pub fn validate_request_host(host: &str) -> Result<String, &'static str> {
 
 fn validate_ldh_labels(lowered: &str) -> Result<(), &'static str> {
     let mut count = 0usize;
-    let mut last_all_digits = false;
+    let mut last_starts_with_letter = false;
     for label in lowered.split('.') {
         count += 1;
         if label.is_empty() || label.len() > 63 {
@@ -281,13 +360,13 @@ fn validate_ldh_labels(lowered: &str) -> Result<(), &'static str> {
         {
             return Err("carácter no permitido en el nombre de host");
         }
-        last_all_digits = bytes.iter().all(u8::is_ascii_digit);
+        last_starts_with_letter = bytes[0].is_ascii_lowercase();
     }
     if count < 2 {
         return Err("el nombre debe tener al menos dos etiquetas");
     }
-    if last_all_digits {
-        return Err("la última etiqueta no puede ser solo numérica");
+    if !last_starts_with_letter {
+        return Err("la última etiqueta debe empezar con una letra ASCII");
     }
     Ok(())
 }
