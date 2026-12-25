@@ -1,0 +1,6 @@
+# Contexto de infra/egress/Dockerfile: la raíz del repo, solo lo que copian sus etapas.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+!infra/egress/allowlist

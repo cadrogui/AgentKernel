@@ -14,11 +14,14 @@ const DEFAULT_OPERATOR_URL: &str =
     "postgres://agentkernel_op:AK_FAKE_OPERATOR_PASS_5588@127.0.0.1:5433/agentkernel";
 // Huellas sintéticas con el formato exacto de dos líneas que valida `egress_validate_fingerprint_output`.
 const EGRESS_FP_CURRENT: &str = "\
-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  /etc/tinyproxy/tinyproxy.conf\n\
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  /etc/tinyproxy/allowlist";
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  /usr/local/bin/ak-egress-proxy\n\
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  /etc/egress/allowlist";
 const EGRESS_FP_STALE: &str = "\
-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  /etc/tinyproxy/tinyproxy.conf\n\
-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  /etc/tinyproxy/allowlist";
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  /usr/local/bin/ak-egress-proxy\n\
+cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  /etc/egress/allowlist";
+const EGRESS_FP_STALE_BINARY: &str = "\
+dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd  /usr/local/bin/ak-egress-proxy\n\
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  /etc/egress/allowlist";
 
 #[derive(Clone, Copy)]
 enum EgressImageFingerprint {
@@ -36,6 +39,16 @@ enum EgressContainerFingerprint {
     ExecError,
     /// `docker exec` sale 0 pero devuelve una salida que no cumple el formato esperado.
     MalformedOutput,
+}
+
+#[derive(Clone, Copy)]
+enum EgressContainerEnv {
+    /// Entorno limpio del proxy real (sin `AK_EGRESS_ALLOW_CIDRS`).
+    Clean,
+    /// `AK_EGRESS_ALLOW_CIDRS` definida en `Config.Env` con el valor indicado (puede ser vacío).
+    AllowCidrsSet(&'static str),
+    /// `docker container inspect` para `Config.Env` falla.
+    InspectError,
 }
 
 enum TokenFileLocation {
@@ -70,6 +83,7 @@ struct PreflightFixture {
     docker_proxy_running: bool,
     docker_egress_image: EgressImageFingerprint,
     docker_egress_container: EgressContainerFingerprint,
+    docker_egress_env: EgressContainerEnv,
     real_role_exists: bool,
     keychain_ok: bool,
     token_file: Option<TokenFileFixture>,
@@ -91,6 +105,7 @@ impl Default for PreflightFixture {
             docker_proxy_running: true,
             docker_egress_image: EgressImageFingerprint::Valid(EGRESS_FP_CURRENT),
             docker_egress_container: EgressContainerFingerprint::Valid(EGRESS_FP_CURRENT),
+            docker_egress_env: EgressContainerEnv::Clean,
             real_role_exists: true,
             keychain_ok: true,
             token_file: None,
@@ -193,6 +208,20 @@ fn run_preflight(fixture: &PreflightFixture) -> RunResult {
         EgressContainerFingerprint::ExecError => (1, ""),
         EgressContainerFingerprint::MalformedOutput => (0, "salida inesperada sin hashes"),
     };
+    let (egress_env_rc, egress_env_out) = match fixture.docker_egress_env {
+        EgressContainerEnv::Clean => (
+            0,
+            "AK_EGRESS_LISTEN_PORT=3128\nAK_EGRESS_CLIENT_CIDR=172.28.0.0/16\nAK_EGRESS_ALLOWLIST_FILE=/etc/egress/allowlist"
+                .to_string(),
+        ),
+        EgressContainerEnv::AllowCidrsSet(val) => (
+            0,
+            format!(
+                "AK_EGRESS_LISTEN_PORT=3128\nAK_EGRESS_CLIENT_CIDR=172.28.0.0/16\nAK_EGRESS_ALLOWLIST_FILE=/etc/egress/allowlist\nAK_EGRESS_ALLOW_CIDRS={val}"
+            ),
+        ),
+        EgressContainerEnv::InspectError => (1, String::new()),
+    };
 
     let docker_script = format!(
         "#!/usr/bin/env bash\n\
@@ -236,6 +265,14 @@ fn run_preflight(fixture: &PreflightFixture) -> RunResult {
              esac ;;\n\
            network) exit {net_rc} ;;\n\
            container)\n\
+             case \"$*\" in\n\
+               *Config.Env*)\n\
+                 if [ {egress_env_rc} -eq 0 ]; then\n\
+                   printf '%s\\n' '{egress_env_out}'\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 1 ;;\n\
+             esac\n\
              if [ {proxy_running} -eq 1 ]; then\n\
                printf 'true\\n'\n\
                exit 0\n\
@@ -251,6 +288,8 @@ fn run_preflight(fixture: &PreflightFixture) -> RunResult {
         egress_image_fp = egress_image_fp,
         egress_container_rc = egress_container_rc,
         egress_container_out = egress_container_out,
+        egress_env_rc = egress_env_rc,
+        egress_env_out = egress_env_out,
         run_log = docker_run_log.display(),
         perms_ok = if fixture.docker_cli_perms_ok { 1 } else { 0 },
         suid_ok = if fixture.docker_suid_dumpable_ok {
@@ -558,6 +597,90 @@ fn egress_proxy_with_different_config_exits_one() {
     assert!(
         !out.contains("ok: proxy de egress"),
         "no debe reportar ok cuando las huellas difieren:\n{out}"
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn egress_proxy_with_different_binary_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        docker_egress_container: EgressContainerFingerprint::Valid(EGRESS_FP_STALE_BINARY),
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    let out = result.stdout();
+    assert!(
+        out.contains(
+            "falta: proxy de egress ak-sandbox-egress usa una imagen distinta a ak-egress:dev"
+        ) && out.contains("just sandbox-net up"),
+        "esperaba falla cuando cambia el binario del proxy aunque la lista sea igual:\n{out}"
+    );
+    assert!(
+        !out.contains("ok: proxy de egress"),
+        "no debe reportar ok cuando cambia el binario del proxy:\n{out}"
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn egress_proxy_with_allow_cidrs_defined_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        docker_egress_env: EgressContainerEnv::AllowCidrsSet("172.30.0.0/24"),
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    let out = result.stdout();
+    assert!(
+        out.contains(
+            "falta: proxy de egress ak-sandbox-egress tiene AK_EGRESS_ALLOW_CIDRS definida"
+        ) && out.contains("just sandbox-net down && just sandbox-net up"),
+        "esperaba falla por AK_EGRESS_ALLOW_CIDRS definida con instrucción de remediación:\n{out}"
+    );
+    assert!(
+        !out.contains("ok: proxy de egress"),
+        "no debe reportar ok cuando AK_EGRESS_ALLOW_CIDRS está definida:\n{out}"
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn egress_proxy_with_empty_allow_cidrs_defined_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        docker_egress_env: EgressContainerEnv::AllowCidrsSet(""),
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    let out = result.stdout();
+    assert!(
+        out.contains(
+            "falta: proxy de egress ak-sandbox-egress tiene AK_EGRESS_ALLOW_CIDRS definida"
+        ) && out.contains("just sandbox-net down && just sandbox-net up"),
+        "esperaba falla incluso cuando AK_EGRESS_ALLOW_CIDRS está definida vacía:\n{out}"
+    );
+    assert!(
+        !out.contains("ok: proxy de egress"),
+        "no debe reportar ok cuando AK_EGRESS_ALLOW_CIDRS está definida vacía:\n{out}"
+    );
+    assert_no_token_read(&result);
+}
+
+#[test]
+fn egress_proxy_with_unreadable_env_exits_one() {
+    let result = run_preflight(&PreflightFixture {
+        docker_egress_env: EgressContainerEnv::InspectError,
+        ..Default::default()
+    });
+    assert_eq!(result.output.status.code(), Some(1));
+    let out = result.stdout();
+    assert!(
+        out.contains(
+            "falta: no se pudo leer el entorno del contenedor ak-sandbox-egress para comprobar AK_EGRESS_ALLOW_CIDRS"
+        ),
+        "esperaba falla cerrada cuando no se puede leer Config.Env del proxy:\n{out}"
+    );
+    assert!(
+        !out.contains("ok: proxy de egress"),
+        "no debe reportar ok cuando no se puede inspeccionar el entorno:\n{out}"
     );
     assert_no_token_read(&result);
 }

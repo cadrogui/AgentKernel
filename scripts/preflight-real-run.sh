@@ -33,12 +33,20 @@ missing() {
 }
 
 check_egress_proxy() {
-    local proxy_running="" cmp_rc=0 cmp_detail=""
+    local proxy_running="" cmp_rc=0 cmp_detail="" allow_cidrs_rc=0
     if proxy_running="$(docker container inspect -f '{{.State.Running}}' "$proxy" 2>/dev/null)" \
         && [ "$proxy_running" = "true" ]; then
         cmp_detail="$(egress_proxy_compare "$proxy" "$egress_image")" || cmp_rc=$?
+        egress_proxy_has_allow_cidrs_env "$proxy" || allow_cidrs_rc=$?
+        if [ "$allow_cidrs_rc" -eq 1 ]; then
+            missing "proxy de egress ${proxy} tiene AK_EGRESS_ALLOW_CIDRS definida (excepción solo de pruebas anti-SSRF; recrealo sin ella con 'just sandbox-net down && just sandbox-net up')"
+        elif [ "$allow_cidrs_rc" -eq 2 ]; then
+            missing "no se pudo leer el entorno del contenedor ${proxy} para comprobar AK_EGRESS_ALLOW_CIDRS (corre 'just sandbox-net up')"
+        fi
         if [ "$cmp_rc" -eq 0 ]; then
-            ok "proxy de egress ${proxy} corriendo con la imagen actual (${egress_image})"
+            if [ "$allow_cidrs_rc" -eq 0 ]; then
+                ok "proxy de egress ${proxy} corriendo con la imagen actual (${egress_image})"
+            fi
         elif [ "$cmp_rc" -eq 2 ]; then
             missing "no se pudo calcular la huella de la imagen esperada ${egress_image} (${cmp_detail}; se trata como distinta; corre 'just egress-build' y 'just sandbox-net up')"
         elif [ "$cmp_rc" -eq 3 ]; then
