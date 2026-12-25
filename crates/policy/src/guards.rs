@@ -153,11 +153,13 @@ struct ScanCtx<'a> {
     cwd: Option<&'a str>,
     lex_mode: LexMode,
     piped_stdin: bool,
+    piped_base_only: bool,
+    in_exact_only: bool,
     saw_piped_producer: bool,
     input_bytes: usize,
     inherited_redirect_bytes: usize,
-    synthetic_work_bytes: usize,
-    synthetic_work_count: usize,
+    synthetic_work: shell::SyntheticWork,
+    synthetic_exact_work: shell::SyntheticWork,
     redirect_scan_left: usize,
     redirect_scan_exhausted: bool,
     budget: usize,
@@ -192,11 +194,13 @@ impl<'a> ScanCtx<'a> {
             cwd,
             lex_mode,
             piped_stdin,
+            piped_base_only: false,
+            in_exact_only: false,
             saw_piped_producer: false,
             input_bytes: command_len,
             inherited_redirect_bytes: 0,
-            synthetic_work_bytes: 0,
-            synthetic_work_count: 0,
+            synthetic_work: shell::SyntheticWork::default(),
+            synthetic_exact_work: shell::SyntheticWork::default(),
             redirect_scan_left: shell::redirect_scan_budget(command_len),
             redirect_scan_exhausted: false,
             budget,
@@ -208,6 +212,51 @@ impl<'a> ScanCtx<'a> {
             #[cfg(test)]
             memo_enabled: true,
         }
+    }
+
+    fn new_with_piped_base_only(
+        cwd: Option<&'a str>,
+        command_len: usize,
+        lex_mode: LexMode,
+    ) -> Self {
+        let mut ctx = Self::new_with_options(cwd, command_len, lex_mode, true);
+        ctx.piped_base_only = true;
+        ctx
+    }
+
+    fn exact_work_used(&self) -> bool {
+        self.synthetic_exact_work.is_used()
+    }
+
+    fn is_base_work_limited(&self) -> bool {
+        self.synthetic_work.is_limited()
+    }
+
+    fn piped_eval_mode(&self) -> shell::PipedEvalMode {
+        if !self.piped_stdin {
+            shell::PipedEvalMode::Off
+        } else if self.piped_base_only {
+            shell::PipedEvalMode::BaseOnly
+        } else if self.in_exact_only {
+            shell::PipedEvalMode::ExactOnly
+        } else {
+            shell::PipedEvalMode::Both
+        }
+    }
+
+    fn with_exact_only<R>(&mut self, exact_only: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.in_exact_only;
+        let saved_state = (exact_only && !prev).then_some((self.left_cwd, self.saw_claude));
+        if exact_only {
+            self.in_exact_only = true;
+        }
+        let res = f(self);
+        self.in_exact_only = prev;
+        if let Some((left_cwd, saw_claude)) = saved_state {
+            self.left_cwd = left_cwd;
+            self.saw_claude = saw_claude;
+        }
+        res
     }
 
     fn next_assign_scope(&mut self, assigns: &[(&str, &str)]) -> u64 {
@@ -285,6 +334,9 @@ impl<'a> ScanCtx<'a> {
         check_local_assigns: bool,
         assign_scope: u64,
     ) {
+        if self.in_exact_only {
+            return;
+        }
         #[cfg(test)]
         if !self.memo_enabled {
             return;
@@ -445,13 +497,38 @@ fn proc_token_hit(token: &str) -> bool {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_PIPED_READ_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_PIPED_LAST_FALLBACK_REASON: std::cell::Cell<(bool, bool)> =
+        const { std::cell::Cell::new((false, false)) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_piped_read_count() {
+    TEST_PIPED_READ_COUNT.with(|c| c.set(0));
+    TEST_PIPED_LAST_FALLBACK_REASON.with(|c| c.set((false, false)));
+}
+
+#[cfg(test)]
+pub(crate) fn test_piped_read_count() -> usize {
+    TEST_PIPED_READ_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn test_piped_last_fallback_reason() -> (bool, bool) {
+    TEST_PIPED_LAST_FALLBACK_REASON.with(std::cell::Cell::get)
+}
+
 /// Si una llamada a `Bash` intenta lanzar una CLI anidada de Claude Code, el comando que lo delata.
 ///
 /// A.4 (red de seguridad con veto) y T-22c-2b-1 D1 (tercera lectura con entrada por tubería):
 /// 1. evalúa con el lexer nuevo (`LexMode::New`, sin entrada por tubería); si niega o el texto es
 ///    equivalente en el heredado (`is_legacy_equivalent`), termina;
 /// 2. evalúa con `LexMode::New` y entrada por tubería (`piped_stdin = true`) en contexto propio;
-///    si niega, termina;
+///    si la pasada exacta trabajó y se agotó el recorrido de redirecciones o la pasada base quedó
+///    `limited`, repite una vez en modo solo base (`main`) y toma el máximo entre el respaldo y la
+///    lectura con dos pasadas (o solo el respaldo si se agotó el recorrido); si niega, termina;
 /// 3. evalúa con el lexer heredado (`LexMode::Legacy`) en contexto propio y **solo si el heredado
 ///    niega vale el heredado**.
 pub fn nested_cli(tool: &str, input: &serde_json::Value, cwd: Option<&str>) -> Option<String> {
@@ -467,9 +544,55 @@ pub fn nested_cli(tool: &str, input: &serde_json::Value, cwd: Option<&str>) -> O
         return None;
     }
     if ctx_new.saw_piped_producer {
+        #[cfg(test)]
+        TEST_PIPED_READ_COUNT.with(|c| c.set(c.get() + 1));
         let mut ctx_piped = ScanCtx::new_with_options(cwd, command.len(), LexMode::New, true);
-        if nested_cli_text(command, 0, true, &mut ctx_piped)
-            && !ctx_piped.is_redirect_scan_exhausted()
+        let hit = nested_cli_text(command, 0, true, &mut ctx_piped);
+        let exhausted = ctx_piped.is_redirect_scan_exhausted();
+        let base_limited = ctx_piped.is_base_work_limited();
+        if !exhausted && hit {
+            return Some(command.to_owned());
+        }
+        if ctx_piped.exact_work_used() && (exhausted || base_limited) {
+            #[cfg(test)]
+            {
+                TEST_PIPED_READ_COUNT.with(|c| c.set(c.get() + 1));
+                TEST_PIPED_LAST_FALLBACK_REASON.with(|c| c.set((exhausted, base_limited)));
+            }
+            let mut ctx_base = ScanCtx::new_with_piped_base_only(cwd, command.len(), LexMode::New);
+            if nested_cli_text(command, 0, true, &mut ctx_base)
+                && !ctx_base.is_redirect_scan_exhausted()
+            {
+                return Some(command.to_owned());
+            }
+        }
+    }
+    let mut ctx_legacy = ScanCtx::new_with_options(cwd, command.len(), LexMode::Legacy, false);
+    nested_cli_text(command, 0, true, &mut ctx_legacy).then(|| command.to_owned())
+}
+
+/// Igual que [`nested_cli`], pero forzando la tercera lectura en modo solo base (`main`, solo tests).
+#[cfg(test)]
+pub(crate) fn nested_cli_base_only(
+    tool: &str,
+    input: &serde_json::Value,
+    cwd: Option<&str>,
+) -> Option<String> {
+    if canonical_tool(tool) != "Bash" {
+        return None;
+    }
+    let command = input.get("command").and_then(serde_json::Value::as_str)?;
+    let mut ctx_new = ScanCtx::new_with_options(cwd, command.len(), LexMode::New, false);
+    if nested_cli_text(command, 0, true, &mut ctx_new) {
+        return Some(command.to_owned());
+    }
+    if shell::is_legacy_equivalent(command) {
+        return None;
+    }
+    if ctx_new.saw_piped_producer {
+        let mut ctx_base = ScanCtx::new_with_piped_base_only(cwd, command.len(), LexMode::New);
+        if nested_cli_text(command, 0, true, &mut ctx_base)
+            && !ctx_base.is_redirect_scan_exhausted()
         {
             return Some(command.to_owned());
         }
@@ -544,10 +667,20 @@ pub(crate) fn nested_cli_without_cache(
     if ctx_new.saw_piped_producer {
         let mut ctx_piped = ScanCtx::new_with_options(cwd, command.len(), LexMode::New, true);
         ctx_piped.memo_enabled = false;
-        if nested_cli_text(command, 0, true, &mut ctx_piped)
-            && !ctx_piped.is_redirect_scan_exhausted()
-        {
+        let hit = nested_cli_text(command, 0, true, &mut ctx_piped);
+        let exhausted = ctx_piped.is_redirect_scan_exhausted();
+        let base_limited = ctx_piped.is_base_work_limited();
+        if !exhausted && hit {
             return Some(command.to_owned());
+        }
+        if ctx_piped.exact_work_used() && (exhausted || base_limited) {
+            let mut ctx_base = ScanCtx::new_with_piped_base_only(cwd, command.len(), LexMode::New);
+            ctx_base.memo_enabled = false;
+            if nested_cli_text(command, 0, true, &mut ctx_base)
+                && !ctx_base.is_redirect_scan_exhausted()
+            {
+                return Some(command.to_owned());
+            }
         }
     }
     let mut ctx_legacy = ScanCtx::new_with_options(cwd, command.len(), LexMode::Legacy, false);
@@ -578,13 +711,14 @@ fn nested_cli_text_with_redirects(
         return true;
     }
     let mode = ctx.lex_mode;
+    let piped_mode = ctx.piped_eval_mode();
     let mut parsed = shell::parse_for_eval(
         src,
         mode,
-        ctx.piped_stdin,
+        piped_mode,
         ctx.input_bytes,
-        &mut ctx.synthetic_work_bytes,
-        &mut ctx.synthetic_work_count,
+        &mut ctx.synthetic_work,
+        &mut ctx.synthetic_exact_work,
     );
     if !ctx.piped_stdin
         && mode == LexMode::New
@@ -593,6 +727,34 @@ fn nested_cli_text_with_redirects(
     {
         ctx.saw_piped_producer = true;
     }
+    nested_cli_parsed_with_redirects(&mut parsed, inherited_redirects, depth, allow_arg_rule, ctx)
+}
+
+/// Evalúa un [`shell::Parsed`] ya armado en `nested_cli` (solo tests, C2).
+#[cfg(test)]
+pub(crate) fn nested_cli_parsed_for_test(
+    command: &str,
+    parsed: &shell::Parsed,
+    cwd: Option<&str>,
+) -> bool {
+    let mut ctx = ScanCtx::new_with_options(cwd, command.len(), LexMode::New, true);
+    let mut cloned = parsed.clone();
+    let hit = nested_cli_parsed_with_redirects(&mut cloned, &[], 0, true, &mut ctx);
+    assert!(
+        !ctx.is_redirect_scan_exhausted(),
+        "nested_cli_parsed_for_test agotó redirect_scan en {command:?}"
+    );
+    hit
+}
+
+fn nested_cli_parsed_with_redirects(
+    parsed: &mut shell::Parsed,
+    inherited_redirects: &[Redirect],
+    depth: usize,
+    allow_arg_rule: bool,
+    ctx: &mut ScanCtx<'_>,
+) -> bool {
+    let mode = ctx.lex_mode;
     // D11: al superar el tope de profundidad del lexer, `nested_cli` niega siempre.
     if parsed.truncated {
         return true;
@@ -612,6 +774,9 @@ fn nested_cli_text_with_redirects(
                 redirects: inherited_redirects.to_vec(),
                 terminator: crate::shell::Terminator::End,
                 piped_to_next: false,
+                piped_base: false,
+                group: None,
+                stage: None,
             });
         } else {
             for cmd in &mut parsed.commands {
@@ -1083,7 +1248,9 @@ fn nested_cli_simple_prepared(
                 {
                     return true;
                 }
-                if opaque_hits_claude(&r.target, depth, true, ctx) {
+                if ctx.with_exact_only(r.exact_only, |ctx| {
+                    opaque_hits_claude(&r.target, depth, true, ctx)
+                }) {
                     return true;
                 }
             }
@@ -1210,11 +1377,13 @@ fn shell_here_strings_hit_claude(
         if r.synthetic && !ctx.consume(r.target.len().saturating_add(SYNTHETIC_EVAL_BASE_COST)) {
             return true;
         }
-        if use_c_shortcut {
-            if scan_c_command_until_stable(&r.target, depth, ctx).is_none() {
-                return true;
+        if ctx.with_exact_only(r.exact_only, |ctx| {
+            if use_c_shortcut {
+                scan_c_command_until_stable(&r.target, depth, ctx).is_none()
+            } else {
+                nested_cli_text_nested(&r.target, depth, true, ctx)
             }
-        } else if nested_cli_text_nested(&r.target, depth, true, ctx) {
+        }) {
             return true;
         }
     }

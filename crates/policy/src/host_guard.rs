@@ -29,7 +29,12 @@ use crate::shell::{
     self, LexMode, Parsed, Redirect, RedirectOp, SYNTHETIC_EVAL_BASE_COST, SimpleCommand,
     TRUNCATED_SENTINEL, Terminator,
 };
+use std::time::Duration;
+
 use ak_domain::RiskClass;
+
+/// Plazo real de `ak-host-guard` (el binario falla cerrado si se vence).
+pub const DEADLINE: Duration = Duration::from_secs(5);
 
 const ENV_SPLIT_EXHAUSTED_REASON: &str =
     "demasiados `env -S` anidados; la guarda falla cerrado en el host";
@@ -48,13 +53,15 @@ const HOST_CALL_COST: usize = 2;
 struct HostBudget {
     input_bytes: usize,
     inherited_redirect_bytes: usize,
-    synthetic_work_bytes: usize,
-    synthetic_work_count: usize,
+    synthetic_work: shell::SyntheticWork,
+    synthetic_exact_work: shell::SyntheticWork,
     redirect_scan_left: usize,
     redirect_scan_exhausted: bool,
     remaining: usize,
     lex_mode: LexMode,
     piped_stdin: bool,
+    piped_base_only: bool,
+    in_exact_only: bool,
     saw_piped_producer: bool,
 }
 
@@ -63,8 +70,8 @@ impl HostBudget {
         Self {
             input_bytes,
             inherited_redirect_bytes: 0,
-            synthetic_work_bytes: 0,
-            synthetic_work_count: 0,
+            synthetic_work: shell::SyntheticWork::default(),
+            synthetic_exact_work: shell::SyntheticWork::default(),
             redirect_scan_left: shell::redirect_scan_budget(input_bytes),
             redirect_scan_exhausted: false,
             remaining: input_bytes
@@ -72,8 +79,46 @@ impl HostBudget {
                 .clamp(MIN_HOST_BUDGET, MAX_HOST_BUDGET),
             lex_mode,
             piped_stdin,
+            piped_base_only: false,
+            in_exact_only: false,
             saw_piped_producer: false,
         }
+    }
+
+    fn new_with_piped_base_only(input_bytes: usize, lex_mode: LexMode) -> Self {
+        let mut budget = Self::new(input_bytes, lex_mode, true);
+        budget.piped_base_only = true;
+        budget
+    }
+
+    fn exact_work_used(&self) -> bool {
+        self.synthetic_exact_work.is_used()
+    }
+
+    fn is_base_work_limited(&self) -> bool {
+        self.synthetic_work.is_limited()
+    }
+
+    fn piped_eval_mode(&self) -> shell::PipedEvalMode {
+        if !self.piped_stdin {
+            shell::PipedEvalMode::Off
+        } else if self.piped_base_only {
+            shell::PipedEvalMode::BaseOnly
+        } else if self.in_exact_only {
+            shell::PipedEvalMode::ExactOnly
+        } else {
+            shell::PipedEvalMode::Both
+        }
+    }
+
+    fn with_exact_only<R>(&mut self, exact_only: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.in_exact_only;
+        if exact_only {
+            self.in_exact_only = true;
+        }
+        let res = f(self);
+        self.in_exact_only = prev;
+        res
     }
 
     fn is_redirect_scan_exhausted(&self) -> bool {
@@ -146,34 +191,101 @@ pub enum HostVerdict {
     Deny(String),
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_PIPED_READ_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_PIPED_LAST_FALLBACK_REASON: std::cell::Cell<(bool, bool)> =
+        const { std::cell::Cell::new((false, false)) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_piped_read_count() {
+    TEST_PIPED_READ_COUNT.with(|c| c.set(0));
+    TEST_PIPED_LAST_FALLBACK_REASON.with(|c| c.set((false, false)));
+}
+
+#[cfg(test)]
+pub(crate) fn test_piped_read_count() -> usize {
+    TEST_PIPED_READ_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn test_piped_last_fallback_reason() -> (bool, bool) {
+    TEST_PIPED_LAST_FALLBACK_REASON.with(std::cell::Cell::get)
+}
+
+struct CheckOutcome {
+    verdict: HostVerdict,
+    saw_piped_producer: bool,
+    redirect_exhausted: bool,
+    exact_work_used: bool,
+    base_work_limited: bool,
+}
+
 /// Decide sobre un comando completo, tal como lo pidió el agente.
 ///
 /// A.4 (red de seguridad con veto) y T-22c-2b-1 D1 (tercera lectura con entrada por tubería):
 /// 1. evalúa con el lexer nuevo (`LexMode::New`, sin entrada por tubería); si bloquea o el texto
 ///    es equivalente en el heredado (`is_legacy_equivalent`), termina;
 /// 2. evalúa con `LexMode::New` y entrada por tubería (`piped_stdin = true`) en contexto propio
-///    (`HostBudget` y `ClassifyCtx` separados); si bloquea, termina;
+///    (`HostBudget` y `ClassifyCtx` separados); si la pasada exacta trabajó y se agotó el
+///    recorrido de redirecciones o la pasada base quedó `limited` en cualquiera de los dos
+///    contextos, repite una vez en modo solo base (`main`) y toma el máximo entre el respaldo y la
+///    lectura con dos pasadas (o solo el respaldo si se agotó el recorrido); si bloquea, termina;
 /// 3. evalúa con el lexer heredado (`LexMode::Legacy`) en contexto propio y **solo si el heredado
 ///    bloquea vale el heredado**. Los atajos que conceden (`Container::Disposable`,
 ///    `routine_cleanup`) no conceden si alguna de las lecturas posteriores bloquea.
 pub fn check_command(command: &str) -> HostVerdict {
-    let (verdict_new, saw_piped_producer, _) =
-        check_command_with_options_tracked(command, LexMode::New, false);
-    if matches!(verdict_new, HostVerdict::Deny(_)) || shell::is_legacy_equivalent(command) {
-        return verdict_new;
+    let first = check_command_with_options_full(command, LexMode::New, false, false);
+    if matches!(first.verdict, HostVerdict::Deny(_)) || shell::is_legacy_equivalent(command) {
+        return first.verdict;
     }
-    if saw_piped_producer {
-        let (verdict_piped, _, redirect_exhausted) =
-            check_command_with_options_tracked(command, LexMode::New, true);
-        if !redirect_exhausted && matches!(verdict_piped, HostVerdict::Deny(_)) {
-            return verdict_piped;
+    if first.saw_piped_producer {
+        #[cfg(test)]
+        TEST_PIPED_READ_COUNT.with(|c| c.set(c.get() + 1));
+        let piped = check_command_with_options_full(command, LexMode::New, true, false);
+        if !piped.redirect_exhausted && matches!(piped.verdict, HostVerdict::Deny(_)) {
+            return piped.verdict;
+        }
+        if piped.exact_work_used && (piped.redirect_exhausted || piped.base_work_limited) {
+            #[cfg(test)]
+            {
+                TEST_PIPED_READ_COUNT.with(|c| c.set(c.get() + 1));
+                TEST_PIPED_LAST_FALLBACK_REASON
+                    .with(|c| c.set((piped.redirect_exhausted, piped.base_work_limited)));
+            }
+            let base = check_command_with_options_full(command, LexMode::New, true, true);
+            if !base.redirect_exhausted && matches!(base.verdict, HostVerdict::Deny(_)) {
+                return base.verdict;
+            }
         }
     }
     let verdict_legacy = check_command_with_options(command, LexMode::Legacy, false);
     if matches!(verdict_legacy, HostVerdict::Deny(_)) {
         verdict_legacy
     } else {
-        verdict_new
+        first.verdict
+    }
+}
+
+/// Igual que [`check_command`], pero forzando la tercera lectura en modo solo base (`main`, solo tests).
+#[cfg(test)]
+pub(crate) fn check_command_base_only(command: &str) -> HostVerdict {
+    let first = check_command_with_options_full(command, LexMode::New, false, false);
+    if matches!(first.verdict, HostVerdict::Deny(_)) || shell::is_legacy_equivalent(command) {
+        return first.verdict;
+    }
+    if first.saw_piped_producer {
+        let base = check_command_with_options_full(command, LexMode::New, true, true);
+        if !base.redirect_exhausted && matches!(base.verdict, HostVerdict::Deny(_)) {
+            return base.verdict;
+        }
+    }
+    let verdict_legacy = check_command_with_options(command, LexMode::Legacy, false);
+    if matches!(verdict_legacy, HostVerdict::Deny(_)) {
+        verdict_legacy
+    } else {
+        first.verdict
     }
 }
 
@@ -187,21 +299,48 @@ pub(crate) fn check_command_with_options(
     mode: LexMode,
     piped_stdin: bool,
 ) -> HostVerdict {
-    check_command_with_options_tracked(command, mode, piped_stdin).0
+    check_command_with_options_full(command, mode, piped_stdin, false).verdict
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn check_command_with_options_tracked(
     command: &str,
     mode: LexMode,
     piped_stdin: bool,
 ) -> (HostVerdict, bool, bool) {
-    let mut budget = HostBudget::new(command.len(), mode, piped_stdin);
-    let mut classify_ctx = ClassifyCtx::new_with_options(command.len(), mode, piped_stdin);
+    let out = check_command_with_options_full(command, mode, piped_stdin, false);
+    (out.verdict, out.saw_piped_producer, out.redirect_exhausted)
+}
+
+fn check_command_with_options_full(
+    command: &str,
+    mode: LexMode,
+    piped_stdin: bool,
+    piped_base_only: bool,
+) -> CheckOutcome {
+    let mut budget = if piped_stdin && piped_base_only {
+        HostBudget::new_with_piped_base_only(command.len(), mode)
+    } else {
+        HostBudget::new(command.len(), mode, piped_stdin)
+    };
+    let mut classify_ctx = if piped_stdin && piped_base_only {
+        ClassifyCtx::new_with_piped_base_only(command.len(), mode)
+    } else {
+        ClassifyCtx::new_with_options(command.len(), mode, piped_stdin)
+    };
     let verdict = check_command_depth(command, 0, &mut budget, &mut classify_ctx);
-    let saw = budget.saw_piped_producer || classify_ctx.saw_piped_producer();
+    let saw_piped_producer = budget.saw_piped_producer || classify_ctx.saw_piped_producer();
     let redirect_exhausted =
         budget.is_redirect_scan_exhausted() || classify_ctx.is_redirect_scan_exhausted();
-    (verdict, saw, redirect_exhausted)
+    let exact_work_used = budget.exact_work_used() || classify_ctx.exact_work_used();
+    let base_work_limited = budget.is_base_work_limited() || classify_ctx.is_base_work_limited();
+    CheckOutcome {
+        verdict,
+        saw_piped_producer,
+        redirect_exhausted,
+        exact_work_used,
+        base_work_limited,
+    }
 }
 
 fn check_command_depth(
@@ -221,15 +360,40 @@ fn check_command_depth(
         return HostVerdict::Deny(BUDGET_EXHAUSTED_REASON.to_owned());
     }
     let mode = budget.lex_mode;
+    let piped_mode = budget.piped_eval_mode();
     let parsed = shell::parse_for_eval(
         command,
         mode,
-        budget.piped_stdin,
+        piped_mode,
         budget.input_bytes,
-        &mut budget.synthetic_work_bytes,
-        &mut budget.synthetic_work_count,
+        &mut budget.synthetic_work,
+        &mut budget.synthetic_exact_work,
     );
     budget.note_parsed(&parsed);
+    check_parsed_depth(command, &parsed, depth, budget, classify_ctx)
+}
+
+/// Evalúa un [`shell::Parsed`] ya armado en la guarda del host (solo tests, C2).
+#[cfg(test)]
+pub(crate) fn check_parsed_for_test(command: &str, parsed: &shell::Parsed) -> HostVerdict {
+    let mut budget = HostBudget::new(command.len(), LexMode::New, true);
+    let mut classify_ctx = ClassifyCtx::new_with_options(command.len(), LexMode::New, true);
+    let verdict = check_parsed_depth(command, parsed, 0, &mut budget, &mut classify_ctx);
+    assert!(
+        !budget.is_redirect_scan_exhausted() && !classify_ctx.is_redirect_scan_exhausted(),
+        "check_parsed_for_test agotó redirect_scan en {command:?}"
+    );
+    verdict
+}
+
+fn check_parsed_depth(
+    command: &str,
+    parsed: &shell::Parsed,
+    depth: usize,
+    budget: &mut HostBudget,
+    classify_ctx: &mut ClassifyCtx,
+) -> HostVerdict {
+    let mode = budget.lex_mode;
     if parsed.truncated {
         return HostVerdict::Deny(LEXER_TRUNCATED_REASON.to_owned());
     }
@@ -250,7 +414,7 @@ fn check_command_depth(
     }
     let download_hit = match mode {
         LexMode::Legacy => download_and_execute_legacy(command),
-        LexMode::New => download_and_execute(command, &parsed, budget),
+        LexMode::New => download_and_execute(command, parsed, budget),
     };
     if budget.is_redirect_scan_exhausted() {
         return HostVerdict::Allow;
@@ -375,9 +539,12 @@ fn check_single_reading(
                     {
                         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                     }
-                    if let HostVerdict::Deny(reason) =
-                        check_command_depth(&r.target, depth + 1, budget, classify_ctx)
-                    {
+                    let verdict = budget.with_exact_only(r.exact_only, |budget| {
+                        classify_ctx.with_exact_only(r.exact_only, |classify_ctx| {
+                            check_command_depth(&r.target, depth + 1, budget, classify_ctx)
+                        })
+                    });
+                    if let HostVerdict::Deny(reason) = verdict {
                         return Some(reason);
                     }
                 }
@@ -546,13 +713,14 @@ fn cloud_tool_in_text(
     if !budget.consume(HOST_CALL_COST.saturating_add(text.len())) {
         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
     }
+    let piped_mode = budget.piped_eval_mode();
     let mut parsed = shell::parse_for_eval(
         text,
         budget.lex_mode,
-        budget.piped_stdin,
+        piped_mode,
         budget.input_bytes,
-        &mut budget.synthetic_work_bytes,
-        &mut budget.synthetic_work_count,
+        &mut budget.synthetic_work,
+        &mut budget.synthetic_exact_work,
     );
     budget.note_parsed(&parsed);
     if parsed.truncated {
@@ -573,6 +741,9 @@ fn cloud_tool_in_text(
                 redirects: inherited_redirects.to_vec(),
                 terminator: Terminator::End,
                 piped_to_next: false,
+                piped_base: false,
+                group: None,
+                stage: None,
             });
         } else {
             for cmd in &mut parsed.commands {
@@ -612,7 +783,9 @@ fn cloud_tool_unwrapped(
                     {
                         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                     }
-                    if let Some(hit) = cloud_tool_in_text(&r.target, &[], depth, budget) {
+                    if let Some(hit) = budget.with_exact_only(r.exact_only, |budget| {
+                        cloud_tool_in_text(&r.target, &[], depth, budget)
+                    }) {
                         return Some(hit);
                     }
                 }
@@ -646,7 +819,9 @@ fn cloud_tool_unwrapped(
                 {
                     return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                 }
-                if let Some(hit) = cloud_tool_in_text(&r.target, &[], depth, budget) {
+                if let Some(hit) = budget.with_exact_only(r.exact_only, |budget| {
+                    cloud_tool_in_text(&r.target, &[], depth, budget)
+                }) {
                     return Some(hit);
                 }
             }

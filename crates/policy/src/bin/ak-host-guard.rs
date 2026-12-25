@@ -10,9 +10,10 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use ak_policy::host_guard::DEADLINE;
+
 const MAX_EVENT_BYTES: u64 = 1 << 20;
 const STDIN_TIMEOUT: Duration = Duration::from_secs(2);
-const DEADLINE: Duration = Duration::from_secs(5);
 const EXIT_BLOCK: u8 = 2;
 
 fn block(message: &str) -> ExitCode {
