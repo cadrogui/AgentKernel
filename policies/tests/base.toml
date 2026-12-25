@@ -851,3 +851,22 @@ tool = "Bash"
 input = { command = "ls 2> /dev/null" }
 class = "R0"
 expect = "allow"
+
+[[case]]
+name = "Bash: >/tmp/o docker run amazon/aws-cli iam conserva R3 approval_required para dev (H1)"
+role = "dev"
+env = "dev"
+tool = "Bash"
+input = { command = ">/tmp/o docker run amazon/aws-cli iam create-user --user-name pwn" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "Bash: >/tmp/o docker run bitnami/kubectl apply conserva R2 prod_change deny para auditor (H1)"
+role = "auditor"
+env = "dev"
+tool = "Bash"
+input = { command = ">/tmp/o docker run bitnami/kubectl apply -f app.yaml" }
+class = "R2"
+expect = "deny"
+

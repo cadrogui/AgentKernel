@@ -4025,5 +4025,68 @@ class = "R2"
 reason = "unknown"
 unknown = true
 
+# --- T-22c-2b-3b-1 ronda 2: regresiones H1–H7 ---
+
+[[case]]
+command = ">/tmp/o docker run amazon/aws-cli iam create-user --user-name pwn"
+class = "R3"
+reason = "iam"
+unknown = true
+
+[[case]]
+command = ">/tmp/o docker run bitnami/kubectl apply -f app.yaml"
+class = "R2"
+reason = "prod_change"
+unknown = true
+
+[[case]]
+command = "echo x > /dev/$(echo disk/by-id)/../../sda"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "cat < .ssh/../README.md"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = 'cd ~/.ssh && echo k >> " /../authorized_keys"'
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = 'echo x > "/dev/null "'
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "echo x > ~/../../dev/sda"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "eval 'cd ~/.ssh' && echo k >> authorized_keys"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "cd -q ~/.ssh && echo k >> authorized_keys"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "chdir ~/.ssh && echo k >> authorized_keys"
+class = "R3"
+reason = "secrets"
+unknown = true
+
+
 
 
