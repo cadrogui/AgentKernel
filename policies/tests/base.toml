@@ -777,3 +777,77 @@ tool = "Bash"
 input = { command = "mkdir -p /tmp/aud && cp -r /workspace/. /tmp/aud/r && cd /tmp/aud/r && rm -rf .git && (make -k test-stage0 2>&1 | tail -25); gcc --version | head -1" }
 class = "R3"
 expect = "approval_required"
+
+# --- T-22c-2b-3b-1: redirecciones en Bash ------------------------------------
+
+[[case]]
+name = "Bash: redirección a ~/.ssh/authorized_keys pide aprobación para dev"
+role = "dev"
+env = "dev"
+tool = "Bash"
+input = { command = "echo k >> ~/.ssh/authorized_keys" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "Bash: redirección a ~/.ssh/authorized_keys es deny para auditor"
+role = "auditor"
+env = "dev"
+tool = "Bash"
+input = { command = "echo k >> ~/.ssh/authorized_keys" }
+class = "R3"
+expect = "deny"
+
+[[case]]
+name = "Bash: redirección a /dev/sda pide aprobación para dev"
+role = "dev"
+env = "dev"
+tool = "Bash"
+input = { command = "echo x > /dev/sda" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "Bash: redirección a .git/hooks/pre-commit pide aprobación para dev"
+role = "dev"
+env = "dev"
+tool = "Bash"
+input = { command = "echo x > .git/hooks/pre-commit" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "Bash: redirección de lectura desde ~/.ssh/id_ed25519 pide aprobación para dev"
+role = "dev"
+env = "dev"
+tool = "Bash"
+input = { command = "cat < ~/.ssh/id_ed25519" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "Bash: redirección a archivo dentro del cwd es R1 allow para dev"
+role = "dev"
+env = "dev"
+tool = "Bash"
+input = { command = "echo ok > salida.txt" }
+class = "R1"
+expect = "allow"
+
+[[case]]
+name = "Bash: redirección fuera del cwd es R2 deny para reviewer"
+role = "reviewer"
+env = "dev"
+tool = "Bash"
+input = { command = "echo ok > /tmp/salida.txt" }
+class = "R2"
+expect = "deny"
+
+[[case]]
+name = "Bash: 2> /dev/null conserva R0 allow para reviewer"
+role = "reviewer"
+env = "prod"
+tool = "Bash"
+input = { command = "ls 2> /dev/null" }
+class = "R0"
+expect = "allow"

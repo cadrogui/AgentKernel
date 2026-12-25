@@ -2373,6 +2373,7 @@ reason = "data_destruction"
 command = ">/tmp/o kubectl delete ns prod"
 class = "R3"
 reason = "data_destruction"
+unknown = true
 
 [[case]]
 command = "&>/dev/null kubectl delete ns prod"
@@ -2926,8 +2927,8 @@ unknown = false
 
 [[case]]
 command = "echo 'kubectl delete ns prod' > plan.txt"
-class = "R0"
-reason = "read_only"
+class = "R1"
+reason = "reversible"
 unknown = false
 
 [[case]]
@@ -3890,5 +3891,139 @@ command = "echo 'if true; then echo a; fi | docker run sh -c docker\\ volume\\ p
 class = "R3"
 reason = "data_destruction"
 unknown = true
+
+# T-22c-2b-3b-1: piso de riesgo por redirecciones de escritura y lectura (resolución léxica pura)
+[[case]]
+command = "echo x > ~/.ssh/authorized_keys"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "cat k >> /root/.ssh/authorized_keys"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "echo x > .git/hooks/pre-commit"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "echo x > /dev/sda"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "echo x > /tmp/../dev/sda"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "echo x > /etc/passwd"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "sh -c 'echo x > ~/.ssh/authorized_keys'"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "ls 2> /dev/null"
+class = "R0"
+reason = "read_only"
+unknown = false
+
+[[case]]
+command = "echo x > /dev/fd/3"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "echo k >> \"$HOME/.ssh/authorized_keys\""
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "echo k > ~root/.ssh/authorized_keys"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "echo x > .git/hooks/$H"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "echo x > /dev/sd$N"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "cat < ~/.ssh/id_ed25519"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "cat < README.md"
+class = "R0"
+reason = "read_only"
+unknown = false
+
+[[case]]
+command = "git diff > ~/.ssh/authorized_keys"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "{ echo a; } > ~/.ssh/authorized_keys"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "( echo a ) > ~/.ssh/authorized_keys"
+class = "R3"
+reason = "secrets"
+unknown = true
+
+[[case]]
+command = "cd ~/.ssh && echo k >> authorized_keys"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "cd .git/hooks && echo x > pre-commit"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "cd ~/.aws && cat < config"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "cd /tmp && echo x > out.txt"
+class = "R2"
+reason = "unknown"
+unknown = true
+
 
 
