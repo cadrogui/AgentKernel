@@ -490,7 +490,7 @@ fn a_foreign_container_on_the_sandbox_network_stops_the_worker() {
 #[test]
 #[ignore = "requiere Docker y la imagen ak-sandbox-test (just test-sandbox)"]
 fn docker_probe_delivers_oauth_token_on_fd3_and_scrubs_relay_var() {
-    use ak_drivers::{Invocation, Launcher, OAuthToken};
+    use ak_drivers::{Invocation, Launcher, OAuthToken, SandboxNetwork};
     use std::process::Stdio;
 
     let owner = Owner::new();
@@ -522,6 +522,7 @@ print $data;
         verifier: false,
         tool_job: None,
         oauth_token: Some(OAuthToken::new(token)),
+        network: SandboxNetwork::Disabled,
     };
     let out = l
         .command(&inv)
@@ -559,7 +560,7 @@ print $data;
 #[test]
 #[ignore = "requiere Docker y la imagen ak-sandbox-test (just test-sandbox)"]
 fn docker_run_relay_delivers_oauth_token_on_fd3_and_blocks_proc_1_environ() {
-    use ak_drivers::{Invocation, Launcher, OAuthToken};
+    use ak_drivers::{Invocation, Launcher, OAuthToken, SandboxNetwork};
     use std::process::Stdio;
 
     let owner = Owner::new();
@@ -610,6 +611,7 @@ print $data . "\n";
         verifier: false,
         tool_job: None,
         oauth_token: Some(OAuthToken::new(token)),
+        network: SandboxNetwork::Sandbox,
     };
     let child = l
         .command(&inv)
@@ -664,6 +666,7 @@ close($f);
         verifier: false,
         tool_job: None,
         oauth_token: Some(OAuthToken::new("ak-test-con\nsalto")),
+        network: SandboxNetwork::Sandbox,
     };
     let bad_child = l
         .command(&bad_inv)
@@ -906,7 +909,7 @@ fn run_seccomp_probe_with_launcher(
     verifier: bool,
     tool_job: Option<ak_domain::ToolJobId>,
 ) -> String {
-    use ak_drivers::{Invocation, Launcher};
+    use ak_drivers::{Invocation, Launcher, SandboxNetwork};
     use std::process::Stdio;
 
     let env = SandboxEnv::new();
@@ -915,6 +918,11 @@ fn run_seccomp_probe_with_launcher(
         target: CONTAINER_INPUT.into(),
         read_only: true,
     }];
+    let network = if run_id.is_some() && !verifier && tool_job.is_none() {
+        SandboxNetwork::Sandbox
+    } else {
+        SandboxNetwork::Disabled
+    };
     let inv = Invocation {
         program: Path::new("/bin/sh"),
         args: vec!["-c".into(), SECCOMP_PROBE_CMD.into()],
@@ -925,6 +933,7 @@ fn run_seccomp_probe_with_launcher(
         verifier,
         tool_job,
         oauth_token: None,
+        network,
     };
     let child = l
         .command(&inv)

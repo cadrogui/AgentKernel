@@ -1,8 +1,9 @@
 //! Ejecución de un verificador en el sandbox de la corrida (ADR-0042). Usa el mismo
 //! [`Launcher`] que el agente con `verifier = true`: en Docker, contenedor propio como `agent`,
-//! sin capacidades, con los mismos límites y red; en host, grupo de procesos propio. El entorno
-//! es mínimo (sin las credenciales del agente). Un verificador que no termina se mata al vencer
-//! su tope.
+//! sin capacidades, con los mismos límites y sin red (`--network none` por defecto, ADR-0076 §4;
+//! excepción explícita vía [`SandboxExec::with_network`]); en host, grupo de procesos propio. El
+//! entorno es mínimo (sin las credenciales del agente). Un verificador que no termina se mata al
+//! vencer su tope.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use ak_domain::RunId;
-use ak_drivers::{CancelFlag, Invocation, Launcher, Mount, SandboxEnv};
+use ak_drivers::{CancelFlag, Invocation, Launcher, Mount, SandboxEnv, SandboxNetwork};
 
 use crate::EVIDENCE_TAIL_BYTES;
 
@@ -71,6 +72,8 @@ pub struct SandboxExec {
     /// La activa el latido de la verificación si se perdió el lease: lo que está corriendo se
     /// mata y no se lanza nada más (E8-S8).
     cancel: CancelFlag,
+    /// Política de red del verificador (ADR-0076 §4): desactivada por defecto.
+    network: SandboxNetwork,
 }
 
 impl SandboxExec {
@@ -90,6 +93,7 @@ impl SandboxExec {
             env,
             redact_with,
             cancel: CancelFlag::new(),
+            network: SandboxNetwork::Disabled,
         }
     }
 
@@ -105,6 +109,15 @@ impl SandboxExec {
         let mut this = self.clone();
         this.env.set(key, value);
         this.redact_with.set(format!("{key}#verifier"), value);
+        this
+    }
+
+    /// Mismo sandbox con acceso a la red del sandbox (ADR-0076 §4): excepción explícita solo
+    /// para `CanaryCheck`. Devuelve una copia para que los demás verificadores de la misma
+    /// suite sigan sin red.
+    pub fn with_network(&self) -> Self {
+        let mut this = self.clone();
+        this.network = SandboxNetwork::Sandbox;
         this
     }
 
@@ -144,6 +157,7 @@ impl SandboxExec {
             verifier: true,
             tool_job: None,
             oauth_token: None,
+            network: self.network,
         };
         let spawned = self.launcher.command(&invocation).and_then(|mut cmd| {
             cmd.stdin(Stdio::null())

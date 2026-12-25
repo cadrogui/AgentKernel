@@ -18,7 +18,7 @@ use crate::env::SandboxEnv;
 use crate::factory::ProfileSpec;
 use crate::handoff::Handoff;
 use crate::kinds::{HarnessKind, ProviderKind};
-use crate::launcher::{HostLauncher, Invocation, Launcher, OAuthToken};
+use crate::launcher::{HostLauncher, Invocation, Launcher, OAuthToken, SandboxNetwork};
 use crate::port::{FailureKind, Harness, ProviderAdapter, RunOutcome, RunRequest, RunResult};
 use crate::subscription::{OAUTH_TOKEN_ENV, is_blocked};
 use crate::trace::TraceWriter;
@@ -139,6 +139,7 @@ impl ClaudeCodeCli {
             verifier: false,
             tool_job: None,
             oauth_token,
+            network: SandboxNetwork::Disabled,
         };
         self.launcher
             .command(&invocation)
@@ -210,6 +211,7 @@ impl ClaudeCodeCli {
             verifier: false,
             tool_job: None,
             oauth_token,
+            network: SandboxNetwork::Sandbox,
         };
         // El launcher da grupo de procesos propio (host) o contenedor propio (Docker): al
         // vencer el tope se mata todo, incluidos los nietos que retendrían el pipe.

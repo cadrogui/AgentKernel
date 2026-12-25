@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ak_domain::RunId;
-use ak_drivers::{CancelFlag, HostLauncher, RunOutcome, SandboxEnv};
+use ak_drivers::{
+    CancelFlag, HostLauncher, Invocation, Launcher, RunOutcome, SandboxEnv, SandboxExit,
+    SandboxHandle, SandboxNetwork,
+};
 use ak_verifiers::{
     BasePin, BasePins, BoxFuture, CheckResult, CredentialPhase, DeployOutcome, DeployRecorder,
     DeployReport, FailReason, GithubApi, GitlabApi, SandboxExec, SloSource, Suite, SuiteDeps,
@@ -558,4 +561,118 @@ async fn an_unreadable_deployment_never_carries_the_token_into_the_deploy_report
     let report = serde_json::to_string(&reports[0]).unwrap();
     assert!(report.contains("deployment ilegible"), "{report}");
     assert!(!report.contains(TOKEN), "{report}");
+}
+
+/// ADR-0076 §4: en una suite mixta (`canary` + `command`), solo `canary` pide red (tanto en
+/// `pin_base` como en `verify`) sobre su copia de `SandboxExec`; el verificador `command` de la
+/// misma suite corre siempre con `SandboxNetwork::Disabled`.
+#[tokio::test]
+async fn mixed_suite_enables_network_only_for_canary_not_command() {
+    #[derive(Debug, Default)]
+    struct RecordingLauncher {
+        calls: Mutex<Vec<(String, bool, SandboxNetwork)>>,
+    }
+
+    impl Launcher for RecordingLauncher {
+        fn command(&self, invocation: &Invocation<'_>) -> std::io::Result<std::process::Command> {
+            let script = invocation
+                .args
+                .last()
+                .map(|a| a.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.calls
+                .lock()
+                .unwrap()
+                .push((script, invocation.verifier, invocation.network));
+            HostLauncher.command(invocation)
+        }
+
+        fn handle(
+            &self,
+            invocation: &Invocation<'_>,
+            child: &std::process::Child,
+        ) -> SandboxHandle {
+            HostLauncher.handle(invocation, child)
+        }
+
+        fn kill(&self, handle: &SandboxHandle) {
+            HostLauncher.kill(handle);
+        }
+
+        fn finish(&self, handle: &SandboxHandle) -> SandboxExit {
+            HostLauncher.finish(handle)
+        }
+    }
+
+    let cluster = Cluster::new(3);
+    let ports = Ports::new(vec![Ok(0.0)]);
+    let mut specs = spec(1, 1);
+    specs.push(VerifierSpec::Command {
+        name: "tests".into(),
+        run: "echo suite-command-marker".into(),
+        timeout_secs: Some(10),
+    });
+    let suite = Suite::from_specs(&specs, &ports.deps());
+
+    let recorder = Arc::new(RecordingLauncher::default());
+    let path = format!(
+        "{}:{}",
+        cluster.root.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let sandbox = SandboxExec::new(
+        Arc::clone(&recorder) as Arc<dyn Launcher>,
+        RunId::from_uuid(Uuid::from_u128(42)),
+        cluster.root.join("work"),
+        Vec::new(),
+        SandboxEnv::new().with("PATH", path),
+        SandboxEnv::new().with("CLAUDE_CODE_OAUTH_TOKEN", AGENT_SECRET),
+    );
+
+    let pins = suite.pin_bases(&sandbox, &cluster.root.join("work")).await;
+    cluster.set("revision", "4");
+    let head: Option<String> = None;
+    let ctx = VerifyContext {
+        sandbox: &sandbox,
+        head_ref: &head,
+        base_pins: &pins,
+    };
+    let verdict = suite.run(&RunOutcome::Completed, &ctx).await;
+    assert!(verdict.passed, "{verdict:?}");
+
+    let calls = recorder.calls.lock().unwrap();
+    let command_calls: Vec<_> = calls
+        .iter()
+        .filter(|(script, _, _)| script.contains("suite-command-marker"))
+        .collect();
+    let canary_calls: Vec<_> = calls
+        .iter()
+        .filter(|(script, _, _)| script.contains("kubectl"))
+        .collect();
+
+    assert_eq!(
+        command_calls.len(),
+        1,
+        "se esperaba una llamada de command: {calls:?}"
+    );
+    assert!(
+        canary_calls.len() >= 2,
+        "se esperaban llamadas de canary en pin_base y verify: {calls:?}"
+    );
+    for (script, verifier, network) in &command_calls {
+        assert!(*verifier, "command debe correr como verificador: {script}");
+        assert_eq!(
+            *network,
+            SandboxNetwork::Disabled,
+            "command en suite mixta debe correr sin red: {script}"
+        );
+    }
+    for (script, verifier, network) in &canary_calls {
+        assert!(*verifier, "canary debe correr como verificador: {script}");
+        assert_eq!(
+            *network,
+            SandboxNetwork::Sandbox,
+            "canary debe recibir la excepción de red: {script}"
+        );
+    }
 }

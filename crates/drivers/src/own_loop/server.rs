@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::claude_cli::stream::RTK_GAIN_TYPE;
 use crate::env::SandboxEnv;
-use crate::launcher::{Invocation, Launcher, SandboxExit, SandboxHandle};
+use crate::launcher::{Invocation, Launcher, SandboxExit, SandboxHandle, SandboxNetwork};
 use crate::port::{CancelFlag, RunRequest};
 
 /// El servidor, embebido: no vive en la imagen (como `ak-tool-run.sh`).
@@ -112,6 +112,7 @@ impl ToolServer {
             verifier: false,
             tool_job: None,
             oauth_token: None,
+            network: SandboxNetwork::Sandbox,
         };
         let mut child = launcher
             .command(&invocation)

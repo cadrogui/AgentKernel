@@ -3734,3 +3734,132 @@ async fn worker_docker_enforces_non_dumpable_cli_in_prod_and_staging(pool: PgPoo
     .await
     .expect("con /usr/local/bin/claude 0711 root:root, Worker::new debe arrancar en prod");
 }
+
+/// ADR-0076 §4 (Docker real): con una red de sandbox con proxy levantada, un verificador
+/// `command` corre con `--network none` y sin variables de proxy (no puede conectarse al proxy ni
+/// ve otra interfaz que `lo`), mientras que la corrida del agente sí llega al proxy (control
+/// positivo, L-1031).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+#[ignore = "requiere Docker, ak-sandbox-test:dev y ak-egress:dev (just test-sandbox)"]
+async fn verifier_cannot_reach_proxy_while_agent_run_can(pool: PgPool) {
+    struct SandboxNet(String);
+
+    impl SandboxNet {
+        fn up() -> Self {
+            let name = format!("ak-t26b1-{}", uuid::Uuid::now_v7().simple());
+            let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../scripts/sandbox-net.sh");
+            let status = Command::new(&script)
+                .args(["up", &name])
+                .status()
+                .expect("ejecutar sandbox-net.sh up");
+            assert!(status.success(), "sandbox-net.sh up {name} falló");
+            Self(name)
+        }
+
+        fn proxy_ip(&self) -> String {
+            let fmt = format!(
+                "{{{{(index .NetworkSettings.Networks \"{}\").IPAddress}}}}",
+                self.0
+            );
+            let out = Command::new("docker")
+                .args(["inspect", "-f", &fmt, &format!("{}-egress", self.0)])
+                .output()
+                .expect("docker inspect del proxy");
+            assert!(
+                out.status.success(),
+                "docker inspect falló: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let ip = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            assert!(!ip.is_empty(), "IP del proxy vacía en la red {}", self.0);
+            ip
+        }
+    }
+
+    impl Drop for SandboxNet {
+        fn drop(&mut self) {
+            let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../scripts/sandbox-net.sh");
+            let _ = Command::new(&script).args(["down", &self.0]).status();
+        }
+    }
+
+    let net = SandboxNet::up();
+    let proxy_ip = net.proxy_ip();
+    let proxy_url = format!("http://{}-egress:3128", net.0);
+
+    let (s, mut config) = docker_config("egress", "256m");
+    let owner = owner_of(&s);
+    let _cleanup = Cleanup(owner);
+    if let SandboxMode::Docker(ref mut ds) = config.sandbox {
+        ds.network = net.0.clone();
+        ds.proxy = Some(proxy_url);
+    }
+    config
+        .agent_env
+        .set("FAKE_EGRESS_HOSTS", "example.com api.anthropic.com");
+    config.allowed_env.push("FAKE_EGRESS_HOSTS".into());
+
+    // El verificador `command` comprueba dentro de `ak-verify-*`:
+    // 1. ninguna de las cinco variables de proxy está definida;
+    // 2. no hay interfaz `eth0` ni rutas en `/proc/net/route` (solo `lo`);
+    // 3. abrir una conexión TCP a `<proxy_ip>:3128` falla (sin ruta al proxy).
+    let verify_cmd = format!(
+        "perl -MIO::Socket::INET -e '\
+         for my $v (qw(HTTPS_PROXY HTTP_PROXY https_proxy http_proxy NO_PROXY)) {{ \
+             die \"proxy_env_present:$v=$ENV{{$v}}\" if exists $ENV{{$v}}; \
+         }} \
+         die \"eth0_present\" if -e \"/sys/class/net/eth0\"; \
+         open(my $rfh, \"<\", \"/proc/net/route\") or die \"route:$!\"; \
+         my @routes = <$rfh>; close($rfh); \
+         die \"unexpected_routes:\" . scalar(@routes) if @routes > 1; \
+         my $sock = IO::Socket::INET->new(PeerHost => \"{proxy_ip}\", PeerPort => 3128, Proto => \"tcp\", Timeout => 3); \
+         die \"proxy_reachable\" if $sock; \
+         print \"isolated_ok\\n\";'"
+    );
+
+    let id = new_issue(
+        &pool,
+        "Verificador sin red con proxy activo",
+        Some(&verify_cmd),
+        1,
+    )
+    .await;
+    let mut w = worker(&pool, config).await;
+
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let report = &reports[0];
+    assert_eq!(report.outcome, "completed");
+    assert_eq!(
+        issue(&pool, id).await.state,
+        IssueState::Done,
+        "el verificador debía pasar comprobando ausencia de red y de proxy; veredicto={:?}",
+        report.verdict
+    );
+
+    // Control positivo (L-1031): la corrida del agente sí llegó al proxy de la red del sandbox.
+    let egress = std::fs::read_to_string(
+        s.workspaces
+            .path()
+            .join(report.run_id.to_string())
+            .join(".record/egress"),
+    )
+    .expect("leer .record/egress de la corrida");
+    assert!(!egress.contains("abierto"), "{egress}");
+    assert!(
+        egress.contains("proxy example.com: HTTP/1.1 403"),
+        "la corrida debía llegar al proxy y recibir 403 para example.com: {egress}"
+    );
+    let allowed = egress
+        .lines()
+        .find(|l| l.starts_with("proxy api.anthropic.com"))
+        .expect("faltó línea de api.anthropic.com en .record/egress");
+    assert!(
+        !allowed.contains("403"),
+        "api.anthropic.com debía pasar el filtro del proxy: {egress}"
+    );
+
+    drop(net);
+}

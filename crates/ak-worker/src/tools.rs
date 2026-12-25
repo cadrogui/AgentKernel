@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ak_domain::{RunId, TenantId, ToolJobId};
-use ak_drivers::{CancelFlag, Invocation, Launcher, Mount, SandboxEnv, SandboxHandle};
+use ak_drivers::{
+    CancelFlag, Invocation, Launcher, Mount, SandboxEnv, SandboxHandle, SandboxNetwork,
+};
 use ak_policy::repos::RepoRegistry;
 use ak_scheduler::Scheduler;
 use ak_store::objects::ObjectStore;
@@ -523,6 +525,30 @@ impl Executed {
     }
 }
 
+/// Arma la invocación de una herramienta larga: sin privilegios de corrida, sin token OAuth y
+/// siempre sin red (`SandboxNetwork::Disabled`, ADR-0076 §4).
+fn build_tool_invocation<'a>(
+    job_id: Uuid,
+    run_id: RunId,
+    args: Vec<std::ffi::OsString>,
+    env: &'a SandboxEnv,
+    cwd: &'a Path,
+    mounts: &'a [Mount],
+) -> Invocation<'a> {
+    Invocation {
+        program: Path::new("/bin/sh"),
+        args,
+        env,
+        cwd: Some(cwd),
+        mounts,
+        run_id: Some(run_id),
+        verifier: false,
+        tool_job: Some(ToolJobId::from_uuid(job_id)),
+        oauth_token: None,
+        network: SandboxNetwork::Disabled,
+    }
+}
+
 /// Corre el contenedor (o el proceso, en modo host) con su tope y lee lo que dejó.
 fn execute(
     ctx: &ToolContext,
@@ -586,25 +612,16 @@ fn execute(
             )
         }
     };
-    let invocation = Invocation {
-        program: Path::new("/bin/sh"),
-        args: vec![
-            "-c".into(),
-            WRAPPER.into(),
-            "ak-tool".into(),
-            job.command.clone().into(),
-            tool_dir.into(),
-            max.to_string().into(),
-            filter.into(),
-        ],
-        env: &env,
-        cwd: Some(&cwd),
-        mounts: &mounts,
-        run_id: Some(job.run_id),
-        verifier: false,
-        tool_job: Some(ToolJobId::from_uuid(job.id)),
-        oauth_token: None,
-    };
+    let args = vec![
+        "-c".into(),
+        WRAPPER.into(),
+        "ak-tool".into(),
+        job.command.clone().into(),
+        tool_dir.into(),
+        max.to_string().into(),
+        filter.into(),
+    ];
+    let invocation = build_tool_invocation(job.id, job.run_id, args, &env, &cwd, &mounts);
     let spawned = ctx.launcher.command(&invocation).and_then(|mut cmd| {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -937,5 +954,24 @@ mod tests {
             key.as_str(),
             "traces/00000000-0000-0000-0000-000000000001/tools/00000000-0000-0000-0000-000000000007.log"
         );
+    }
+
+    #[test]
+    fn long_tool_invocation_disables_network() {
+        let job_id = Uuid::from_u128(11);
+        let run_id = RunId::from_uuid(Uuid::from_u128(13));
+        let env = SandboxEnv::new();
+        let inv = build_tool_invocation(
+            job_id,
+            run_id,
+            vec!["-c".into(), "make test".into()],
+            &env,
+            Path::new(CONTAINER_WORKDIR),
+            &[],
+        );
+        assert_eq!(inv.network, SandboxNetwork::Disabled);
+        assert_eq!(inv.tool_job, Some(ToolJobId::from_uuid(job_id)));
+        assert!(!inv.verifier);
+        assert!(inv.oauth_token.is_none());
     }
 }
