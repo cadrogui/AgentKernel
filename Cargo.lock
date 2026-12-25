@@ -204,6 +204,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ak-egress-proxy"
+version = "0.0.0"
+dependencies = [
+ "ak-net-guard",
+ "chrono",
+ "ipnet",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "ak-enricher"
 version = "0.0.0"
 dependencies = [
