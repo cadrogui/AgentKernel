@@ -6,6 +6,7 @@
 /policies/          @mikelcarozzi
 /roles/             @mikelcarozzi
 /infra/versions.toml @mikelcarozzi
+/infra/egress/      @mikelcarozzi
 /.github/CODEOWNERS @mikelcarozzi
 # La guarda del invariante 1 y el CI no se debilitan sin revisión.
 /scripts/lint-arch.sh          @mikelcarozzi

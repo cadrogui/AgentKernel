@@ -208,6 +208,10 @@ egress-build:
 sandbox-net action="up" name="ak-sandbox": egress-build
     scripts/sandbox-net.sh {{action}} {{name}}
 
+# Verifica herméticamente el proxy de egress sin salir a Internet (infra/egress)
+egress-verify *args:
+    scripts/egress-verify.sh {{args}}
+
 # Comprueba los requisitos previos para la primera corrida con la CLI real en Docker (sin leer el token)
 preflight-real-run:
     scripts/preflight-real-run.sh
