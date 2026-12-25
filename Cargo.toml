@@ -14,6 +14,7 @@ ak-channels-telegram = { path = "crates/channels-telegram" }
 ak-cli = { path = "crates/cli" }
 ak-context = { path = "crates/context" }
 ak-domain = { path = "crates/domain" }
+ak-egress-proxy = { path = "crates/egress-proxy" }
 ak-enricher = { path = "crates/enricher" }
 ak-broker = { path = "crates/broker" }
 ak-hooks = { path = "crates/hooks" }
@@ -21,6 +22,7 @@ ak-notify = { path = "crates/notify" }
 ak-ingress = { path = "crates/ingress" }
 ak-drivers = { path = "crates/drivers" }
 ak-ledger = { path = "crates/ledger" }
+ak-net-guard = { path = "crates/net-guard" }
 ak-policy = { path = "crates/policy" }
 ak-rules = { path = "crates/rules" }
 ak-scheduler = { path = "crates/scheduler" }

@@ -204,6 +204,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ak-egress-proxy"
+version = "0.0.0"
+dependencies = [
+ "ak-net-guard",
+ "chrono",
+ "ipnet",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "ak-enricher"
 version = "0.0.0"
 dependencies = [
@@ -255,6 +270,7 @@ name = "ak-hooks"
 version = "0.0.0"
 dependencies = [
  "ak-domain",
+ "ak-net-guard",
  "ak-store",
  "ak-telemetry",
  "axum",
@@ -314,6 +330,13 @@ dependencies = [
  "tokio",
  "toml",
  "uuid",
+]
+
+[[package]]
+name = "ak-net-guard"
+version = "0.0.0"
+dependencies = [
+ "ipnet",
 ]
 
 [[package]]

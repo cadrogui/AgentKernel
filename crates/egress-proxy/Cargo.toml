@@ -1,0 +1,27 @@
+[package]
+name = "ak-egress-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ak-egress-proxy"
+path = "src/main.rs"
+
+[dependencies]
+ak-net-guard = { workspace = true }
+chrono = { workspace = true, features = ["clock"] }
+ipnet = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
