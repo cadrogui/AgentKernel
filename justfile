@@ -200,9 +200,9 @@ sandbox-test-image:
     docker image inspect "$AK_SANDBOX_BASE_IMAGE" >/dev/null 2>&1 || scripts/sandbox-build.sh "$AK_SANDBOX_BASE_IMAGE"
     docker build -q -f infra/sandbox/test.Dockerfile --build-arg BASE_IMAGE="$AK_SANDBOX_BASE_IMAGE" --build-context kubectl=crates/verifiers/tests/fixtures -t "$AK_SANDBOX_TEST_IMAGE" crates/drivers/tests/fixtures
 
-# Imagen del proxy de egress con lista blanca (infra/egress, ADR-0019)
-egress-build:
-    docker build -q -t ak-egress:dev infra/egress
+# Imagen del proxy de egress propio con lista blanca exacta (infra/egress, ADR-0076 §5)
+egress-build tag="ak-egress:dev":
+    scripts/egress-build.sh {{tag}} -q
 
 # Red interna del sandbox + proxy de egress (up|down); el worker la usa con AK_SANDBOX_NETWORK y AK_SANDBOX_PROXY
 sandbox-net action="up" name="ak-sandbox": egress-build
@@ -211,6 +211,10 @@ sandbox-net action="up" name="ak-sandbox": egress-build
 # Verifica herméticamente el proxy de egress sin salir a Internet (infra/egress)
 egress-verify *args:
     scripts/egress-verify.sh {{args}}
+
+# Prueba hermética opt-in del proxy con el binario real de la CLI (requiere AK_EGRESS_VERIFY_CLI=1 y visto bueno humano)
+egress-verify-cli *args:
+    scripts/egress-verify-cli.sh {{args}}
 
 # Comprueba los requisitos previos para la primera corrida con la CLI real en Docker (sin leer el token)
 preflight-real-run:
