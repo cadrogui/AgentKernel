@@ -13,7 +13,7 @@ La idea en una línea: un sistema operativo con compilador JIT. El LLM es el int
 ## Estructura
 
 - `crates/`: todo el código Rust (plano de control y de ejecución). Workspace Cargo con 24 crates (`ak-<nombre>`, incluido `ak-telemetry`); la mayoría todavía son esqueletos.
-- `scripts/`: `lint-arch.sh` (guarda del invariante 1) y su prueba negativa; `sandbox-build.sh`, `sandbox-build-args.sh` y `sandbox-verify.sh` (imagen del sandbox); `sandbox-net.sh` y `egress-verify.sh` (red interna y verificación hermética del proxy de egress).
+- `scripts/`: `lint-arch.sh` (guarda del invariante 1) y su prueba negativa; `sandbox-build.sh`, `sandbox-build-args.sh` y `sandbox-verify.sh` (imagen del sandbox); `egress-build.sh`, `egress-image-fingerprint.sh`, `sandbox-net.sh`, `egress-verify.sh` y `egress-verify-cli.sh` (imagen, huella, red interna y verificación hermética del proxy de egress propio).
 - `.githooks/`: pre-commit con fmt y clippy (`just install-hooks`).
 - `.github/`: CI (`workflows/ci.yml`) y `CODEOWNERS`.
 - `python/`: solo el adaptador de Teams y, si hace falta, el arnés del Agent SDK.
@@ -170,8 +170,10 @@ Con `AK_SANDBOX=docker` cada corrida es un contenedor `ak-run-<run_id>` de la im
 - `just sandbox-test-image`: imagen de test `ak-sandbox-test:dev` (la base más el `claude` FALSO en `/opt/fake-claude`). Solo construye la imagen base si no existe; después de cualquier cambio en `infra/sandbox/Dockerfile`, reconstruí primero la base con `just sandbox-build` antes de correr `just test-sandbox`.
 - `just demo-docker`: el demo con cada corrida en su contenedor (claude FALSO, sin red).
 - `just test-sandbox`: tests con Docker real (contenedor, OOM, timeout, red, proxy, reconciliador con 5 workers muertos).
-- `just sandbox-net [up|down] [red]`: red interna `ak-sandbox` y proxy `ak-sandbox-egress` (tinyproxy, `infra/egress/allowlist`). Usarla con `AK_SANDBOX_NETWORK=ak-sandbox AK_SANDBOX_PROXY=http://ak-sandbox-egress:3128`.
-- `just egress-verify [--egress-dir <dir>] [--strict]`: verifica herméticamente sin salir a Internet qué permite y qué bloquea `infra/egress/`.
+- `just egress-build [tag]`: construye la imagen del proxy de egress propio (`ak-egress-proxy`, por defecto `ak-egress:dev`) sobre las imágenes fijadas en `infra/versions.toml`.
+- `just sandbox-net [up|down] [red]`: red interna `ak-sandbox` y proxy `ak-sandbox-egress` (`ak-egress-proxy`, lista exacta en `infra/egress/allowlist`). Usarla con `AK_SANDBOX_NETWORK=ak-sandbox AK_SANDBOX_PROXY=http://ak-sandbox-egress:3128`.
+- `just egress-verify [--allowlist <archivo>] [--egress-dir <dir>] [--strict]`: verifica herméticamente sin salir a Internet qué permite y qué bloquea `infra/egress/` (incluyendo anti-SSRF sin `AK_EGRESS_ALLOW_CIDRS`, SNI, `ClientHello` grande y registro de metadatos).
+- `AK_EGRESS_VERIFY_CLI=1 just egress-verify-cli`: prueba hermética opt-in del proxy con el binario real `/usr/local/bin/claude` y un token inventado por FD 3 (requiere visto bueno humano; no la corre ninguna otra receta ni test).
 
 ## Adaptador de Slack (E7-S1, E7-S3, ADR-0027)
 
