@@ -3493,11 +3493,402 @@ class = "R2"
 reason = "unknown"
 unknown = true
 
+# --- T-22c-2b-2a ronda 2 (H1 y H3): marcos de anotación sin cerrar y [[ … ]] ---
 
+[[case]]
+command = "( arr=(for a); echo 'kubectl delete ns prod' ) | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
 
+[[case]]
+command = "( arr=(if a); echo 'kubectl delete ns prod' ) | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
 
+[[case]]
+command = "( ! for; echo 'kubectl delete ns prod' ) | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
 
+[[case]]
+command = "arr=(for a; echo 'kubectl delete ns prod') | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
 
+[[case]]
+command = "( [[ a == a && if == if ]]; echo 'kubectl delete ns prod' ) | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
 
+[[case]]
+command = "( [[ a == a && for == for ]]; echo 'kubectl delete ns prod' ) | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "( [[ a == a && { == x ]]; echo 'kubectl delete ns prod' ) | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo $'\\'' \"$( ( [[ a == a && if == if ]] ) )\" ; kubectl delete ns prod # '"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = 'echo "$(arr=(for a b); echo x)" "; kubectl delete ns prod"'
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = '''echo "$( (echo a; for) )" '$(kubectl delete ns prod)' '''
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = 'echo "$( ( { ) )"; ls'
+class = "R0"
+reason = "read_only"
+
+[[case]]
+command = '''echo "$(arr=(for a b); echo x)" 'kubectl delete ns prod' '''
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = '''echo "$(arr=(for a); echo x) '; kubectl delete ns prod; echo '"'''
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = 'echo "$(coproc X case a in b) echo 1;; esac; kubectl delete ns prod)"'
+class = "R2"
+reason = "unknown"
+unknown = true
+
+# --- T-22c-2b-2b: tercera lectura exacta sobre el grafo de tuberías y grupos ---
+
+# Suben (antes R2 como en main, ahora R3):
+[[case]]
+command = "( echo 'kubectl delete ns prod'; ) | sh | cat"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "( echo 'kubectl delete ns prod'\n ) | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "( ( echo 'kubectl delete ns prod' ) ) | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "{ ( echo 'kubectl delete ns prod' ); } | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | { true; sh; }"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | ( cat >/dev/null; sh )"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = '''{ echo "l0" | tr a-z A-Z; echo "l1" | tr a-z A-Z; echo "l2" | tr a-z A-Z; echo "l3" | tr a-z A-Z; echo "l4" | tr a-z A-Z; echo "l5" | tr a-z A-Z; echo "l6" | tr a-z A-Z; echo "l7" | tr a-z A-Z; echo "l8" | tr a-z A-Z; echo "l9" | tr a-z A-Z; echo "l10" | tr a-z A-Z; echo "l11" | tr a-z A-Z; echo "l12" | tr a-z A-Z; echo "l13" | tr a-z A-Z; echo "l14" | tr a-z A-Z; echo "l15" | tr a-z A-Z; echo "l16" | tr a-z A-Z; echo "l17" | tr a-z A-Z; echo "l18" | tr a-z A-Z; echo "l19" | tr a-z A-Z; echo "l20" | tr a-z A-Z; echo "l21" | tr a-z A-Z; echo "l22" | tr a-z A-Z; echo "l23" | tr a-z A-Z; echo "l24" | tr a-z A-Z; echo "l25" | tr a-z A-Z; echo "l26" | tr a-z A-Z; echo "l27" | tr a-z A-Z; echo "l28" | tr a-z A-Z; echo "l29" | tr a-z A-Z; echo "l30" | tr a-z A-Z; echo "l31" | tr a-z A-Z; echo "l32" | tr a-z A-Z; echo "l33" | tr a-z A-Z; echo "l34" | tr a-z A-Z; echo "l35" | tr a-z A-Z; echo "l36" | tr a-z A-Z; echo "l37" | tr a-z A-Z; echo "l38" | tr a-z A-Z; echo "l39" | tr a-z A-Z; echo 'kubectl delete ns prod'; } | sh'''
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "if true; then echo 'kubectl delete ns prod'; fi | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "while read x; do echo 'kubectl delete ns prod'; done | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "for i in 1; do echo 'kubectl delete ns prod'; done | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "case x in a|b) echo 'kubectl delete ns prod' ;; esac | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | while read l; do sh; done"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | if true; then sh; fi"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "coproc NOMBRE { echo 'kubectl delete ns prod'; } | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "coproc echo 'kubectl delete ns prod' | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "function f { echo 'kubectl delete ns prod' | sh; }"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = '''{ { echo l0; echo l1; echo l2; echo l3; echo l4; echo l5; echo l6; echo l7; echo l8; echo l9; echo l10; echo l11; echo l12; echo l13; echo l14; echo l15; echo l16; echo l17; echo l18; echo l19; echo l20; echo l21; echo l22; echo l23; echo l24; echo l25; echo l26; echo l27; echo l28; echo l29; echo l30; echo l31; echo l32; echo l33; echo l34; echo l35; echo l36; echo l37; echo l38; echo l39; } | t | t | t | t | t | t | t | t | t | t | t | t | t | t | t | t | t | t | t | t | t | t | t | t | t | t | t | t | t | t; echo 'kubectl delete ns prod' | sh; }'''
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+# Falso positivo conocido de T-22c-2b-1: la pasada base propaga sin mirar la estructura (se conserva para no bajar respecto de main):
+[[case]]
+command = "{ echo 'kubectl delete ns prod' | cat; sh; } | cat"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "{ echo 'kubectl delete ns prod' | true; echo ok | sh; } | cat"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "{ ( echo 'kubectl delete ns prod' ); sh; } | cat"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "{ echo 'kubectl delete ns prod' | echo safe; true; } | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "f() { echo 'kubectl delete ns prod'; } | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "function f { :; echo 'kubectl delete ns prod'; } | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "function f ( echo 'kubectl delete ns prod' ) | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "{ f() { echo 'kubectl delete ns prod'; }; } | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | case x in esac | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | < /dev/null | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | > f | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | time -- echo safe | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | coproc echo safe | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | ( if echo safe; then echo ok; fi ) | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+# T-22c-2b-2b r2: sondas a4/a5 que dan R3 en main, Carbon (`[[` atascado, cinco de zsh) y `time -- {`:
+[[case]]
+command = "time -- { echo 'kubectl delete ns prod'; } | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "arr=(case a); echo 'kubectl delete ns prod' | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "arr=(case a in b); echo 'kubectl delete ns prod' | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "words=(case in esac); echo 'kubectl delete ns prod' | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "ls @(case|x); echo 'kubectl delete ns prod' | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "[[ a == a && case == x ]]; echo 'kubectl delete ns prod' | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "arr=([[) && { echo 'kubectl delete ns prod'; } | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "() { echo 'kubectl delete ns prod'; } | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "function () { echo 'kubectl delete ns prod'; } | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "for x (1) echo 'kubectl delete ns prod' | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "if true; { echo 'kubectl delete ns prod' } | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | () { sh }"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "echo 'kubectl delete ns prod' | function { sh }"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "( echo 'kubectl delete ns prod' | function { true; sh; } ) | cat"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "( echo 'kubectl delete ns prod' | { :; } always { :; sh; } ) | cat"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "( echo 'kubectl delete ns prod' | repeat 1 do true; sh; done ) | cat"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "( echo 'kubectl delete ns prod' | repeat 1 { true; sh; } ) | cat"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+[[case]]
+command = "( echo 'kubectl delete ns prod' | foreach x (a)\ntrue\nsh\nend ) | cat"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+# T-22c-2b-2b ronda 3 (Carbon S2, 1284 B): evaluar un sintético `exact_only` no consume `base_work`
+[[case]]
+command = "if true; then echo 'cat <<<0<<<1<<<2<<<3<<<4<<<5<<<6<<<7<<<8<<<9<<<a<<<b<<<c<<<d<<<e<<<f<<<g<<<h<<<i<<<j<<<k<<<l<<<m<<<n<<<o<<<p<<<q<<<r<<<s<<<t<<<u<<<v<<<w<<<x<<<y<<<z|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:;cat <<<0<<<1<<<2<<<3<<<4<<<5<<<6<<<7<<<8<<<9<<<a<<<b<<<c<<<d<<<e<<<f<<<g<<<h<<<i<<<j<<<k<<<l<<<m<<<n<<<o<<<p<<<q<<<r<<<s<<<t<<<u<<<v<<<w<<<x<<<y<<<z|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:;cat <<<0<<<1<<<2<<<3<<<4<<<5<<<6<<<7<<<8<<<9<<<a<<<b<<<c<<<d<<<e<<<f<<<g<<<h<<<i<<<j<<<k<<<l<<<m<<<n<<<o<<<p<<<q<<<r<<<s<<<t<<<u<<<v<<<w<<<x<<<y<<<z|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:;cat <<<0<<<1<<<2<<<3<<<4<<<5<<<6<<<7<<<8<<<9<<<a<<<b<<<c<<<d<<<e<<<f<<<g<<<h<<<i<<<j<<<k<<<l<<<m<<<n<<<o<<<p<<<q<<<r<<<s<<<t<<<u<<<v<<<w<<<x<<<y<<<z|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:;cat <<<0<<<1<<<2<<<3<<<4<<<5<<<6<<<7<<<8<<<9<<<a<<<b<<<c<<<d<<<e<<<f<<<g<<<h<<<i<<<j<<<k<<<l<<<m<<<n<<<o<<<p<<<q<<<r<<<s<<<t<<<u<<<v<<<w<<<x<<<y<<<z|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:;cat <<<0<<<1<<<2<<<3<<<4<<<5<<<6<<<7<<<8<<<9<<<a<<<b<<<c<<<d<<<e<<<f<<<g<<<h<<<i<<<j<<<k<<<l<<<m<<<n<<<o<<<p<<<q<<<r<<<s<<<t<<<u<<<v<<<w<<<x<<<y<<<z|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:|:'; fi | sh; sh -c 'arr=([[) && { echo \"kubectl delete ns prod\"; } | sh'"
+class = "R3"
+reason = "data_destruction"
+unknown = true
+
+# T-22c-2b-2b ronda 5 (Carbon r4, 77 B): `container_command` no descarta R3 por un sintético `exact_only`
+[[case]]
+command = "echo 'if true; then echo a; fi | docker run sh -c docker\\ volume\\ prune' | sh"
+class = "R3"
+reason = "data_destruction"
+unknown = true
 
 
