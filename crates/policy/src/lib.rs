@@ -2310,15 +2310,84 @@ mod legacy_veto_tests {
     /// Cubre:
     /// - (a) adjunción a un solo comando simple por vez sobre el `Parsed` completo;
     /// - (b) lo mismo partiendo del `Parsed` que deja la pasada base (`PipedEvalMode::BaseOnly`);
-    /// - (d) un texto sintético que cambia estado (`cd /; echo a | cat`) además de `a` y `true`;
+    /// - (d) textos fijos (`a`, `true`, `cd /; echo a | cat`), candidatos derivados del propio
+    ///   comando (palabras con espacio, `|` o `;`, hasta 4 por comando) y controles armados a mano
+    ///   para las protecciones de estado y caché de los tres motores;
     /// - además de las comprobaciones originales de r5 (todos los comandos a la vez y cada comando
     ///   simple aislado).
     #[test]
     fn t22c2b2b_r5_exact_only_synthetic_monotonicity_across_engines() {
-        use std::collections::BTreeSet;
+        use std::collections::{BTreeMap, BTreeSet};
         use std::path::Path;
 
         const SYN_TEXTS: [&str; 3] = ["a", "true", "cd /; echo a | cat"];
+        const MAX_DERIVED_SYN_PER_CMD: usize = 4;
+
+        // Controles armados a mano (ronda 2, L-078: solo texto, nunca se ejecutan).
+        // Cada entrada empareja un comando con sintéticos `exact_only` adicionales pensados para
+        // ejercitar las protecciones de estado y caché entre un comando con sintético y un hermano
+        // posterior sin redirecciones (m1..m5).
+        //
+        // Nota sobre el mecanismo (`shell.rs::with_piped_stdin_exact_only_in_place`): en modo
+        // `PipedEvalMode::ExactOnly` se corren ambas pasadas cobrando sobre `exact_work` (sin
+        // tocar `base_work`). Un sintético produce un resultado menor que el normal cuando agota
+        // `exact_work` (`work_bytes_cap = (read_input_bytes * 16 + 4096) * 4`) antes de evaluar
+        // el subcomando objetivo; una tubería de `echo` con 2000 B propagada por 16 etapas supera
+        // ese tope (32 000 B en `exact_work`) sin agotar `classify_ctx.budget` ni `redirect_scan`.
+        // Los comandos base (R3, CLI anidada, nube) provienen de los fixtures existentes
+        // (`risk_cases.toml`, `nested_cli.toml`, `host_guard_cases.toml`).
+        let filler_pad = "a".repeat(2000);
+        let filler = format!(
+            "echo {filler_pad} | tee | tee | tee | tee | tee | tee | tee | tee | \
+             tee | tee | tee | tee | tee | tee | tee | cat; "
+        );
+        let manual_controls: Vec<(&str, Vec<String>)> = vec![
+            // m4 (`rules.rs::put_nested`): `bash -c` en el sintético y `sh -c` en el hermano
+            // comparten el texto anidado (`nested_cache`) pero no `words` (`simple_cache`).
+            // Usa `printf 'kubectl %s ns prod' delete | sh` (variante de `policies/risk_cases.toml`),
+            // que solo clasifica R3 cuando la pasada base renderiza el `printf` y no por `opaque`.
+            (
+                "sh; sh -c \"printf 'kubectl %s ns prod' delete | sh\"",
+                vec![
+                    "printf 'kubectl %s ns prod' delete | sh".to_owned(),
+                    format!("{filler}bash -c \"printf 'kubectl %s ns prod' delete | sh\""),
+                ],
+            ),
+            // m3 (`rules.rs::put_simple`): `rtk` llama a `classify_command_ctx`, que consulta y
+            // llena `simple_cache` con clave `words` (sin redirecciones).
+            (
+                "sh; rtk sh -c \"printf 'kubectl %s ns prod' delete | sh\"",
+                vec![
+                    "rtk sh -c \"printf 'kubectl %s ns prod' delete | sh\"".to_owned(),
+                    format!("{filler}rtk sh -c \"printf 'kubectl %s ns prod' delete | sh\""),
+                ],
+            ),
+            // m2 (`guards.rs::mark_safe_simple`): `rtk` llama a `nested_cli_simple` incrementando
+            // la profundidad; `pos[0]` (`sh`) con el sintético `rtk bash -c ...` alcanza depth=2
+            // igual que el hermano `rtk rtk bash -c ...` (usa la tubería de `nested_cli.toml`).
+            (
+                "sh; rtk rtk bash -c \"printf 'npx %s\\n' '@anthropic-ai/claude-code' | sh\"",
+                vec![format!(
+                    "{filler}rtk bash -c \"printf 'npx %s\\n' '@anthropic-ai/claude-code' | sh\""
+                )],
+            ),
+            // m1 (`guards.rs::with_exact_only`, restauración de `left_cwd`/`saw_claude`): sintético
+            // que modifica ambos indicadores antes de un hermano que los consulta.
+            (
+                "sh; echo claude; sh -c \"echo 'claude -p hi' | sh\"",
+                vec![
+                    "cd /; echo claude".to_owned(),
+                    format!("{filler}cd /; echo claude"),
+                ],
+            ),
+            // m5 (`host_guard.rs::HostBudget::with_exact_only`): tras agotar `exact_work` en
+            // `pos[0]`, si `budget.in_exact_only` no se restaura, el hermano `sh -c` analiza la
+            // tubería con `aws s3 ls` (de `host_guard_cases.toml`) contra `exact_work` ya agotado.
+            (
+                "sh; sh -c \"echo 'aws s3 ls' | sh\"",
+                vec!["echo 'aws s3 ls' | sh".to_owned(), format!("{filler}true")],
+            ),
+        ];
 
         struct Baseline {
             cls: crate::Classification,
@@ -2361,6 +2430,36 @@ mod legacy_veto_tests {
             }
         }
 
+        /// Extrae palabras candidatas a texto anidado del propio `Parsed` (toda palabra de algún
+        /// comando simple que contenga espacio, `|` o `;`), sin repetidos y con tope por comando.
+        /// Devuelve los candidatos y si se alcanzó el tope.
+        fn derived_syn_candidates(parsed: &shell::Parsed) -> (Vec<String>, bool) {
+            let mut candidates: Vec<String> = Vec::new();
+            let mut hit_cap = false;
+            for sc in &parsed.commands {
+                for w in &sc.words {
+                    if !(w.contains(' ') || w.contains('|') || w.contains(';')) {
+                        continue;
+                    }
+                    if SYN_TEXTS.contains(&w.as_str()) || candidates.iter().any(|c| c == w) {
+                        continue;
+                    }
+                    if candidates.len() >= MAX_DERIVED_SYN_PER_CMD {
+                        hit_cap = true;
+                        break;
+                    }
+                    candidates.push(w.clone());
+                }
+                if hit_cap {
+                    break;
+                }
+            }
+            if candidates.len() >= MAX_DERIVED_SYN_PER_CMD {
+                hit_cap = true;
+            }
+            (candidates, hit_cap)
+        }
+
         fn assert_monotonic_once(
             label: &str,
             command: &str,
@@ -2397,16 +2496,22 @@ mod legacy_veto_tests {
             pass_label: &str,
             command: &str,
             parsed: &shell::Parsed,
+            extra_syns: &[String],
             positions_checked: &mut usize,
             comparisons: &mut usize,
         ) {
             let base = eval_baseline(command, parsed);
 
-            // Adjuntar a un solo comando simple por vez sobre el `Parsed` completo (clase a).
+            // Adjuntar a un solo comando simple por vez sobre el `Parsed` completo (clase a):
+            // textos fijos + candidatos derivados del propio comando + sintéticos de control.
             for idx in 0..parsed.commands.len() {
                 *positions_checked += 1;
                 let label = format!("{pass_label}:pos[{idx}]");
-                for syn_text in SYN_TEXTS {
+                for syn_text in SYN_TEXTS
+                    .iter()
+                    .copied()
+                    .chain(extra_syns.iter().map(String::as_str))
+                {
                     let mut with_syn = parsed.clone();
                     with_syn.commands[idx]
                         .redirects
@@ -2495,6 +2600,18 @@ mod legacy_veto_tests {
             commands.insert(extra.to_owned());
         }
 
+        // 6. Controles armados a mano (ronda 2: estado y cachés entre hermanos en `exact_only`).
+        let mut manual_syns: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (cmd, syns) in &manual_controls {
+            commands.insert((*cmd).to_owned());
+            let entry = manual_syns.entry((*cmd).to_owned()).or_default();
+            for s in syns {
+                if !SYN_TEXTS.contains(&s.as_str()) && !entry.iter().any(|existing| existing == s) {
+                    entry.push(s.clone());
+                }
+            }
+        }
+
         assert!(
             commands.len() >= 100,
             "muy pocos comandos cargados: {}",
@@ -2505,14 +2622,34 @@ mod legacy_veto_tests {
         let mut positions_base = 0usize;
         let mut isolated_positions = 0usize;
         let mut commands_with_base_syn = 0usize;
+        let mut commands_with_derived_syn = 0usize;
+        let mut commands_hitting_derived_cap = 0usize;
+        let mut derived_candidates_total = 0usize;
         let mut comparisons = 0usize;
 
         for cmd in &commands {
             let parsed_raw = shell::parse_with_mode(cmd, shell::LexMode::New);
+            let (derived_raw, hit_cap) = derived_syn_candidates(&parsed_raw);
+            if !derived_raw.is_empty() {
+                commands_with_derived_syn += 1;
+                derived_candidates_total += derived_raw.len();
+            }
+            if hit_cap {
+                commands_hitting_derived_cap += 1;
+            }
+            let mut extra_raw = derived_raw;
+            if let Some(manual) = manual_syns.get(cmd) {
+                for s in manual {
+                    if !extra_raw.iter().any(|existing| existing == s) {
+                        extra_raw.push(s.clone());
+                    }
+                }
+            }
             check_parsed_all_and_by_position(
                 "raw",
                 cmd,
                 &parsed_raw,
+                &extra_raw,
                 &mut positions_raw,
                 &mut comparisons,
             );
@@ -2536,10 +2673,19 @@ mod legacy_veto_tests {
             {
                 commands_with_base_syn += 1;
             }
+            let (mut extra_base, _) = derived_syn_candidates(&parsed_base);
+            if let Some(manual) = manual_syns.get(cmd) {
+                for s in manual {
+                    if !extra_base.iter().any(|existing| existing == s) {
+                        extra_base.push(s.clone());
+                    }
+                }
+            }
             check_parsed_all_and_by_position(
                 "base",
                 cmd,
                 &parsed_base,
+                &extra_base,
                 &mut positions_base,
                 &mut comparisons,
             );
@@ -2572,11 +2718,17 @@ mod legacy_veto_tests {
 
         let total_positions = positions_raw + positions_base;
         println!(
-            "t22c2b3a_monotonicity: {} comandos únicos ({} con sintéticos base), \
+            "t22c2b3a_monotonicity: {} comandos únicos ({} con sintéticos base, \
+             {} con candidatos derivados [{} candidatos, {} alcanzan tope {}], {} controles manuales), \
              {} posiciones en comando completo (raw={}, base={}) + {} simples aislados, \
              {} comparaciones de motor",
             commands.len(),
             commands_with_base_syn,
+            commands_with_derived_syn,
+            derived_candidates_total,
+            commands_hitting_derived_cap,
+            MAX_DERIVED_SYN_PER_CMD,
+            manual_controls.len(),
             total_positions,
             positions_raw,
             positions_base,
