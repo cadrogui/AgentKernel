@@ -13,6 +13,5 @@ de los repos del usuario), que entra con su propia procedencia."""
 [provenance]
 source = "sintético: escrito a mano para AgentKernel, sin datos de terceros ni de repos reales"
 author = "AgentKernel (E13-S1)"
-# Pendiente de confirmar por el usuario (docs/status/revision-humana.md): el repo no tiene LICENSE.
 license = "CC0-1.0"
 created = "2026-10-20"
