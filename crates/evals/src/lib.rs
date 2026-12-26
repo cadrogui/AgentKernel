@@ -11,15 +11,25 @@
 use std::path::Path;
 
 pub mod baseline;
+pub mod baseline_calc;
 pub mod case;
+pub mod import;
 pub mod orphans;
 pub mod profile;
+pub mod raw;
 pub mod report;
 pub mod runner;
 
-pub use baseline::{Baseline, LoadedBaseline};
+pub use baseline::{Baseline, LoadedBaseline, RoleBaseline, TotalBaseline};
+pub use baseline_calc::{ComputedBaseline, compute_baseline, price_model_usage};
 pub use case::{Case, CaseSet};
+pub use import::{CaptureSidecar, ImportRunMeta, import_stream_file, import_stream_json};
 pub use profile::{ClaudeKind, Profile};
+pub use raw::{
+    CaseOutcomeRecord, HeaderRecord, LocatedRecord, ModelTokenUsage, RAW_SCHEMA_VERSION, RawRecord,
+    RawRunOutcome, RunRecord, SourceLoc, ValidatedRawDataset, load_raw_records, parse_jsonl_str,
+    validate_raw,
+};
 pub use report::Report;
 pub use runner::{CaseResult, Execution, FrozenPrices, HarnessEnv, execute};
 

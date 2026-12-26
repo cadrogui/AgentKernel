@@ -131,6 +131,91 @@ impl CaseSet {
             sha256: hex::encode(hasher.finalize()),
         })
     }
+
+    /// Valida un directorio de set completo sin detenerse en el primer error: devuelve el set
+    /// cargado si todos los archivos pasan, o la lista completa de errores encontrados.
+    pub fn validate_all(dir: &Path) -> Result<Self, Vec<EvalError>> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) => return Err(vec![EvalError::io(dir, &e)]),
+        };
+        let mut files = Vec::new();
+        let mut errors = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(entry) => {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) == Some("toml") {
+                        files.push(path);
+                    }
+                }
+                Err(e) => errors.push(EvalError::io(dir, &e)),
+            }
+        }
+        files.sort();
+        let mut hasher = Sha256::new();
+        let mut meta = None;
+        let mut cases = Vec::new();
+        for path in &files {
+            let text = match std::fs::read_to_string(path) {
+                Ok(t) => t,
+                Err(e) => {
+                    errors.push(EvalError::io(path, &e));
+                    continue;
+                }
+            };
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            hasher.update(name.as_bytes());
+            hasher.update([0]);
+            hasher.update(text.as_bytes());
+            hasher.update([0]);
+            if name == SET_FILE {
+                match toml::from_str::<SetMeta>(&text) {
+                    Ok(parsed) => {
+                        if let Err(e) = check_provenance(path, &parsed.provenance) {
+                            errors.push(e);
+                        } else {
+                            meta = Some(parsed);
+                        }
+                    }
+                    Err(e) => errors.push(EvalError::parse(path, e)),
+                }
+            } else {
+                match parse_case(path, &text) {
+                    Ok(case) => cases.push(case),
+                    Err(e) => errors.push(e),
+                }
+            }
+        }
+        if meta.is_none()
+            && !files
+                .iter()
+                .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(SET_FILE))
+        {
+            errors.push(EvalError::Invalid(format!(
+                "{}: falta {SET_FILE}",
+                dir.display()
+            )));
+        }
+        if cases.is_empty() && errors.is_empty() {
+            errors.push(EvalError::Invalid(format!(
+                "{}: el set no tiene casos",
+                dir.display()
+            )));
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            meta: meta.expect("verificado arriba"),
+            cases,
+            sha256: hex::encode(hasher.finalize()),
+        })
+    }
 }
 
 /// Parsea y valida un caso; `path` da el id esperado (el nombre del archivo).

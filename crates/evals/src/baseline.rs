@@ -24,6 +24,23 @@ pub struct RoleBaseline {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TotalBaseline {
+    /// Tokens ponderados del sistema entero (todos los roles y despertares sin caso) por issue
+    /// entregado: el "costo por issue entregado" del gate del MVP (E9-S3).
+    pub weighted_per_delivered: u64,
+    /// Entregados / casos totales, en [0, 1].
+    pub success_rate: f64,
+    pub cases: u64,
+    pub delivered: u64,
+    pub total_weighted: u64,
+    /// Corridas sin trabajo accionable (`actionable_work = false`).
+    pub idle_wakes: u64,
+    /// Tokens ponderados consumidos en despertares ociosos.
+    pub idle_weighted: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Baseline {
     /// Documento que explica la metodología (`docs/evals/baseline.md`).
     pub source: String,
@@ -35,6 +52,9 @@ pub struct Baseline {
     /// Huella de la tabla de precios congelada con la que se calculó.
     #[serde(default)]
     pub prices_sha256: Option<String>,
+    /// Totales del sistema entero (opcional para compatibilidad con archivos previos).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<TotalBaseline>,
     pub roles: BTreeMap<String, RoleBaseline>,
 }
 
@@ -75,6 +95,14 @@ impl Baseline {
                     path.display()
                 )));
             }
+        }
+        if let Some(t) = &b.total
+            && (!(0.0..=1.0).contains(&t.success_rate) || t.weighted_per_delivered == 0)
+        {
+            return Err(EvalError::Invalid(format!(
+                "{}: [total]: success_rate en [0, 1] y weighted_per_delivered > 0",
+                path.display()
+            )));
         }
         Ok(b)
     }

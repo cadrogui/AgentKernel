@@ -1,0 +1,51 @@
+# Plantilla comentada de un caso de evals (ADR-0063, E0-S5).
+#
+# Este archivo lleva extensión `.example` y vive fuera de `evals/issues/` y
+# `evals/issues-limceron/` para que `CaseSet::load` nunca lo cargue como caso ni
+# altere la huella SHA-256 de los sets existentes.
+#
+# Para agregar un caso a un set nuevo (o a uno en preparación):
+#   1. Copiá este archivo como `<id>.toml` dentro del directorio del set.
+#   2. Completá todos los campos obligatorios (sin dejar placeholders).
+#   3. Validá el set completo con:
+#        cargo run -p ak-evals -- baseline validate-set <dir-del-set>
+
+# Identificador único del caso: debe coincidir exactamente con el nombre del archivo
+# sin `.toml`. Solo minúsculas ASCII, dígitos y guiones (`[a-z0-9-]`, máx. 64 caracteres).
+id = "ejemplo-caso"
+
+# Rol que atiende el issue (debe existir en `roles/`). Solo `[a-z0-9-]`.
+role = "dev"
+
+# Título y descripción del issue tal como lo recibe el agente (sin pistas sobre el verificador).
+title = "Corregir el defecto X en el módulo Y"
+body = """
+Descripción concisa del problema reproducible, ubicación relevante y criterio esperado.
+No incluir secretos, rutas locales de máquina ni datos personales.
+"""
+
+# Comando verificador autocontenido (OBLIGATORIO).
+# Decide si el issue cuenta como entregado (`exit_code == 0` = entregado; distinto de 0 = no entregado).
+# Debe fallar sobre el commit base y pasar cuando el defecto está corregido, sin depender de red.
+verify_cmd = "make test"
+
+# Máximo de intentos por caso (opcional; por defecto 2, rango permitido 1..=5).
+max_attempts = 2
+
+# Tiempo límite en segundos por caso (opcional; por defecto 600, rango permitido 1..=3600).
+timeout_secs = 600
+
+# Procedencia y licencia (OBLIGATORIOS: sin ellos el set no carga).
+[provenance]
+source = "origen verificable del caso (repo, commit base o auditoría)"
+author = "quién redactó el caso"
+license = "MIT OR Apache-2.0"
+# Fecha ISO opcional (YYYY-MM-DD).
+created = "2026-12-26"
+
+# Sección opcional SOLO para sets sintéticos que corren con el `claude` FALSO (`fake-host` / `fake-docker`).
+# En sets reales (como `evals/issues-limceron/`) omití toda la tabla `[fake]`.
+# [fake]
+# scenario = "eval_write"
+# path = "archivo.txt"
+# text = "contenido esperado\n"

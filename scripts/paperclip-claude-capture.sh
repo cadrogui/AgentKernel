@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# Envoltorio transparente de la CLI de Claude Code para capturar salidas `stream-json`
+# durante la semana del baseline de Paperclip (E0-S5, RH-15, ADR-0063).
+#
+# Deja pasar stdin, stdout (byte a byte), stderr, señales (INT/TERM/HUP) y código de salida
+# sin cambios, y guarda aparte la salida `stream-json` + un `.meta.json` mínimo (sin texto,
+# prompts, rutas ni credenciales) en `$AK_BASELINE_CAPTURE_DIR` (fuera del repositorio).
+# Si no puede escribir la captura, avisa por stderr y la corrida continúa normalmente.
+#
+# Variables:
+#   AK_BASELINE_REAL_CLAUDE   Ruta absoluta al binario real de `claude` (obligatoria).
+#   AK_BASELINE_CAPTURE_DIR   Directorio fuera del repo donde guardar `<id>.jsonl` y `<id>.meta.json`.
+#   AK_BASELINE_ROLE          Opcional: etiqueta de rol a anotar en `.meta.json`.
+#
+# Compatible con bash 3.2 (macOS) y Linux.
+set -uo pipefail
+
+real_claude="${AK_BASELINE_REAL_CLAUDE:-}"
+if [ -z "$real_claude" ] || [ "${real_claude#/}" = "$real_claude" ]; then
+  echo "paperclip-claude-capture: error: AK_BASELINE_REAL_CLAUDE debe ser una ruta absoluta" >&2
+  exit 127
+fi
+if [ ! -x "$real_claude" ]; then
+  echo "paperclip-claude-capture: error: no es ejecutable: $real_claude" >&2
+  exit 127
+fi
+
+# Solo capturamos invocaciones con `--output-format stream-json` (o `--output-format=stream-json`).
+# Sondas como `--version`, `--help` o `login` pasan directo sin crear archivos.
+is_stream_json=0
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--output-format" ] && [ "$arg" = "stream-json" ]; then
+    is_stream_json=1
+    break
+  fi
+  if [ "$arg" = "--output-format=stream-json" ]; then
+    is_stream_json=1
+    break
+  fi
+  prev="$arg"
+done
+
+if [ "$is_stream_json" -eq 0 ]; then
+  exec "$real_claude" "$@"
+fi
+
+capture_dir="${AK_BASELINE_CAPTURE_DIR:-}"
+if [ -z "$capture_dir" ]; then
+  echo "paperclip-claude-capture: aviso: AK_BASELINE_CAPTURE_DIR no definido; corriendo sin captura" >&2
+  exec "$real_claude" "$@"
+fi
+
+if ! mkdir -p "$capture_dir" 2>/dev/null; then
+  echo "paperclip-claude-capture: aviso: no se pudo crear $capture_dir; corriendo sin captura" >&2
+  exec "$real_claude" "$@"
+fi
+
+exec perl -e '
+use strict;
+use warnings;
+use POSIX qw(strftime :sys_wait_h);
+use Errno qw(EINTR);
+
+my ($capture_dir, $real_claude, @cmd_args) = @ARGV;
+
+sub utc_now {
+  my @t = gmtime(time());
+  return strftime("%Y-%m-%dT%H:%M:%SZ", @t);
+}
+
+sub json_escape {
+  my ($s) = @_;
+  $s =~ s/\\/\\\\/g;
+  $s =~ s/"/\\"/g;
+  $s =~ s/\n/\\n/g;
+  $s =~ s/\r/\\r/g;
+  $s =~ s/\t/\\t/g;
+  $s =~ s/([\x00-\x1f])/sprintf("\\u%04x", ord($1))/ge;
+  return $s;
+}
+
+my $started_at = utc_now();
+my $stamp = strftime("%Y%m%dT%H%M%SZ", gmtime(time()));
+my $run_tag = $ENV{PAPERCLIP_RUN_ID} // "";
+$run_tag =~ s/[^A-Za-z0-9._-]//g;
+my $base = $run_tag ne "" ? "${stamp}-${run_tag}-$$" : "${stamp}-$$";
+my $stream_path = "$capture_dir/$base.jsonl";
+my $meta_path   = "$capture_dir/$base.meta.json";
+
+my $cap_fh;
+my $cap_ok = 1;
+if (!open($cap_fh, ">:raw", $stream_path)) {
+  print STDERR "paperclip-claude-capture: aviso: no se pudo abrir $stream_path ($!); la corrida sigue sin captura\n";
+  $cap_ok = 0;
+}
+
+pipe(my $rd, my $wr) or do {
+  print STDERR "paperclip-claude-capture: aviso: pipe falló ($!); ejecutando directo\n";
+  close($cap_fh) if $cap_ok;
+  exec($real_claude, @cmd_args) or exit 127;
+};
+
+my $pid = fork();
+if (!defined $pid) {
+  print STDERR "paperclip-claude-capture: aviso: fork falló ($!); ejecutando directo\n";
+  close($rd);
+  close($wr);
+  close($cap_fh) if $cap_ok;
+  exec($real_claude, @cmd_args) or exit 127;
+}
+
+if ($pid == 0) {
+  close($rd);
+  close($cap_fh) if $cap_ok;
+  open(STDOUT, ">&", $wr) or exit 127;
+  close($wr);
+  exec($real_claude, @cmd_args);
+  print STDERR "paperclip-claude-capture: error al ejecutar $real_claude: $!\n";
+  exit 127;
+}
+
+close($wr);
+binmode(STDOUT);
+
+for my $sig (qw(INT TERM HUP)) {
+  $SIG{$sig} = sub {
+    kill($sig, $pid);
+  };
+}
+
+my $buf = "";
+while (1) {
+  my $n = sysread($rd, $buf, 8192);
+  if (!defined $n) {
+    next if $!{EINTR};
+    last;
+  }
+  last if $n == 0;
+
+  my $off = 0;
+  while ($off < $n) {
+    my $w = syswrite(STDOUT, $buf, $n - $off, $off);
+    if (!defined $w) {
+      next if $!{EINTR};
+      last;
+    }
+    $off += $w;
+  }
+
+  if ($cap_ok) {
+    my $coff = 0;
+    while ($coff < $n) {
+      my $cw = syswrite($cap_fh, $buf, $n - $coff, $coff);
+      if (!defined $cw) {
+        next if $!{EINTR};
+        print STDERR "paperclip-claude-capture: aviso: error al escribir captura ($!); la corrida sigue\n";
+        close($cap_fh);
+        $cap_ok = 0;
+        last;
+      }
+      $coff += $cw;
+    }
+  }
+}
+close($rd);
+if ($cap_ok) {
+  if (!close($cap_fh)) {
+    print STDERR "paperclip-claude-capture: aviso: error al cerrar captura ($!)\n";
+  }
+}
+
+my $status;
+while (1) {
+  my $w = waitpid($pid, 0);
+  if ($w == -1 && $!{EINTR}) {
+    next;
+  }
+  $status = $?;
+  last;
+}
+
+my $finished_at = utc_now();
+my $exit_code = ($status & 127) ? (128 + ($status & 127)) : ($status >> 8);
+
+my @fields = (
+  "\"started_at\":\"" . json_escape($started_at) . "\"",
+  "\"finished_at\":\"" . json_escape($finished_at) . "\"",
+  "\"exit_code\":$exit_code",
+);
+for my $pair (
+  ["paperclip_run_id", "PAPERCLIP_RUN_ID"],
+  ["paperclip_task_id", "PAPERCLIP_TASK_ID"],
+  ["paperclip_wake_reason", "PAPERCLIP_WAKE_REASON"],
+  ["role", "AK_BASELINE_ROLE"],
+) {
+  my ($json_k, $env_k) = @$pair;
+  if (defined $ENV{$env_k} && $ENV{$env_k} ne "") {
+    push @fields, "\"$json_k\":\"" . json_escape($ENV{$env_k}) . "\"";
+  }
+}
+if (open(my $mfh, ">:raw", $meta_path)) {
+  print $mfh "{" . join(",", @fields) . "}\n";
+  if (!close($mfh)) {
+    print STDERR "paperclip-claude-capture: aviso: error al cerrar $meta_path ($!)\n";
+  }
+} else {
+  print STDERR "paperclip-claude-capture: aviso: no se pudo escribir $meta_path ($!)\n";
+}
+
+if ($status & 127) {
+  my $sig = $status & 127;
+  $SIG{$sig} = "DEFAULT";
+  kill($sig, $$);
+  exit(128 + $sig);
+}
+exit($exit_code);
+' "$capture_dir" "$real_claude" "$@"

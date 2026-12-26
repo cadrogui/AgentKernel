@@ -21,6 +21,7 @@ path = "src/main.rs"
 # (invariante 1). Ningún crate depende de este.
 [dependencies]
 ak-domain = { workspace = true }
+ak-drivers = { workspace = true }
 ak-ledger = { workspace = true }
 ak-store = { workspace = true }
 ak-telemetry = { workspace = true }
