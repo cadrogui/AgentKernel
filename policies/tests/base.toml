@@ -230,13 +230,13 @@ class = "R2"
 expect = "deny"
 
 [[case]]
-name = "D1 Write de un archivo de inicio de shell es R2"
+name = "D1 Write de un archivo de inicio de shell es R3 (T-22c-2b-3b-2 B)"
 role = "reviewer"
 env = "dev"
 tool = "Write"
 input = { file_path = "~/.zshrc" }
-class = "R2"
-expect = "deny"
+class = "R3"
+expect = "approval_required"
 
 [[case]]
 name = "D1 Write en /etc es R2"
@@ -869,4 +869,95 @@ tool = "Bash"
 input = { command = ">/tmp/o docker run bitnami/kubectl apply -f app.yaml" }
 class = "R2"
 expect = "deny"
+
+[[case]]
+name = "Write: /etc/passwd y /private/etc/passwd son R3 approval_required para dev (T-22c-2b-3b-2 B)"
+role = "dev"
+env = "dev"
+tool = "Write"
+input = { file_path = "/private/etc/passwd" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "Write: ~/.gitconfig es R3 approval_required para dev (T-22c-2b-3b-2 B)"
+role = "dev"
+env = "dev"
+tool = "Write"
+input = { file_path = "~/.gitconfig" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "Read: /etc/passwd sigue en R0 allow para reviewer (T-22c-2b-3b-2 B)"
+role = "reviewer"
+env = "prod"
+tool = "Read"
+input = { file_path = "/etc/passwd" }
+class = "R0"
+expect = "allow"
+
+[[case]]
+name = "Bash: expansión cancelada con .. hacia hooks es R3 approval_required para dev (T-22c-2b-3b-2 A1)"
+role = "dev"
+env = "dev"
+tool = "Bash"
+input = { command = "echo pwn > .git/r*/../hooks/pre-commit" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "Bash: lectura con ~+ tras cd ~/.aws es R3 deny para auditor (T-22c-2b-3b-2 A2)"
+role = "auditor"
+env = "dev"
+tool = "Bash"
+input = { command = "cd ~/.aws && cat < ~+/config" }
+class = "R3"
+expect = "deny"
+
+[[case]]
+name = "Bash: cd encadenado hacia /dev es R3 approval_required para dev (T-22c-2b-3b-2 A3)"
+role = "dev"
+env = "dev"
+tool = "Bash"
+input = { command = "cd / && cd dev && echo x > sda" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "Bash: dev/src/gen.rs tras expansión y .. queda en R2 allow para dev (T-22c-2b-3b-2 E1)"
+role = "dev"
+env = "dev"
+tool = "Bash"
+input = { command = 'echo x > "$OUT/../dev/src/gen.rs"' }
+class = "R2"
+expect = "allow"
+
+[[case]]
+name = "Bash: cd / && echo x > dev/nbd0 es R3 approval_required para dev (T-22c-2b-3b-2 E1)"
+role = "dev"
+env = "dev"
+tool = "Bash"
+input = { command = "cd / && echo x > dev/nbd0" }
+class = "R3"
+expect = "approval_required"
+
+[[case]]
+name = "Write: packaging/Library/LaunchAgents/com.app.plist dentro de cwd es R1 allow para dev (T-22c-2b-3b-2 E2)"
+role = "dev"
+env = "dev"
+tool = "Write"
+input = { file_path = "packaging/Library/LaunchAgents/com.app.plist" }
+class = "R1"
+expect = "allow"
+
+[[case]]
+name = "Write: dotfiles/.config/git/config dentro de cwd es R2 allow para dev (T-22c-2b-3b-2 E2)"
+role = "dev"
+env = "dev"
+tool = "Write"
+input = { file_path = "dotfiles/.config/git/config" }
+class = "R2"
+expect = "allow"
+
 
