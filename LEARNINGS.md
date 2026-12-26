@@ -2892,4 +2892,52 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: agregar `|| cwd.is_none()` o `.windows(...)` en reglas de escritura `R3` de `crates/policy/src/tools.rs`.
 - Aplicaciones: 1 (T-22c-2b-3b-2 ronda 3: E2 en `classify_write` y `classify_redirect_write`)
 
+### L-1109 · Pedí tres propiedades con sufijos concretos y no la propiedad general "agregar una redirección nunca baja" (T-22c-2b-3b-1, 2026-12-25)
+- Síntoma: el encargo decía "nunca baja nada" en el texto, pero como test pedí solo tres sufijos (`2> /dev/null`, `>> ~/.ssh/authorized_keys`, `> salida.txt`). Ninguno produce un piso R2 `unknown`, que es el único que marca `unknown = true`. La entrega bajaba de R3 a R2 `>/tmp/o docker run amazon/aws-cli iam create-user …` (el piso contaminaba una decisión interna sobre `.unknown`) y pasó mis tres propiedades, `diff.py` (8001 comandos) y el fuzz. Lo encontró Carbon leyendo.
+- Causa raíz: convertí una regla de seguridad general en ejemplos, y elegí los ejemplos por el resultado que quería ver y no por los valores distintos que el piso puede tomar (clase, motivo, bandera `unknown`, posición de la redirección).
+- Regla: cuando un cambio agrega un "piso" o cualquier combinación por máximo, el encargo pide la propiedad de monotonía sobre el corpus con **un representante por cada valor distinto del piso** (acá R1, R2 `unknown`, R3 por lista, R3 por `/dev`, nada) y **en cada posición** donde el elemento puede ir (delante y detrás del comando), en los tres motores. Y pide además buscar todo lugar donde el código decide sobre un campo del resultado (`unknown`, motivo) que el cambio ahora puede alterar.
+- Trigger: un encargo que dice "nunca baja" o "al menos"; un resultado compuesto (`Classification` con clase, motivo y banderas) que se combina con otro; tests de propiedad escritos con dos o tres ejemplos fijos.
+- Aplicaciones: 1 (T-22c-2b-3b-1, ronda 1 → ronda 2)
 
+### L-1110 · Di por "límite aceptable" un caso antes de preguntar cuánto costaba cerrarlo (T-22c-2b-3b-1, 2026-12-25)
+- Síntoma: al sondear vi `eval 'cd ~/.ssh'; echo k >> authorized_keys` en R2 y lo anoté como límite a documentar. Carbon lo marcó bloqueante y mostró además `eval 'cd ~/.aws' && cat < config` en **R0** (lectura de credenciales permitida a cualquier rol), que yo no había probado.
+- Causa raíz: probé solo la variante de escritura (R2, "sube igual") y no la de lectura, donde no hay piso intermedio y el resultado es R0; y decidí el alcance sin estimar el arreglo (leer los `cd` del argumento literal de `eval` es chico).
+- Regla: antes de aceptar un caso como límite, probar todas las variantes de la regla sobre ese caso (leer y escribir; con y sin `cwd`; clasificador y guarda) y anotar la peor clase; si alguna da R0 o R1 sobre un destino R3, no es un límite: se arregla o se sube de forma conservadora. Un límite aceptado se escribe con su peor clase medida.
+- Trigger: la frase "límite a documentar" en mis notas de validación; una regla con dos direcciones (lectura y escritura) probada en una sola.
+- Aplicaciones: 1 (T-22c-2b-3b-1)
+
+### L-1111 · Pasé un texto de riesgo como argumento entre comillas en un bucle de shell (T-22c-2b-3b-1, 2026-12-25)
+- Síntoma: para comprobar tres clasificaciones rápidas armé un `for c in '…> ~/.ssh/authorized_keys' …` en Bash y pasé cada texto a `python3 -c` para generar el JSON. No se ejecutó nada, pero la regla (L-078) es que esos textos no pasan por un shell de ninguna forma.
+- Causa raíz: lo traté como "solo tres casos" y salteé el paso de escribirlos en un archivo con la herramienta de archivos.
+- Regla: todo texto a clasificar que nombre una ruta o comando sensible va en un archivo JSON escrito con Write y se pasa a `probe.py`/`hostguard-probe.py`; nunca como literal en la línea de comandos, por pocos que sean. Además, temporales en el scratchpad o en `~/ak-entregas-c06/`, no en `/tmp`.
+- Trigger: ganas de probar "uno o dos casos" a mano con `akctl policy check --input '…'`.
+- Aplicaciones: 1 (T-22c-2b-3b-1)
+
+### L-1117 · Pedí una regla conservadora sin medir cuántos comandos comunes iba a atrapar (T-22c-2b-3b-1 → 3b-2, 2026-12-25)
+- Síntoma: en la devolución de T-22c-2b-3b-1 pedí que, con un `cd` en el texto o sin `cwd`, una ruta relativa se evaluara "además como absoluta" para la regla de `/dev`, y escribí "es un falso positivo raro y barato; se acepta". Al validar la entrega siguiente la sonda mostró que `cd services && echo x > dev/notas.txt` daba R3 y la guarda lo bloqueaba; ampliada en 3b-2 por pedido mío (cortes después de `..`), la regla bloqueó también `cd dev && echo x > notes.txt` y `"$(dirname "$0")/../dev/log.txt"`.
+- Causa raíz: llamé "raro" a un caso sin buscar contraejemplos. `dev` y `etc` son nombres de directorio comunes y `"$X/../algo"` es un modismo habitual; el corpus de "día normal" no tenía ninguno, así que `diff.py` no avisó.
+- Regla: antes de pedir una regla que sube a R3 por coincidencia de texto, escribir diez comandos comunes que contengan ese texto (nombres de directorio habituales, modismos de scripts) y clasificarlos; si alguno sube a R3, la regla se angosta antes de encargarla. Y sumar esos diez al corpus de "día normal" de la tarea. "Raro" solo se escribe con la lista al lado.
+- Trigger: las palabras "falso positivo raro" o "se acepta" en un encargo; una regla R3 que depende de un nombre corto (`dev`, `etc`, `proc`, `tmp`) o de un patrón (`..`).
+- Aplicaciones: 1 (T-22c-2b-3b-1 → T-22c-2b-3b-2)
+
+### L-1126 · Detuve una cadena de validación en medio de los tests con Docker y dejó contenedores y redes (T-27, 2026-12-25)
+- Síntoma: corté con TaskStop mi script de validación cuando ya había empezado `just test-sandbox`. El script murió, el binario de test también, y quedaron vivos un `ak-run-*`, un proxy y un egress de test más tres redes `ak-test-net-*`: las guardas `Drop` de los tests no corren cuando el proceso muere por señal, y la limpieza del script (bajar Postgres, borrar la imagen) tampoco.
+- Causa raíz: traté "detener la tarea de fondo" como una operación limpia. Mis scripts de cadena no tienen `trap` de limpieza y los tests con Docker dependen de `Drop`.
+- Regla: una cadena de validación solo se detiene entre fases, o, si hay que cortarla durante los tests con Docker, inmediatamente después se listan y se borran por nombre exacto los `ak-run-*`/`ak-verify-*`/`ak-tool-*`/`ak-test-*` y redes `ak-test-net-*` creados en esa ventana (comprobando la hora de creación para no tocar los ajenos ni el resto viejo de octubre), se baja el Postgres propio y se borra la imagen de test. Los scripts de cadena nuevos llevan `trap` que baja su Postgres y borra su imagen.
+- Trigger: TaskStop sobre una tarea cuyo `rc.txt` ya muestra "load antes del sandbox"; cualquier corte de `just test-sandbox`.
+- Aplicaciones: 1 (T-27)
+
+### L-1127 · Mis scripts de mutación restauraban el archivo con su fecha vieja y Cargo se quedaba con el binario mutado (T-27, 2026-12-25)
+- Síntoma: los scripts de mutaciones del coordinador (`t22c2b3b1-mut.py`, `t27-mut.py` y los anteriores) restauraban cada archivo con `shutil.copy2`, que conserva la fecha de modificación original. Cargo decide si recompila por fecha: después de la última mutación de un crate, el archivo volvía a su contenido bueno con una fecha más vieja que el artefacto, y el binario de test quedaba compilado con la mutación. Lo vio el implementador (Gemini) al correr mi script; yo no.
+- Causa raíz: pensé "restaurar" como "dejar el archivo igual que antes", fecha incluida, sin pensar en quién lee esa fecha. Nunca comprobé, al final del script, que el árbol restaurado compilara y pasara.
+- Alcance comprobado: las suites que corrí después de mis mutaciones no quedaron invalidadas en las tareas del clasificador (los tests que detectan la última mutación pasaron en `just test`, así que ese build no estaba mutado: `--workspace` usa otros artefactos que `-p <crate>`), y las imágenes de Docker se compilan desde los fuentes. Pero dentro del script, una mutación en un crate corría con el crate anterior todavía mutado, y en T-27 (dos crates) eso mezcló mutaciones.
+- Regla: un script de mutaciones restaura el contenido con fecha **nueva** (`copyfile` + `os.utime`), y al terminar corre una vez los tests sin mutar y exige verde ("control sano") antes de dar por válido cualquier "no detectada" o "detectada". Si muta más de un crate, el control sano va después de cada cambio de crate.
+- Trigger: cualquier herramienta que edite y restaure fuentes alrededor de `cargo`; el uso de `copy2`, `cp -p`, `rsync -t` o `git stash` para restaurar.
+- Aplicaciones: 1 (T-27; corregidos `t27-mut.py` y `t22c2b3b1-mut.py`)
+
+### L-1131 · Le puse a una tarea nueva un número que el plan ya usaba (T-30 → T-31, 2026-12-26)
+- Síntoma: encargué "T-30" (tests con Docker robustos al tiempo) con rama, parche, scratch y tres entradas de LEARNINGS con ese nombre; el plan ya tenía una T-30 distinta (perfiles reales de evals). Lo vi recién al ir a anotarla, con la ronda 1 entregada.
+- Causa raíz: tomé el número siguiente al último que tenía en la cabeza (T-29) sin buscarlo en `docs/status/plan-2026-12-17.md`. Con la llave bloqueada no pude anotar la tarea en el plan al crearla, que es el paso donde el choque se habría visto.
+- Regla: antes de nombrar una tarea nueva, `grep -n "T-<n>" docs/status/plan-2026-12-17.md docs/status/sprint-0.md`; y si no se puede commitear, igual se escribe la línea de la tarea en el plan (queda en el árbol para el próximo commit de cierre) antes de delegar.
+- Trigger: escribir un encargo cuyo título empieza con un id de tarea que no está todavía en el plan.
+- Aplicaciones: 1 (T-31)
