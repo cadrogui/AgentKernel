@@ -2954,3 +2954,17 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: para afirmar "exactamente N filas" en SQL usar `fetch_all` + `assert_eq!(rows.len(), N)` (o `COUNT(*)`), nunca `fetch_one`; y todo test de corte por plazo afirma tanto `runs.driver_outcome = 'cancelled'` (distinto de `'timeout'`) como el tiempo acotado desde el hito del flujo (nunca solo `timed_out == true`).
 - Trigger: `fetch_one` usado para verificar ausencia de corridas/filas extra; un test de vencimiento con `hang` que no afirma `driver_outcome` ni duración acotada desde el hito.
 - Aplicaciones: 1 (T-27 ronda 2: `crates/ak-worker/tests/idle_timeout.rs`, `crates/evals/tests/harness.rs`)
+
+### L-1132 · Corrí la suite completa mientras un agente cargaba la máquina a propósito (2026-12-26)
+- Síntoma: `just test` sobre `main` con las tres entregas juntas dio cuatro fallas en `nested_cli_cost` (la única que imprimí pasó el tope por 67 ms: 1,07 s contra 1 s) y cargo cortó ahí: 942 tests corridos de unos 1995, 25 minutos perdidos y ningún dato sobre el resto.
+- Causa raíz: pensé los choques entre trabajos en paralelo solo como choques de base (L-047) y le di Postgres propio, sin mirar que el otro encargo pedía explícitamente bucles de carga. El tiempo de CPU también es un recurso compartido.
+- Regla: antes de lanzar una suite con tests de costo o de tiempo, mirar qué piden los encargos en curso; si alguno genera carga, la suite se corre con `--no-fail-fast` y los binarios de costo aparte, con la carga por debajo de 6. Todo encargo que pueda coincidir con otro lleva la regla de "máquina compartida" (Postgres propio, cuándo medir).
+- Trigger: `just test` o `nested_cli_cost` con otro agente trabajando; `sysctl vm.loadavg` por encima de 6.
+- Aplicaciones: 1
+
+### L-1133 · Docker Desktop no libera los descriptores de los montajes: tras unos 9.800 dejó de aceptar conexiones (2026-12-26)
+- Síntoma: `docker ps` respondía `Cannot connect to the Docker daemon` con la app abierta y los contenedores andando; 540 tests de `just test` fallaron con `PoolTimedOut` y la aceptación de T-31 se cortó en la quinta corrida.
+- Causa raíz: `com.docker.backend` (Docker Desktop 4.72.0, macOS) abre un descriptor por cada directorio de la ruta de un montaje más un `kqueue`, y no los cierra al borrar el contenedor ni el directorio. Con `lsof`: 127.056 directorios y 9.777 `kqueue` de 138.240 permitidos por proceso; en una muestra de 173 rutas, ninguna existía ya. Cada corrida de `just test-sandbox` crea cientos de montajes; las series de 10 a 13 corridas de T-31 lo llevaron al límite en 8 días sin reiniciar.
+- Regla: antes de una serie larga con Docker, contar `lsof -n -P -p $(pgrep -f 'com.docker.backend services') | wc -l` contra `sysctl -n kern.maxfilesperproc`; por encima de 100.000, pedirle a Mikel que reinicie Docker Desktop (detiene también sus contenedores, no lo decide un agente). Si ya se cayó, los tests sin sandbox corren con el Postgres nativo (`pg-nativo.sh`).
+- Trigger: `accept: too many open files` en `monitor.log` de Docker; muchas fallas `PoolTimedOut` juntas; `Cannot connect to the Docker daemon` con Docker Desktop abierto.
+- Aplicaciones: 1
