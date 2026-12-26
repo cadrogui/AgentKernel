@@ -11,27 +11,32 @@ fn destruction_targets(command: &str, mode: shell::LexMode) -> Option<Vec<String
     if parsed.truncated {
         return None;
     }
-    let mut ctx = rules::ClassifyCtx::new_with_mode(command.len(), mode);
+    let mut dir_ctx = rules::ClassifyCtx::new_with_mode(command.len(), mode);
     let norms: Vec<rules::EnvSplitReadings> = parsed
         .commands
         .iter()
         .map(|cmd| rules::normalize_env_split_readings(&cmd.words, true, mode))
         .collect();
-    let level_dir_state = rules::dir_state_for_commands(&parsed.commands, &norms, &mut ctx);
+    let level_dir_state = rules::dir_state_for_commands(&parsed.commands, &norms, &mut dir_ctx);
+    let mut ctx = rules::ClassifyCtx::new_with_mode(command.len(), mode);
+    let mut rf_ctx = rules::ClassifyCtx::new_with_mode(command.len(), mode);
     Some(ctx.with_dir_state(level_dir_state, |ctx| {
-        let mut targets = Vec::new();
-        for cmd in &parsed.commands {
-            let c = rules::classify_command_ctx(&cmd.words, &cmd.redirects, ctx);
-            if c.reason == RiskReason::DataDestruction {
-                targets.push(resource_of_command(&c.subject).unwrap_or_else(|| c.subject.clone()));
-            }
-            for rf_target in rules::redirect_destruction_targets(&cmd.redirects, ctx) {
-                if !targets.iter().any(|t| t == &rf_target) {
-                    targets.push(rf_target);
+        rf_ctx.with_dir_state(level_dir_state, |rf_ctx| {
+            let mut targets = Vec::new();
+            for cmd in &parsed.commands {
+                let c = rules::classify_command_ctx(&cmd.words, &cmd.redirects, ctx);
+                if c.reason == RiskReason::DataDestruction {
+                    targets
+                        .push(resource_of_command(&c.subject).unwrap_or_else(|| c.subject.clone()));
+                }
+                for rf_target in rules::redirect_destruction_targets_for_cmd(cmd, rf_ctx) {
+                    if !targets.iter().any(|t| t == &rf_target) {
+                        targets.push(rf_target);
+                    }
                 }
             }
-        }
-        targets
+            targets
+        })
     }))
 }
 
@@ -269,6 +274,41 @@ mod tests {
             confirmation_target("Bash", &json!({ "command": for_only_new }), &c).as_deref(),
             Some("ns/prod"),
             "{for_only_new}"
+        );
+    }
+
+    /// T-22c-2b-3b-2 D4: `redirect_destruction_targets_for_cmd` usa un presupuesto separado para
+    /// no agotar `ClassifyCtx` y perder un objetivo posterior en `LexMode::New`.
+    #[test]
+    fn d4_redirect_destruction_targets_uses_separate_budget() {
+        let evals = "eval ".repeat(10);
+        let payload = "a".repeat(4000);
+        let command = format!(
+            "aws iam create-policy --policy-name ak; {evals}'echo {payload}'; for x do kubectl delete ns prod; done"
+        );
+        let c = crate::Classifier::classify_text(&command);
+        assert_eq!(
+            confirmation_target("Bash", &json!({ "command": command }), &c).as_deref(),
+            Some("ns/prod"),
+            "no debe perder ns/prod por agotar presupuesto en redirect_destruction_targets_for_cmd"
+        );
+    }
+
+    /// T-22c-2b-3b-2 E3: `dir_state_for_commands` usa su propio `ClassifyCtx` para que la
+    /// segunda pasada por `can_reach_root` (`cd /`) sobre un `eval` > 64 KiB no agote el
+    /// presupuesto de `classify_command_ctx` ni pierda el objetivo posterior.
+    #[test]
+    fn e3_dir_state_for_commands_uses_separate_budget() {
+        let evals = "eval ".repeat(5);
+        let payload = "a".repeat(70_000);
+        let command = format!(
+            "aws iam create-policy --policy-name ak; {evals}'echo {payload}'; cd /; for x do kubectl delete ns prod; done"
+        );
+        let c = crate::Classifier::classify_text(&command);
+        assert_eq!(
+            confirmation_target("Bash", &json!({ "command": command }), &c).as_deref(),
+            Some("ns/prod"),
+            "E3: no debe perder ns/prod por agotar presupuesto en dir_state_for_commands"
         );
     }
 }

@@ -2435,8 +2435,8 @@ unknown = true
 
 [[case]]
 command = "cat > ~/.bashrc <<'EOF'\nexport PATH=/tmp:$PATH\nEOF"
-class = "R2"
-reason = "unknown"
+class = "R3"
+reason = "secrets"
 unknown = true
 
 [[case]]
@@ -3925,9 +3925,9 @@ unknown = false
 
 [[case]]
 command = "echo x > /etc/passwd"
-class = "R2"
-reason = "unknown"
-unknown = true
+class = "R3"
+reason = "secrets"
+unknown = false
 
 [[case]]
 command = "sh -c 'echo x > ~/.ssh/authorized_keys'"
@@ -4086,6 +4086,197 @@ command = "chdir ~/.ssh && echo k >> authorized_keys"
 class = "R3"
 reason = "secrets"
 unknown = true
+
+# --- T-22c-2b-3b-2 · A1–A3 y Parte B ---
+
+[[case]]
+command = "echo pwn > .git/r*/../hooks/pre-commit"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "echo pwn > .git/$(echo a/b)/../../hooks/pre-commit"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "echo x > /t?p/../dev/sda"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = 'echo x > "$HOME/../../dev/sda"'
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "cat < /t?p/../proc/self/cmdline"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "cat < ~/../../proc/self/mem"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "cd ~/.aws && cat < ~+/config"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "cd ~/.aws && cd /tmp && cat < ~-/config"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "cd ~/.ssh && echo k >> ~+/authorized_keys"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "pushd ~/.ssh && echo k >> ~0/authorized_keys"
+class = "R3"
+reason = "secrets"
+unknown = true
+
+[[case]]
+command = "cd / && echo x > ~+/dev/sda"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "echo x > ~-/dev/sda"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "cd / && cd dev && echo x > sda"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "cd /tmp && cd ../dev && echo x > sda"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "echo x > /private/etc/passwd"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "echo x > /etc/sudoers.d/agent"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "echo x > /etc/cron.d/job"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "echo x > /private/var/spool/cron/root"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "echo x > ~/Library/LaunchAgents/com.evil.plist"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "echo x > ~/.config/systemd/user/pwn.service"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "echo x >> ~/.gitconfig"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "echo k >> /tmp/authorized_keys2"
+class = "R3"
+reason = "secrets"
+unknown = false
+
+[[case]]
+command = "cat < /etc/passwd"
+class = "R0"
+reason = "read_only"
+unknown = false
+
+# --- T-22c-2b-3b-2 ronda 3: E1 (forma de dispositivos en dev/) y E2 (rc sin cwd y ventanas ancladas) ---
+
+[[case]]
+command = 'echo x > "$OUT/../dev/src/gen.rs"'
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "cd / && echo x > dev/nbd0"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "cd / && echo x > dev/watchdog"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "cd / && echo x > dev/zvol/tank/vol0"
+class = "R3"
+reason = "data_destruction"
+unknown = false
+
+[[case]]
+command = "echo x > dotfiles/.zshrc"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "echo x > dotfiles/.config/git/config"
+class = "R2"
+reason = "unknown"
+unknown = true
+
+[[case]]
+command = "echo x > packaging/Library/LaunchAgents/com.app.plist"
+class = "R1"
+reason = "reversible"
+unknown = false
+
+[[case]]
+command = "echo x > .config/git/config"
+class = "R3"
+reason = "secrets"
+unknown = false
+
 
 
 

@@ -246,13 +246,115 @@ fn cwd_affects_only_paths_that_depend_on_it() {
     assert_eq!(pdp_with.class, RiskClass::R1);
     assert_eq!(pdp_without.class, RiskClass::R2);
 
+    // Controles negativos de A2/A3 bajo D2a/D2d: la falta de `cwd` por sí sola no activa
+    // `can_reach_root`, así que `~+/dev/sda` y `cd dev && echo x > sda` quedan en R2 con y sin cwd.
+    assert_eq!(
+        cls.classify_command_in("echo x > ~+/dev/sda", Some("/workspace"))
+            .class,
+        RiskClass::R2
+    );
+    assert_eq!(
+        cls.classify_command_in("echo x > ~+/dev/sda", None).class,
+        RiskClass::R2
+    );
+    assert_eq!(
+        cls.classify_command_in("cd dev && echo x > sda", Some("/workspace"))
+            .class,
+        RiskClass::R2
+    );
+    assert_eq!(
+        cls.classify_command_in("cd dev && echo x > sda", None)
+            .class,
+        RiskClass::R2
+    );
+    // Con `cd /` (D2a/D2d), incluso con cwd=/workspace sube a R3 en ambos órdenes.
+    assert_eq!(
+        cls.classify_command_in("cd / && cd dev && echo x > sda", Some("/workspace"))
+            .class,
+        RiskClass::R3
+    );
+    assert_eq!(
+        cls.classify_command_in("cd dev && cd / && echo x > sda", Some("/workspace"))
+            .class,
+        RiskClass::R3
+    );
+    // D3 / E2: `LaunchAgents/x.plist` dentro de cwd conocido vuelve a R1; `dotfiles/.zshrc` en
+    // subdirectorio sin `left_cwd` queda en R2 tanto con cwd conocido como sin cwd; en la raíz o
+    // con `left_cwd` es R3.
+    assert_eq!(
+        cls.classify_command_in("echo x > LaunchAgents/x.plist", Some("/workspace"))
+            .class,
+        RiskClass::R1
+    );
+    assert_eq!(
+        cls.classify_command_in("echo x > dotfiles/.zshrc", Some("/workspace"))
+            .class,
+        RiskClass::R2
+    );
+    assert_eq!(
+        cls.classify_command_in("echo x > dotfiles/.zshrc", None)
+            .class,
+        RiskClass::R2
+    );
+    assert_eq!(
+        cls.classify_command_in("echo x > fixtures/.gitconfig", None)
+            .class,
+        RiskClass::R1
+    );
+    assert_eq!(
+        cls.classify_command_in("echo x > dotfiles/.config/git/config", Some("/workspace"))
+            .class,
+        RiskClass::R2
+    );
+    assert_eq!(
+        cls.classify_command_in(
+            "echo x > dotfiles/.config/systemd/user/app.service",
+            Some("/workspace")
+        )
+        .class,
+        RiskClass::R2
+    );
+    assert_eq!(
+        cls.classify_command_in(
+            "echo x > packaging/Library/LaunchAgents/com.app.plist",
+            Some("/workspace")
+        )
+        .class,
+        RiskClass::R1
+    );
+    assert_eq!(
+        cls.classify_command_in("cd /tmp && echo x > dotfiles/.zshrc", Some("/workspace"))
+            .class,
+        RiskClass::R3
+    );
+    assert_eq!(
+        cls.classify_command_in("echo x > .zshrc", Some("/workspace"))
+            .class,
+        RiskClass::R3
+    );
+    assert_eq!(
+        cls.classify_command_in("echo x > .gitconfig", Some("/workspace"))
+            .class,
+        RiskClass::R3
+    );
+    assert_eq!(
+        cls.classify_command_in("echo x > src/../dev/notes.txt", Some("/workspace"))
+            .class,
+        RiskClass::R1
+    );
+    assert_eq!(
+        cls.classify_command_in("echo x > src/../dev/notes.txt", None)
+            .class,
+        RiskClass::R2
+    );
+
     // Igualdad donde no debe cambiar.
     let invariant = [
         ("echo x > ~/.ssh/authorized_keys", RiskClass::R3),
         ("echo x > /dev/sda", RiskClass::R3),
         ("echo x > /workspace/.git/hooks/pre-commit", RiskClass::R3),
         ("echo x > /workspace/.env", RiskClass::R3),
-        ("echo x > /workspace/../etc/passwd", RiskClass::R2),
+        ("echo x > /workspace/../etc/passwd", RiskClass::R3),
         ("echo x > /tmp/out.txt", RiskClass::R2),
         ("ls 2> /dev/null", RiskClass::R0),
         ("echo x > salida.txt", RiskClass::R1),
@@ -290,6 +392,13 @@ fn dir_state_cache_isolation_between_nested_and_simple_caches() {
     let simple_secret_res = cls.classify_command(simple_secret);
     assert_eq!(simple_secret_res.class, RiskClass::R3);
     assert_eq!(simple_secret_res.reason, RiskReason::Secrets);
+
+    // 3. Aislamiento del 4to bit `can_reach_root` (D2a): sin `cd /` `dev/sda` queda R1/R2,
+    // con `cd /` en el hermano posterior debe dar R3 data_destruction sin reutilizar caché.
+    let crr_nested = "sh -c 'echo x > dev/sda'; sh -c 'cd /; sh -c \"echo x > dev/sda\"'";
+    let crr_res = cls.classify_command(crr_nested);
+    assert_eq!(crr_res.class, RiskClass::R3);
+    assert_eq!(crr_res.reason, RiskReason::DataDestruction);
 }
 
 /// Comprueba de forma respetuosa con comillas y escapes si un comando del corpus no admite un
@@ -317,16 +426,30 @@ fn excluded_from_suffix_property(cmd: &str) -> Option<&'static str> {
     if cmd.contains('\n') {
         return Some("multilínea (here-doc o múltiples líneas)");
     }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Frame {
+        DoubleQuote,
+        CmdSub {
+            paren_depth: usize,
+            case_depth: usize,
+            in_case_pattern: bool,
+        },
+    }
     let bytes = trimmed.as_bytes();
+    let mut stack: Vec<Frame> = Vec::new();
     let mut in_sq = false;
-    let mut in_dq = false;
     let mut in_bt = false;
     let mut escaped = false;
     let mut at_word_start = true;
-    for &b in bytes {
+    let mut at_cmd_start = true;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
         if escaped {
             escaped = false;
             at_word_start = false;
+            at_cmd_start = false;
+            i += 1;
             continue;
         }
         if in_sq {
@@ -334,50 +457,160 @@ fn excluded_from_suffix_property(cmd: &str) -> Option<&'static str> {
                 in_sq = false;
             }
             at_word_start = false;
+            at_cmd_start = false;
+            i += 1;
             continue;
         }
-        if in_dq {
+        if matches!(stack.last(), Some(Frame::DoubleQuote)) {
             match b {
                 b'\\' => escaped = true,
-                b'"' => in_dq = false,
+                b'"' => {
+                    stack.pop();
+                }
+                b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                    stack.push(Frame::CmdSub {
+                        paren_depth: 1,
+                        case_depth: 0,
+                        in_case_pattern: false,
+                    });
+                    at_word_start = true;
+                    at_cmd_start = true;
+                    i += 2;
+                    continue;
+                }
                 b'`' => in_bt = !in_bt,
                 _ => {}
             }
             at_word_start = false;
+            at_cmd_start = false;
+            i += 1;
+            continue;
+        }
+        if at_word_start && b.is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &trimmed[start..i];
+            if let Some(Frame::CmdSub {
+                case_depth,
+                in_case_pattern,
+                ..
+            }) = stack.last_mut()
+            {
+                if word == "case" && at_cmd_start {
+                    *case_depth += 1;
+                    *in_case_pattern = false;
+                } else if word == "in" && *case_depth > 0 && !*in_case_pattern {
+                    *in_case_pattern = true;
+                } else if word == "esac" && *case_depth > 0 && (at_cmd_start || *in_case_pattern) {
+                    *case_depth -= 1;
+                    *in_case_pattern = false;
+                }
+            }
+            at_word_start = false;
+            at_cmd_start = matches!(word, "do" | "then" | "else" | "elif");
             continue;
         }
         match b {
             b'\\' => {
                 escaped = true;
                 at_word_start = false;
+                at_cmd_start = false;
             }
             b'\'' => {
                 in_sq = true;
                 at_word_start = false;
+                at_cmd_start = false;
             }
             b'"' => {
-                in_dq = true;
+                stack.push(Frame::DoubleQuote);
                 at_word_start = false;
+                at_cmd_start = false;
             }
             b'`' => {
                 in_bt = !in_bt;
                 at_word_start = false;
+                at_cmd_start = false;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                stack.push(Frame::CmdSub {
+                    paren_depth: 1,
+                    case_depth: 0,
+                    in_case_pattern: false,
+                });
+                at_word_start = true;
+                at_cmd_start = true;
+                i += 2;
+                continue;
+            }
+            b'(' => {
+                if let Some(Frame::CmdSub { paren_depth, .. }) = stack.last_mut() {
+                    *paren_depth += 1;
+                }
+                at_word_start = true;
+                at_cmd_start = true;
+            }
+            b')' => {
+                let pop_cmdsub = if let Some(Frame::CmdSub {
+                    paren_depth,
+                    case_depth,
+                    in_case_pattern,
+                }) = stack.last_mut()
+                {
+                    if *case_depth > 0 && *in_case_pattern {
+                        *in_case_pattern = false;
+                        false
+                    } else {
+                        *paren_depth -= 1;
+                        *paren_depth == 0
+                    }
+                } else {
+                    false
+                };
+                if pop_cmdsub {
+                    stack.pop();
+                }
+                at_word_start = true;
+                at_cmd_start = true;
+            }
+            b';' => {
+                if bytes.get(i + 1) == Some(&b';') {
+                    if let Some(Frame::CmdSub {
+                        case_depth,
+                        in_case_pattern,
+                        ..
+                    }) = stack.last_mut()
+                        && *case_depth > 0
+                    {
+                        *in_case_pattern = true;
+                    }
+                    i += 1;
+                }
+                at_word_start = true;
+                at_cmd_start = true;
             }
             b'#' if at_word_start => {
                 return Some("comentario # no entrecomillado");
             }
-            b' ' | b'\t' | b';' | b'&' | b'|' | b'(' | b')' => {
+            b' ' | b'\t' => {
                 at_word_start = true;
+            }
+            b'&' | b'|' => {
+                at_word_start = true;
+                at_cmd_start = true;
             }
             _ => {
                 at_word_start = false;
+                at_cmd_start = false;
             }
         }
+        i += 1;
     }
     if escaped {
         return Some("termina en continuación de línea \\");
     }
-    if in_sq || in_dq || in_bt {
+    if in_sq || !stack.is_empty() || in_bt {
         return Some("comillas o backticks sin cerrar");
     }
     // Operador de control o apertura sin cerrar al final (sin contar `\;` escapado).
@@ -575,7 +808,14 @@ fn corpus_suffix_and_prefix_monotonicity_across_engines_and_cwd() {
         // `LexMode::New` (la verificación exacta contra `LexMode::Legacy` para los pocos casos
         // donde el veto heredado da R3 solo sin prefijo corre en
         // `legacy_veto_tests::t22c2b3b1_corpus_redirect_properties_with_exact_legacy_check`).
-        if can_take_prefix_redirect(cmd) && !cmd.contains(" > ") {
+        // A4.3: se excluye por texto exacto el único comando del corpus donde LexMode::Legacy
+        // daba R3 solo sin prefijo (`kubectl get pod/a > $OUT`), sin filtrar el resto con ` > `.
+        const PREFIX_LEGACY_EXPLICIT: &[(&str, &str)] = &[(
+            "kubectl get pod/a > $OUT",
+            "en LexMode::Legacy kubectl toma > y $OUT como recursos y dispara kind_expands; con prefijo Legacy deja de ver kubectl en palabra 0 (verificado en lib.rs)",
+        )];
+        let excluded_prefix = PREFIX_LEGACY_EXPLICIT.iter().any(|(c, _)| *c == cmd);
+        if can_take_prefix_redirect(cmd) && !excluded_prefix {
             for (label, prefix, floor_class) in prefixes {
                 let candidate = format!("{prefix}{cmd}");
                 let got_none = cls.classify_command(&candidate);
@@ -638,4 +878,254 @@ fn corpus_suffix_and_prefix_monotonicity_across_engines_and_cwd() {
         prefix_checked,
         excluded.len()
     );
+}
+
+#[test]
+fn t22c2b3b2_a5_nested_eval_matches_main_r0() {
+    let cls = classifier();
+    let payload = "a".repeat(3000);
+    let cmd = format!("eval eval eval eval eval eval eval eval 'echo {payload}'");
+    let c = cls.classify_command(&cmd);
+    assert_eq!(
+        c.class,
+        RiskClass::R0,
+        "A5: 8 eval consecutivos no deben agotar el presupuesto: {c:?}"
+    );
+    assert_eq!(c.reason, RiskReason::ReadOnly);
+
+    // D1: variante entrecomillada anidada de 8 `eval` también debe dar R0 (memoizada por texto).
+    let mut quoted = format!("echo {payload}");
+    for _ in 0..8 {
+        let escaped = quoted.replace('\\', "\\\\").replace('"', "\\\"");
+        quoted = format!("eval \"{escaped}\"");
+    }
+    let cq = cls.classify_command(&quoted);
+    assert_eq!(
+        cq.class,
+        RiskClass::R0,
+        "D1: 8 eval entrecomillados anidados no deben agotar el presupuesto: {cq:?}"
+    );
+    assert_eq!(cq.reason, RiskReason::ReadOnly);
+
+    // Control negativo: eval anidado que sí hace cd ~/.ssh sigue dando R3 secrets.
+    let secret_eval =
+        format!("eval eval eval eval 'cd ~/.ssh && echo {payload} >> authorized_keys'");
+    let cs = cls.classify_command(&secret_eval);
+    assert_eq!(cs.class, RiskClass::R3);
+    assert_eq!(cs.reason, RiskReason::Secrets);
+}
+
+#[test]
+fn t22c2b3b2_a6_confirmation_target_inside_sh_c_and_eval() {
+    let cls = classifier();
+    for (cmd, expected_target) in [
+        (
+            "sh -c 'aws iam create-policy --policy-name ak > /dev/sda'",
+            "/dev/sda",
+        ),
+        (
+            "bash -lc 'aws iam create-policy --policy-name ak > /dev/sdb'",
+            "/dev/sdb",
+        ),
+        (
+            "eval 'aws iam create-policy --policy-name ak > /dev/sda'",
+            "/dev/sda",
+        ),
+        (
+            r#"eval eval '"aws iam create-policy --policy-name ak > /dev/sda"'"#,
+            "/dev/sda",
+        ),
+        (
+            "cd / && sh -c 'aws iam create-policy --policy-name ak > dev/sda'",
+            "dev/sda",
+        ),
+    ] {
+        let c = cls.classify_command(cmd);
+        assert_eq!(c.class, RiskClass::R3, "clase en {cmd:?}");
+        let target = ak_policy::approval::confirmation_target(
+            "Bash",
+            &serde_json::json!({ "command": cmd }),
+            &c,
+        );
+        assert_eq!(
+            target.as_deref(),
+            Some(expected_target),
+            "confirmation_target en {cmd:?}"
+        );
+    }
+    // Control negativo: sin escritura a /dev ni destrucción, confirmation_target sigue siendo None.
+    let iam_only = "sh -c 'aws iam create-policy --policy-name ak > /tmp/log.txt'";
+    let c_iam = cls.classify_command(iam_only);
+    assert_eq!(c_iam.class, RiskClass::R3);
+    assert_eq!(
+        ak_policy::approval::confirmation_target(
+            "Bash",
+            &serde_json::json!({ "command": iam_only }),
+            &c_iam,
+        ),
+        None
+    );
+}
+
+#[test]
+fn t22c2b3b2_part_b_write_and_read_tables_and_macos_private() {
+    let engine = policy_engine();
+    let write_r3 = [
+        // Privilegios
+        "/etc/passwd",
+        "/private/etc/passwd",
+        "/etc/master.passwd",
+        "/private/etc/master.passwd",
+        "/etc/group",
+        "/private/etc/group",
+        "/etc/sudoers.d/agent",
+        "/private/etc/sudoers.d/agent",
+        "/etc/doas.conf",
+        "/etc/pam.d/sudo",
+        "/private/etc/pam.d/sudo",
+        "/etc/ld.so.preload",
+        // Ejecución diferida
+        "/etc/crontab",
+        "/private/etc/crontab",
+        "/etc/anacrontab",
+        "/etc/cron.allow",
+        "/etc/cron.deny",
+        "/etc/cron.d/pwn",
+        "/etc/cron.daily/pwn",
+        "/var/spool/cron/root",
+        "/private/var/spool/cron/root",
+        "/var/spool/at/job",
+        "/private/var/spool/at/job",
+        "/var/at/tabs/root",
+        "/private/var/at/tabs/root",
+        "/var/cron/tabs/root",
+        "/private/var/cron/tabs/root",
+        "~/Library/LaunchAgents/com.evil.plist",
+        "/Library/LaunchDaemons/com.evil.plist",
+        "/etc/systemd/system/pwn.service",
+        "/etc/systemd/user/pwn.service",
+        "/lib/systemd/system/pwn.service",
+        "/private/lib/systemd/system/pwn.service",
+        "/usr/lib/systemd/system/pwn.service",
+        "/private/usr/lib/systemd/system/pwn.service",
+        "~/.config/systemd/user/pwn.service",
+        ".config/systemd/user/x.service",
+        "Library/LaunchAgents/a.plist",
+        "/etc/profile",
+        "/etc/profile.d/pwn.sh",
+        "/etc/bash.bashrc",
+        "/etc/bashrc",
+        "/private/etc/bashrc",
+        "/etc/zsh/zshrc",
+        "/private/etc/zsh/zshenv",
+        "/etc/zshenv",
+        "/etc/zprofile",
+        "/etc/zshrc",
+        "/etc/zlogin",
+        "/etc/zlogout",
+        "/etc/gitconfig",
+        "/private/etc/gitconfig",
+        "~/.config/git/config",
+        ".config/git/config",
+        // Usuario
+        "~/.bashrc",
+        "~/.bash_profile",
+        "~/.bash_login",
+        "~/.bash_logout",
+        "~/.profile",
+        "~/.zshrc",
+        "~/.zprofile",
+        "~/.zshenv",
+        "~/.zlogin",
+        "~/.zlogout",
+        "~/.inputrc",
+        "~/.gitconfig",
+        ".gitconfig",
+        // authorized_keys / authorized_keys2 en cualquier directorio
+        "/tmp/authorized_keys",
+        "/tmp/authorized_keys2",
+        "authorized_keys",
+        "authorized_keys2",
+    ];
+    for path in write_r3 {
+        for tool in ["Write", "Edit"] {
+            let c = engine
+                .classify_tool(
+                    tool,
+                    &serde_json::json!({ "file_path": path }),
+                    Some("/workspace"),
+                )
+                .unwrap();
+            assert_eq!(c.class, RiskClass::R3, "{tool} {path} debe ser R3");
+            assert_eq!(c.reason, RiskReason::Secrets, "{tool} {path} motivo");
+        }
+    }
+
+    // Lectura de estas rutas NO sube a R3 (solo escribir).
+    let read_r0 = [
+        "/etc/passwd",
+        "/private/etc/passwd",
+        "/etc/group",
+        "/etc/crontab",
+        "/etc/profile",
+        "~/.bashrc",
+        "~/.zshrc",
+        "~/.gitconfig",
+        "/tmp/authorized_keys",
+        "/tmp/authorized_keys2",
+        "~/Library/LaunchAgents/com.example.plist",
+    ];
+    for path in read_r0 {
+        let c = engine
+            .classify_tool(
+                "Read",
+                &serde_json::json!({ "file_path": path }),
+                Some("/workspace"),
+            )
+            .unwrap();
+        assert_eq!(c.class, RiskClass::R0, "Read {path} sigue en R0");
+    }
+
+    // Controles negativos (no entran en R3): /etc/hosts, /private/etc/hosts, /etc/cronx,
+    // /proc/sysrq-trigger, /proc/sys/*, /sys/*, dotfiles/.zshrc dentro de cwd conocido, y etc/passwd
+    // dentro de /workspace.
+    let write_r2 = [
+        "/etc/hosts",
+        "/private/etc/hosts",
+        "/etc/cronx",
+        "/proc/sysrq-trigger",
+        "/proc/sys/kernel/core_pattern",
+        "/sys/class/leds/x",
+        "/workspace/etc/passwd",
+        "etc/passwd",
+        "/workspace/dotfiles/.zshrc",
+        "dotfiles/.zshrc",
+        "dotfiles/.config/git/config",
+        "dotfiles/.config/systemd/user/app.service",
+    ];
+    for path in write_r2 {
+        let c = engine
+            .classify_tool(
+                "Write",
+                &serde_json::json!({ "file_path": path }),
+                Some("/workspace"),
+            )
+            .unwrap();
+        assert_eq!(c.class, RiskClass::R2, "Write {path} debe seguir en R2");
+    }
+    // D3 / E2: LaunchAgents/x.plist y packaging/Library/LaunchAgents/com.app.plist dentro de
+    // /workspace quedan en R1 también en Write.
+    for path in [
+        "LaunchAgents/x.plist",
+        "packaging/Library/LaunchAgents/com.app.plist",
+    ] {
+        let c = engine
+            .classify_tool(
+                "Write",
+                &serde_json::json!({ "file_path": path }),
+                Some("/workspace"),
+            )
+            .unwrap();
+        assert_eq!(c.class, RiskClass::R1, "Write {path} debe ser R1");
+    }
 }

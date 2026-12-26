@@ -514,8 +514,9 @@ pub(crate) struct ClassifyCtx {
     budget: usize,
     depth: usize,
     exhausted: bool,
-    simple_cache: [HashMap<Vec<String>, C>; 8],
-    nested_cache: [HashMap<String, C>; 8],
+    simple_cache: [HashMap<Vec<String>, C>; 16],
+    nested_cache: [HashMap<String, C>; 16],
+    eval_dir_cache: [HashMap<String, DirState>; 2],
     memo_bytes: usize,
     #[cfg(test)]
     memo_enabled: bool,
@@ -569,6 +570,7 @@ impl ClassifyCtx {
             exhausted: false,
             simple_cache: std::array::from_fn(|_| HashMap::new()),
             nested_cache: std::array::from_fn(|_| HashMap::new()),
+            eval_dir_cache: std::array::from_fn(|_| HashMap::new()),
             memo_bytes: 0,
             #[cfg(test)]
             memo_enabled: true,
@@ -775,11 +777,47 @@ impl ClassifyCtx {
         for m in &mut self.nested_cache {
             m.clear();
         }
+        for m in &mut self.eval_dir_cache {
+            m.clear();
+        }
         self.memo_bytes = 0;
         #[cfg(test)]
         {
             self.memo_clears += 1;
         }
+    }
+
+    fn get_eval_dir(&self, can_reach_root: bool, text: &str) -> Option<DirState> {
+        #[cfg(test)]
+        if !self.memo_enabled {
+            return None;
+        }
+        self.eval_dir_cache[usize::from(can_reach_root)]
+            .get(text)
+            .copied()
+    }
+
+    fn put_eval_dir(&mut self, can_reach_root: bool, text: &str, state: DirState) {
+        if self.in_exact_only {
+            return;
+        }
+        #[cfg(test)]
+        if !self.memo_enabled {
+            return;
+        }
+        let entry_bytes = text.len().saturating_add(std::mem::size_of::<DirState>());
+        if text.len() > MAX_MEMO_KEY_BYTES || entry_bytes > MAX_MEMO_BYTES {
+            return;
+        }
+        let bucket = usize::from(can_reach_root);
+        if self.eval_dir_cache[bucket].contains_key(text) {
+            return;
+        }
+        if self.memo_bytes.saturating_add(entry_bytes) > MAX_MEMO_BYTES {
+            self.clear_caches();
+        }
+        self.eval_dir_cache[bucket].insert(text.to_owned(), state);
+        self.memo_bytes = self.memo_bytes.saturating_add(entry_bytes);
     }
 
     fn get_simple(&self, words: &[String]) -> Option<C> {
@@ -958,14 +996,32 @@ fn fill_subject(mut c: C, subject: &str) -> C {
     c
 }
 
-/// Estado de directorio producido por los argumentos de `cd`/`pushd`/`chdir` (H7): antes de `--`,
-/// todo argumento `-…` de largo > 1 es opción; se unen todos los posicionales.
-fn dir_state_for_cd_args(args: &[String], cwd: Option<&str>) -> DirState {
+/// Estado de directorio producido por los argumentos de `cd`/`pushd`/`chdir` (H7, A3, D2, D5):
+/// cobra el largo de los argumentos al presupuesto, antes de `--` todo `-…` de largo > 1 es opción
+/// (salvo `-N`/`+N` en `pushd`, que rotan la pila de directorios y activan `can_reach_root`), y se
+/// unen todos los posicionales.
+fn dir_state_for_cd_args(
+    args: &[String],
+    is_pushd: bool,
+    ctx: &mut ClassifyCtx,
+    can_reach_root: bool,
+) -> DirState {
+    if !args.is_empty() && !ctx.charge(words_byte_len(args)) {
+        return DirState {
+            left_cwd: true,
+            secret_dir: false,
+            hook_dir: false,
+            can_reach_root: true,
+        };
+    }
+    let cwd = ctx.cwd();
     let mut stop_opts = false;
+    let mut saw_positional = false;
     let mut state = DirState {
         left_cwd: true,
         secret_dir: false,
         hook_dir: false,
+        can_reach_root: false,
     };
     for arg in args {
         let a = arg.as_str();
@@ -974,64 +1030,120 @@ fn dir_state_for_cd_args(args: &[String], cwd: Option<&str>) -> DirState {
                 stop_opts = true;
                 continue;
             }
+            if is_pushd
+                && (a.starts_with('+') || a.starts_with('-'))
+                && a.len() > 1
+                && a[1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                state.can_reach_root = true;
+                saw_positional = true;
+                continue;
+            }
             if a.starts_with('-') && a.len() > 1 {
                 continue;
             }
         }
-        state = state.union(tools::classify_dir_change(a, cwd));
+        saw_positional = true;
+        state = state.union(tools::classify_dir_change(a, cwd, can_reach_root));
+    }
+    if is_pushd && !saw_positional {
+        state.can_reach_root = true;
     }
     state
 }
 
-/// Estado de directorio producido por un comando simple ya desenvuelto (T-22c-2b-3b-1 §4, H6, H7).
-fn dir_state_for_unwrapped(unwrapped: &[String], ctx: &mut ClassifyCtx, depth: usize) -> DirState {
+/// Estado de directorio producido por un comando simple ya desenvuelto (T-22c-2b-3b-1 §4, H6, H7,
+/// D1, D2). Devuelve `(estado, alcanzó_tope_de_profundidad)` para no memoizar resultados parciales.
+fn dir_state_for_unwrapped(
+    unwrapped: &[String],
+    ctx: &mut ClassifyCtx,
+    depth: usize,
+    can_reach_root: bool,
+) -> (DirState, bool) {
     let Some(first) = unwrapped.first() else {
-        return DirState::default();
+        return (DirState::default(), false);
     };
     let program = first.rsplit('/').next().unwrap_or(first.as_str());
-    let cwd = ctx.cwd();
     let mut state = match program {
-        "cd" | "pushd" => {
-            let args = &unwrapped[1..];
-            dir_state_for_cd_args(args, cwd)
-        }
-        "chdir" => dir_state_for_cd_args(&unwrapped[1..], cwd),
-        "popd" | "eval" | "source" | "." => DirState {
+        "cd" | "chdir" => dir_state_for_cd_args(&unwrapped[1..], false, ctx, can_reach_root),
+        "pushd" => dir_state_for_cd_args(&unwrapped[1..], true, ctx, can_reach_root),
+        "popd" | "source" | "." => DirState {
             left_cwd: true,
             secret_dir: false,
             hook_dir: false,
+            can_reach_root: true,
+        },
+        "eval" => DirState {
+            left_cwd: true,
+            secret_dir: false,
+            hook_dir: false,
+            can_reach_root: false,
         },
         _ => DirState::default(),
     };
-    if program == "eval" && depth < MAX_CLASSIFY_DEPTH {
+    if program == "eval" {
         let eval_args = match unwrapped.get(1).map(String::as_str) {
             Some("--") => &unwrapped[2..],
             _ => &unwrapped[1..],
         };
-        let repeated_eval = eval_args.len() >= MAX_CLASSIFY_DEPTH
-            && eval_args[..MAX_CLASSIFY_DEPTH].iter().all(|a| a == "eval");
-        if !eval_args.is_empty() && !repeated_eval {
-            let approx_len = words_byte_len(eval_args);
-            if ctx.charge(CALL_WORK_COST.saturating_add(approx_len)) {
-                let text = eval_args.join(" ");
-                let mode = ctx.lex_mode();
-                let parsed = shell::parse_with_mode(&text, mode);
-                if !parsed.truncated {
-                    for cmd in &parsed.commands {
-                        if state.left_cwd && state.secret_dir && state.hook_dir {
-                            break;
-                        }
-                        let (lit_u, lit_alt) = strip_wrappers_readings(&cmd.words, true, mode);
-                        state = state.union(dir_state_for_unwrapped(lit_u.words, ctx, depth + 1));
-                        if let Some(alt) = lit_alt {
-                            state = state.union(dir_state_for_unwrapped(alt.words, ctx, depth + 1));
-                        }
+        if eval_args.iter().any(|a| tools::segment_has_expansion(a)) {
+            state.can_reach_root = true;
+        }
+        if !eval_args.is_empty() {
+            if depth >= MAX_CLASSIFY_DEPTH {
+                return (state, true);
+            }
+            let text = eval_args.join(" ");
+            let pass_crr = can_reach_root || state.can_reach_root;
+            if let Some(cached) = ctx.get_eval_dir(pass_crr, &text) {
+                return (state.union(cached), false);
+            }
+            if !ctx.charge(CALL_WORK_COST.saturating_add(text.len())) {
+                return (state, true);
+            }
+            let mode = ctx.lex_mode();
+            let parsed = shell::parse_with_mode(&text, mode);
+            if parsed.truncated {
+                state.can_reach_root = true;
+                return (state, true);
+            }
+            let inner_readings: Vec<_> = parsed
+                .commands
+                .iter()
+                .map(|cmd| strip_wrappers_readings(&cmd.words, true, mode))
+                .collect();
+            let mut inner_state = DirState::default();
+            let mut hit_limit = false;
+            for (lit_u, lit_alt) in &inner_readings {
+                let (s, lim) = dir_state_for_unwrapped(lit_u.words, ctx, depth + 1, pass_crr);
+                inner_state = inner_state.union(s);
+                hit_limit |= lim;
+                if let Some(alt) = lit_alt {
+                    let (s, lim) = dir_state_for_unwrapped(alt.words, ctx, depth + 1, pass_crr);
+                    inner_state = inner_state.union(s);
+                    hit_limit |= lim;
+                }
+            }
+            if !pass_crr && inner_state.can_reach_root && !ctx.is_exhausted() {
+                for (lit_u, lit_alt) in &inner_readings {
+                    let (s, lim) = dir_state_for_unwrapped(lit_u.words, ctx, depth + 1, true);
+                    inner_state = inner_state.union(s);
+                    hit_limit |= lim;
+                    if let Some(alt) = lit_alt {
+                        let (s, lim) = dir_state_for_unwrapped(alt.words, ctx, depth + 1, true);
+                        inner_state = inner_state.union(s);
+                        hit_limit |= lim;
                     }
                 }
             }
+            if !hit_limit && !ctx.is_exhausted() {
+                ctx.put_eval_dir(pass_crr, &text, inner_state);
+            }
+            state = state.union(inner_state);
+            return (state, hit_limit);
         }
     }
-    state
+    (state, false)
 }
 
 /// Estado de directorio acumulado para todos los comandos de un nivel en `LexMode::New`
@@ -1045,18 +1157,41 @@ pub(crate) fn dir_state_for_commands(
     if mode != LexMode::New {
         return DirState::default();
     }
-    let mut state = DirState::default();
+    let mut per_cmd = Vec::with_capacity(cmds.len());
     for (cmd, norm) in cmds.iter().zip(norms) {
         let (lit_u, lit_alt) = strip_wrappers_readings(&cmd.words, true, mode);
-        state = state.union(dir_state_for_unwrapped(lit_u.words, ctx, 0));
-        if let Some(alt) = lit_alt {
-            state = state.union(dir_state_for_unwrapped(alt.words, ctx, 0));
-        }
+        let mut expanded_u = Vec::new();
         for exp in &norm.expanded {
             let (norm_u, norm_alt) = strip_wrappers_readings(exp.as_slice(), true, mode);
-            state = state.union(dir_state_for_unwrapped(norm_u.words, ctx, 0));
+            expanded_u.push((norm_u, norm_alt));
+        }
+        per_cmd.push((lit_u, lit_alt, expanded_u));
+    }
+    let base_crr = ctx.dir_state().can_reach_root;
+    let mut state = DirState::default();
+    for (lit_u, lit_alt, expanded_u) in &per_cmd {
+        state = state.union(dir_state_for_unwrapped(lit_u.words, ctx, 0, base_crr).0);
+        if let Some(alt) = lit_alt {
+            state = state.union(dir_state_for_unwrapped(alt.words, ctx, 0, base_crr).0);
+        }
+        for (norm_u, norm_alt) in expanded_u {
+            state = state.union(dir_state_for_unwrapped(norm_u.words, ctx, 0, base_crr).0);
             if let Some(alt) = norm_alt {
-                state = state.union(dir_state_for_unwrapped(alt.words, ctx, 0));
+                state = state.union(dir_state_for_unwrapped(alt.words, ctx, 0, base_crr).0);
+            }
+        }
+    }
+    if !base_crr && state.can_reach_root && !ctx.is_exhausted() {
+        for (lit_u, lit_alt, expanded_u) in &per_cmd {
+            state = state.union(dir_state_for_unwrapped(lit_u.words, ctx, 0, true).0);
+            if let Some(alt) = lit_alt {
+                state = state.union(dir_state_for_unwrapped(alt.words, ctx, 0, true).0);
+            }
+            for (norm_u, norm_alt) in expanded_u {
+                state = state.union(dir_state_for_unwrapped(norm_u.words, ctx, 0, true).0);
+                if let Some(alt) = norm_alt {
+                    state = state.union(dir_state_for_unwrapped(alt.words, ctx, 0, true).0);
+                }
             }
         }
     }
@@ -1176,6 +1311,92 @@ pub(crate) fn redirect_destruction_targets(
     out
 }
 
+/// Destinos de redirecciones de escritura cuya clasificación léxica es `R3 DataDestruction`,
+/// recorriendo también `sh -c` y `eval` anidados con tope `MAX_CLASSIFY_DEPTH` (H8, T-22c-2b-3b-2 A6).
+pub(crate) fn redirect_destruction_targets_for_cmd(
+    cmd: &SimpleCommand,
+    ctx: &mut ClassifyCtx,
+) -> Vec<String> {
+    if ctx.lex_mode() != LexMode::New {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    collect_redirect_destruction_targets(cmd, ctx, 0, &mut out);
+    out
+}
+
+fn collect_redirect_destruction_targets(
+    cmd: &SimpleCommand,
+    ctx: &mut ClassifyCtx,
+    depth: usize,
+    out: &mut Vec<String>,
+) {
+    for target in redirect_destruction_targets(&cmd.redirects, ctx) {
+        if !out.iter().any(|t| t == &target) {
+            out.push(target);
+        }
+    }
+    if depth >= MAX_CLASSIFY_DEPTH || cmd.words.is_empty() {
+        return;
+    }
+    let mode = ctx.lex_mode();
+    let (lit_u, lit_alt) = strip_wrappers_readings(&cmd.words, true, mode);
+    let mut nested_texts: Vec<String> = Vec::new();
+    for unwrapped in std::iter::once(lit_u.words).chain(lit_alt.as_ref().map(|a| a.words)) {
+        let Some(first) = unwrapped.first() else {
+            continue;
+        };
+        let program = first.rsplit('/').next().unwrap_or(first.as_str());
+        match program {
+            "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => {
+                let args: Vec<&str> = unwrapped[1..].iter().map(String::as_str).collect();
+                let with_c = args.iter().position(|a| {
+                    a.starts_with('-') && !a.starts_with("--") && a[1..].chars().any(|c| c == 'c')
+                });
+                if let Some(i) = with_c
+                    && let Some(inner) = args[i + 1..].iter().find(|a| **a != "--")
+                    && !nested_texts.iter().any(|s| s == *inner)
+                {
+                    nested_texts.push((*inner).to_owned());
+                }
+            }
+            "eval" => {
+                let eval_args = match unwrapped.get(1).map(String::as_str) {
+                    Some("--") => &unwrapped[2..],
+                    _ => &unwrapped[1..],
+                };
+                if !eval_args.is_empty() {
+                    let joined = eval_args.join(" ");
+                    if !nested_texts.iter().any(|s| s == &joined) {
+                        nested_texts.push(joined);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for text in nested_texts {
+        if !ctx.charge(CALL_WORK_COST.saturating_add(text.len())) {
+            break;
+        }
+        let parsed = shell::parse_with_mode(&text, mode);
+        if parsed.truncated {
+            continue;
+        }
+        let norms: Vec<EnvSplitReadings> = parsed
+            .commands
+            .iter()
+            .map(|c| normalize_env_split_readings(&c.words, true, mode))
+            .collect();
+        let inner_dir_state = dir_state_for_commands(&parsed.commands, &norms, ctx);
+        ctx.with_dir_state(inner_dir_state, |ctx| {
+            for inner_cmd in &parsed.commands {
+                collect_redirect_destruction_targets(inner_cmd, ctx, depth + 1, out);
+            }
+        });
+    }
+}
+
 /// Clasifica un conjunto de comandos simples del mismo texto compartiendo las asignaciones de
 /// entorno entre ellos (R10: `export GIT_CONFIG_KEY_0=... && export GIT_CONFIG_VALUE_0=...`).
 /// Cuando hay `env -S`/`--split-string`, se evalúan la lectura literal y las normalizadas (sin y
@@ -1246,9 +1467,16 @@ pub(crate) fn classify_parsed_ctx(
                 }
             }
             let level_dir_state = if mode == LexMode::New {
-                readings.iter().fold(DirState::default(), |acc, (_, _, u)| {
-                    acc.union(dir_state_for_unwrapped(u.words, ctx, 0))
-                })
+                let base_crr = ctx.dir_state().can_reach_root;
+                let mut st = readings.iter().fold(DirState::default(), |acc, (_, _, u)| {
+                    acc.union(dir_state_for_unwrapped(u.words, ctx, 0, base_crr).0)
+                });
+                if !base_crr && st.can_reach_root && !ctx.is_exhausted() {
+                    st = readings.iter().fold(st, |acc, (_, _, u)| {
+                        acc.union(dir_state_for_unwrapped(u.words, ctx, 0, true).0)
+                    });
+                }
+                st
             } else {
                 DirState::default()
             };

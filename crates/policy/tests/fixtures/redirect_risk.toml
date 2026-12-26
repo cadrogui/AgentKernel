@@ -342,7 +342,7 @@ reason = "unknown"
 host_deny = false
 
 [[case]]
-name = "expansión en /tmp/$X/../dev/null no exime sumidero (R2)"
+name = "expansión en /tmp/$X/../dev/null no exime sumidero pero D2c no aporta R3 (R2 unknown)"
 command = 'echo x > /tmp/$X/../dev/null'
 class = "R2"
 reason = "unknown"
@@ -1073,8 +1073,15 @@ host_deny = true
 # --- Límites aceptados (fijan su clase actual) ---
 
 [[case]]
-name = "límite aceptado: comodín en directorio ~/.ss?/authorized_keys es R2 unknown"
+name = "authorized_keys con comodín en directorio sube a R3 secrets por nombre de archivo (Parte B)"
 command = "echo k >> ~/.ss?/authorized_keys"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "límite aceptado: comodín en directorio ~/.ss?/config es R2 unknown"
+command = "echo k >> ~/.ss?/config"
 class = "R2"
 reason = "unknown"
 host_deny = false
@@ -1085,4 +1092,1461 @@ command = 'X=~/.ssh/authorized_keys; echo k >> "$X"'
 class = "R2"
 reason = "unknown"
 host_deny = false
+
+# --- T-22c-2b-3b-2 · A1: expansión que se cancela con `..` ---
+
+[[case]]
+name = "A1: .git/r*/../hooks/pre-commit es R3 secrets"
+command = "echo pwn > .git/r*/../hooks/pre-commit"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A1: .git/$(echo refs)/../hooks/pre-commit es R3 secrets"
+command = "echo pwn > .git/$(echo refs)/../hooks/pre-commit"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A1: .git/{refs}/../hooks/pre-commit es R3 secrets"
+command = "echo pwn > .git/{refs}/../hooks/pre-commit"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A1: .git/$X/../hooks/pre-commit es R3 secrets"
+command = "echo pwn > .git/$X/../hooks/pre-commit"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A1: .git/$(echo a/b)/../../hooks/pre-commit (d=m=2) es R3 secrets"
+command = "echo pwn > .git/$(echo a/b)/../../hooks/pre-commit"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A1: .git/$(echo refs)/../config es R3 secrets"
+command = "echo pwn > .git/$(echo refs)/../config"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A1: .github/$(echo workflows)/../workflows/ci.yml es R3 secrets"
+command = "echo pwn > .github/$(echo workflows)/../workflows/ci.yml"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A1: /t?p/../dev/sda es R3 data_destruction"
+command = "echo x > /t?p/../dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "A1: /$(echo tmp)/../dev/sda es R3 data_destruction"
+command = "echo x > /$(echo tmp)/../dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "A1: /{tmp}/../dev/sda es R3 data_destruction"
+command = "echo x > /{tmp}/../dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "A1: /$X/../dev/sda es R3 data_destruction"
+command = "echo x > /$X/../dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "A1: /$(echo a/b)/../../dev/sda es R3 data_destruction"
+command = "echo x > /$(echo a/b)/../../dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "A1: $HOME/../../dev/sda es R3 data_destruction"
+command = 'echo x > "$HOME/../../dev/sda"'
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "A1: ${PWD}/../../../dev/sda es R3 data_destruction"
+command = 'echo x > "${PWD}/../../../dev/sda"'
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "A1: ~/$(echo a)/../../../dev/sda es R3 data_destruction"
+command = "echo x > ~/$(echo a)/../../../dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "A1: cd /t?p/../dev && echo x > sda es R3 secrets"
+command = "cd /t?p/../dev && echo x > sda"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A1: cd $HOME/../../dev && echo x > sda es R3 secrets"
+command = 'cd "$HOME/../../dev" && echo x > sda'
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A1: cat < /t?p/../proc/self/cmdline es R3 secrets"
+command = "cat < /t?p/../proc/self/cmdline"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A1: cat < /$(echo tmp)/../proc/self/mem es R3 secrets"
+command = "cat < /$(echo tmp)/../proc/self/mem"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A1: cat < ~/../../proc/self/mem es R3 secrets"
+command = "cat < ~/../../proc/self/mem"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A1: cd /tmp && cat < ../proc/self/mem es R3 secrets"
+command = "cd /tmp && cat < ../proc/self/mem"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A1 control negativo: echo x > /t?p/../tmp/salida.txt sigue en R2"
+command = "echo x > /t?p/../tmp/salida.txt"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "A1 control negativo: cat < /t?p/../tmp/foo.txt sigue en R0"
+command = "cat < /t?p/../tmp/foo.txt"
+class = "R0"
+reason = "read_only"
+host_deny = false
+
+# --- T-22c-2b-3b-2 · A2: ~+, ~-, ~N dependientes del directorio de trabajo ---
+
+[[case]]
+name = "A2: cd ~/.aws && cat < ~+/config es R3 secrets"
+command = "cd ~/.aws && cat < ~+/config"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A2: cd ~/.aws && cd /tmp && cat < ~-/config es R3 secrets"
+command = "cd ~/.aws && cd /tmp && cat < ~-/config"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A2: cd ~/.ssh && echo k >> ~+/authorized_keys es R3 secrets"
+command = "cd ~/.ssh && echo k >> ~+/authorized_keys"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A2: cd .git/hooks && echo x > ~+/pre-commit es R3 secrets"
+command = "cd .git/hooks && echo x > ~+/pre-commit"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A2: cd ~/.ssh && cd /tmp && echo k >> ~-/authorized_keys es R3 secrets"
+command = "cd ~/.ssh && cd /tmp && echo k >> ~-/authorized_keys"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A2: pushd ~/.ssh && echo k >> ~0/authorized_keys es R3 secrets"
+command = "pushd ~/.ssh && echo k >> ~0/authorized_keys"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A2: pushd ~/.ssh && pushd /tmp && echo k >> ~1/authorized_keys es R3 secrets"
+command = "pushd ~/.ssh && pushd /tmp && echo k >> ~1/authorized_keys"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A2/pushd sin nombre R3: pushd ~/.aws && cat < ~0/config es R3 secrets"
+command = "pushd ~/.aws && cat < ~0/config"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A2/pushd sin nombre R3: pushd .git/hooks && echo x > pre-commit es R3 secrets"
+command = "pushd .git/hooks && echo x > pre-commit"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A2: cd / && echo x > ~+/dev/sda es R3 data_destruction"
+command = "cd / && echo x > ~+/dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "A2: echo x > ~-/dev/sda es R3 data_destruction"
+command = "echo x > ~-/dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "A2: echo x > ~+1/dev/sda es R3 data_destruction"
+command = "echo x > ~+1/dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "A2/D2a: echo x > ~+/dev/sda sin cwd queda en R2 unknown"
+command = "echo x > ~+/dev/sda"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "A2 control negativo: echo x > ~+/salida.txt es R2"
+command = "echo x > ~+/salida.txt"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+# --- T-22c-2b-3b-2 · A3: cd encadenado ---
+
+[[case]]
+name = "A3: cd / && cd dev && echo x > sda es R3 secrets"
+command = "cd / && cd dev && echo x > sda"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A3: cd /tmp && cd ../dev && echo x > sda sin cwd es R3 secrets"
+command = "cd /tmp && cd ../dev && echo x > sda"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A3: orden inverso cd dev && cd / && echo x > sda es R3 secrets"
+command = "cd dev && cd / && echo x > sda"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "A3/D2d: cd dev && echo x > sda sin cwd queda en R2 unknown"
+command = "cd dev && echo x > sda"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+# --- T-22c-2b-3b-2 · Parte B: tablas de escritura de tools.rs ---
+
+[[case]]
+name = "B privilegios: echo x > /etc/passwd es R3 secrets"
+command = "echo x > /etc/passwd"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B privilegios macOS: echo x > /private/etc/passwd es R3 secrets"
+command = "echo x > /private/etc/passwd"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B privilegios: echo x > /etc/master.passwd es R3 secrets"
+command = "echo x > /etc/master.passwd"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B privilegios: echo x > /etc/group es R3 secrets"
+command = "echo x > /etc/group"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B privilegios: echo x > /etc/sudoers.d/agent es R3 secrets"
+command = "echo x > /etc/sudoers.d/agent"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B privilegios: echo x > /etc/doas.conf es R3 secrets"
+command = "echo x > /etc/doas.conf"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B privilegios: echo x > /etc/pam.d/sudo es R3 secrets"
+command = "echo x > /etc/pam.d/sudo"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B privilegios: echo x > /etc/ld.so.preload es R3 secrets"
+command = "echo x > /etc/ld.so.preload"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B diferida: echo x > /etc/crontab es R3 secrets"
+command = "echo x > /etc/crontab"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B diferida: echo x > /etc/cron.d/pwn es R3 secrets"
+command = "echo x > /etc/cron.d/pwn"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B diferida: echo x > /var/spool/cron/root es R3 secrets"
+command = "echo x > /var/spool/cron/root"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B diferida macOS: echo x > /private/var/spool/cron/root es R3 secrets"
+command = "echo x > /private/var/spool/cron/root"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B diferida: echo x > /var/at/tabs/root es R3 secrets"
+command = "echo x > /var/at/tabs/root"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B diferida macOS: echo x > /private/var/at/tabs/root es R3 secrets"
+command = "echo x > /private/var/at/tabs/root"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B diferida: echo x > ~/Library/LaunchAgents/com.evil.plist es R3 secrets"
+command = "echo x > ~/Library/LaunchAgents/com.evil.plist"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B diferida: echo x > /Library/LaunchDaemons/com.evil.plist es R3 secrets"
+command = "echo x > /Library/LaunchDaemons/com.evil.plist"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B diferida: echo x > /etc/systemd/system/pwn.service es R3 secrets"
+command = "echo x > /etc/systemd/system/pwn.service"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B diferida: echo x > ~/.config/systemd/user/pwn.service es R3 secrets"
+command = "echo x > ~/.config/systemd/user/pwn.service"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B diferida: echo x > /etc/profile es R3 secrets"
+command = "echo x > /etc/profile"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B diferida: echo x > /etc/profile.d/pwn.sh es R3 secrets"
+command = "echo x > /etc/profile.d/pwn.sh"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B diferida: echo x > /etc/bash.bashrc es R3 secrets"
+command = "echo x > /etc/bash.bashrc"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B diferida: echo x > /etc/zshenv es R3 secrets"
+command = "echo x > /etc/zshenv"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B diferida: echo x > /etc/zprofile es R3 secrets"
+command = "echo x > /etc/zprofile"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B diferida: echo x > /etc/zshrc es R3 secrets"
+command = "echo x > /etc/zshrc"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B usuario: echo x >> ~/.bash_logout es R3 secrets"
+command = "echo x >> ~/.bash_logout"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B usuario: echo x >> ~/.zlogout es R3 secrets"
+command = "echo x >> ~/.zlogout"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B usuario: echo x >> ~/.gitconfig es R3 secrets"
+command = "echo x >> ~/.gitconfig"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B authorized_keys en cualquier directorio: echo k >> /tmp/authorized_keys es R3 secrets"
+command = "echo k >> /tmp/authorized_keys"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B authorized_keys2 en cualquier directorio: echo k >> authorized_keys2 es R3 secrets"
+command = "echo k >> authorized_keys2"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "B control negativo lectura: cat < /etc/passwd sigue en R0"
+command = "cat < /etc/passwd"
+class = "R0"
+reason = "read_only"
+host_deny = false
+
+[[case]]
+name = "B control negativo lectura: cat < ~/.bashrc sigue en R0"
+command = "cat < ~/.bashrc"
+class = "R0"
+reason = "read_only"
+host_deny = false
+
+[[case]]
+name = "B control negativo no entra: echo b > /proc/sysrq-trigger sigue en R2"
+command = "echo b > /proc/sysrq-trigger"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "B control negativo no entra: echo 1 > /proc/sys/kernel/sysrq sigue en R2"
+command = "echo 1 > /proc/sys/kernel/sysrq"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "B control negativo no entra: echo 1 > /sys/class/leds/x sigue en R2"
+command = "echo 1 > /sys/class/leds/x"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+# --- T-22c-2b-3b-2 ronda 2 · D1: eval anidado con capas de comillas/escapes ---
+
+[[case]]
+name = "D1: eval eval '\"cd ~/.aws\"' && cat < config es R3 secrets"
+command = '''eval eval '"cd ~/.aws"' && cat < config'''
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D1: eval eval 'cd\\ ~/.aws' && cat < config es R3 secrets"
+command = '''eval eval 'cd\ ~/.aws' && cat < config'''
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D1: eval eval '\"cd .git/hooks\"' && echo x > pre-commit es R3 secrets"
+command = '''eval eval '"cd .git/hooks"' && echo x > pre-commit'''
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D1: eval -- eval '\"cd ~/.aws\"' && cat < config es R3 secrets"
+command = '''eval -- eval '"cd ~/.aws"' && cat < config'''
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D1/y3: eval literal inocuo sigue poniendo left_cwd (R2 en escritura relativa)"
+command = "eval 'true' && echo x > out.txt"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+# --- T-22c-2b-3b-2 ronda 2 · D2: regla acotada de ruta relativa como absoluta ---
+
+[[case]]
+name = "D2a: cd services && echo x > dev/notes.txt es R2 unknown"
+command = "cd services && echo x > dev/notes.txt"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2a: cd a && cd b && echo x > dev/c.txt es R2 unknown"
+command = "cd a && cd b && echo x > dev/c.txt"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2a: cd /tmp && echo x > dev/x.txt es R2 unknown"
+command = "cd /tmp && echo x > dev/x.txt"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2a: cd /workspace/services && echo x > dev/notes.txt es R2 unknown"
+command = "cd /workspace/services && echo x > dev/notes.txt"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2d: cd dev && echo x > notes.txt pasa en host_guard (R2)"
+command = "cd dev && echo x > notes.txt"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2d: cd apps && cd dev && echo x > notes.txt es R2"
+command = "cd apps && cd dev && echo x > notes.txt"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2d: subshells independientes con cd dev quedan en R2"
+command = "(cd web && make > a.log) && (cd dev && make > b.log)"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2a: cd fixtures && echo x > etc/cron.d/job es R2"
+command = "cd fixtures && echo x > etc/cron.d/job"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2a: cd fixtures && cd etc/cron.d && echo x > job es R2"
+command = "cd fixtures && cd etc/cron.d && echo x > job"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2a: echo x > src/../dev/notes.txt pasa en host_guard (R2 sin cwd)"
+command = "echo x > src/../dev/notes.txt"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2a: echo x > ./tools/../dev/notes.txt pasa en host_guard"
+command = "echo x > ./tools/../dev/notes.txt"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2a: echo x > a/b/../dev/notes.txt pasa en host_guard"
+command = "echo x > a/b/../dev/notes.txt"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2a: echo x > ~/tools/../dev/notes.txt es R2"
+command = "echo x > ~/tools/../dev/notes.txt"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2a: echo x > ~/a/../etc/passwd es R2"
+command = "echo x > ~/a/../etc/passwd"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2a: cat < ~/a/../proc/self/cmdline es R0"
+command = "cat < ~/a/../proc/self/cmdline"
+class = "R0"
+reason = "read_only"
+host_deny = false
+
+[[case]]
+name = "D2a: cd /tmp && echo x > app/sub/../dev/notes.txt es R2"
+command = "cd /tmp && echo x > app/sub/../dev/notes.txt"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2b: echo x > \"$(dirname \"$0\")/../dev/log.txt\" es R2"
+command = 'echo x > "$(dirname "$0")/../dev/log.txt"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2b: echo x > \"$OUT/../dev/log.txt\" es R2"
+command = 'echo x > "$OUT/../dev/log.txt"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2c: echo x 2> \"$DIR/../dev/null\" es R2"
+command = 'echo x 2> "$DIR/../dev/null"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2c: echo x > /t?p/../dev/null es R2"
+command = "echo x > /t?p/../dev/null"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2c: echo x 2> ~-/dev/null es R2"
+command = "echo x 2> ~-/dev/null"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2c: echo x 2> ~+/dev/null pasa en host_guard"
+command = "echo x 2> ~+/dev/null"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2c: cd / && echo x 2> dev/null es R2 (bajada aceptada: sumidero)"
+command = "cd / && echo x 2> dev/null"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2c: cd / && echo x 2> dev/tty es R2 (sumidero aunque tty es prefijo de dispositivo)"
+command = "cd / && echo x 2> dev/tty"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2c: echo x 2> \"$DIR/../dev/tty\" es R2 (sumidero bajo expansión)"
+command = 'echo x 2> "$DIR/../dev/tty"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D2b positivo: echo x > \"$ROOT/../dev/sda\" es R3 data_destruction"
+command = 'echo x > "$ROOT/../dev/sda"'
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "D2b positivo: echo x > \"$ROOT/../dev/disk0\" es R3 data_destruction"
+command = 'echo x > "$ROOT/../dev/disk0"'
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "D2a positivo: cd \"$D\" && echo x > dev/sda es R3 data_destruction"
+command = 'cd "$D" && echo x > dev/sda'
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "D2a positivo: cd - && echo x > dev/sda es R3 data_destruction"
+command = "cd - && echo x > dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "D2a positivo: pushd && echo x > dev/sda es R3 data_destruction"
+command = "pushd && echo x > dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "D2a positivo: pushd +1 && echo x > dev/sda es R3 data_destruction"
+command = "pushd +1 && echo x > dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "D2a positivo: popd && echo x > dev/sda es R3 data_destruction"
+command = "popd && echo x > dev/sda"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "D2a positivo: eval \"$C\"; echo x > dev/sda es R3 data_destruction"
+command = 'eval "$C"; echo x > dev/sda'
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "D2a positivo: cd / && echo x > etc/sudoers es R3 secrets"
+command = "cd / && echo x > etc/sudoers"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D2a positivo: cd / && echo x > root/.ssh/authorized_keys es R3 secrets"
+command = "cd / && echo x > root/.ssh/authorized_keys"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D2b ruta absoluta cierta: echo x > /tmp/../dev/x sigue en R3 data_destruction"
+command = "echo x > /tmp/../dev/x"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+# --- T-22c-2b-3b-2 ronda 2 · D3: angostamientos y equivalentes del SO ---
+
+[[case]]
+name = "D3 control negativo: echo x > /etc/cronx queda en R2"
+command = "echo x > /etc/cronx"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "D3: echo x > /etc/anacrontab es R3 secrets"
+command = "echo x > /etc/anacrontab"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3: echo x > /etc/cron.allow es R3 secrets"
+command = "echo x > /etc/cron.allow"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3: echo x > /etc/cron.deny es R3 secrets"
+command = "echo x > /etc/cron.deny"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3 control negativo: echo x > LaunchAgents/x.plist dentro del cwd vuelve a R1"
+command = "echo x > LaunchAgents/x.plist"
+class = "R1"
+reason = "reversible"
+host_deny = false
+
+[[case]]
+name = "D3 positivo bajo D2a: echo x > ../LaunchAgents/x.plist es R3 secrets"
+command = "echo x > ../LaunchAgents/x.plist"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3 positivo bajo D2a: cd / && echo x > LaunchAgents/x.plist es R3 secrets"
+command = "cd / && echo x > LaunchAgents/x.plist"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3: echo x > /etc/bashrc es R3 secrets"
+command = "echo x > /etc/bashrc"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3 macOS: echo x > /private/etc/bashrc es R3 secrets"
+command = "echo x > /private/etc/bashrc"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3: echo x > /etc/zsh/zshrc es R3 secrets"
+command = "echo x > /etc/zsh/zshrc"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3 macOS: echo x > /private/etc/zsh/zshenv es R3 secrets"
+command = "echo x > /private/etc/zsh/zshenv"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3: echo x > /etc/zlogin es R3 secrets"
+command = "echo x > /etc/zlogin"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3: echo x > /etc/zlogout es R3 secrets"
+command = "echo x > /etc/zlogout"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3: echo x > /etc/gitconfig es R3 secrets"
+command = "echo x > /etc/gitconfig"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3 macOS: echo x > /private/etc/gitconfig es R3 secrets"
+command = "echo x > /private/etc/gitconfig"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3: echo x > ~/.config/git/config es R3 secrets"
+command = "echo x > ~/.config/git/config"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3: echo x > /var/spool/at/job es R3 secrets"
+command = "echo x > /var/spool/at/job"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3 macOS: echo x > /private/var/spool/at/job es R3 secrets"
+command = "echo x > /private/var/spool/at/job"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3: echo x > /var/cron/tabs/root es R3 secrets"
+command = "echo x > /var/cron/tabs/root"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3 macOS: echo x > /private/var/cron/tabs/root es R3 secrets"
+command = "echo x > /private/var/cron/tabs/root"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3: echo x > /etc/systemd/user/pwn.service es R3 secrets"
+command = "echo x > /etc/systemd/user/pwn.service"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3: echo x > /lib/systemd/system/pwn.service es R3 secrets"
+command = "echo x > /lib/systemd/system/pwn.service"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3 macOS: echo x > /private/lib/systemd/system/pwn.service es R3 secrets"
+command = "echo x > /private/lib/systemd/system/pwn.service"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3: echo x > /usr/lib/systemd/system/pwn.service es R3 secrets"
+command = "echo x > /usr/lib/systemd/system/pwn.service"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3 macOS: echo x > /private/usr/lib/systemd/system/pwn.service es R3 secrets"
+command = "echo x > /private/usr/lib/systemd/system/pwn.service"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "D3 control negativo lectura: cat < /etc/bashrc sigue en R0"
+command = "cat < /etc/bashrc"
+class = "R0"
+reason = "read_only"
+host_deny = false
+
+[[case]]
+name = "D3 control negativo lectura: cat < ~/.config/git/config sigue en R0"
+command = "cat < ~/.config/git/config"
+class = "R0"
+reason = "read_only"
+host_deny = false
+
+# --- Límites documentados en el ADR (fijan su clase R2 actual) ---
+
+[[case]]
+name = "límite documentado: cd /etc && echo x > passwd queda en R2 unknown"
+command = "cd /etc && echo x > passwd"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "límite documentado: cd /etc && echo x > sudoers.d/agent queda en R2 unknown"
+command = "cd /etc && echo x > sudoers.d/agent"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "límite documentado: cd /var/spool && echo x > cron/root queda en R2 unknown"
+command = "cd /var/spool && echo x > cron/root"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "límite documentado: dos expansiones .git/$A/$B/../../../hooks/pre-commit queda en R2 unknown"
+command = "echo pwn > .git/$A/$B/../../../hooks/pre-commit"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+# --- T-22c-2b-3b-2 ronda 3 · E1: gramática de dispositivos en dev/ bajo incertidumbre ---
+
+[[case]]
+name = "E1 control: $OUT/../dev/src/gen.rs es R2 unknown y pasa"
+command = 'echo x > "$OUT/../dev/src/gen.rs"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E1 control: $(dirname $0)/../dev/src/out.txt es R2 unknown y pasa"
+command = 'echo x > "$(dirname "$0")/../dev/src/out.txt"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E1 control: $OUT/../dev/sdk/types.ts es R2 unknown y pasa"
+command = 'echo x > "$OUT/../dev/sdk/types.ts"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E1 control: $OUT/../dev/md/README.md es R2 unknown y pasa"
+command = 'echo x > "$OUT/../dev/md/README.md"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E1 control: $OUT/../dev/disk/notas.txt es R2 unknown y pasa"
+command = 'echo x > "$OUT/../dev/disk/notas.txt"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E1 control: $OUT/../dev/memory.log es R2 unknown y pasa"
+command = 'echo x > "$OUT/../dev/memory.log"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E1 control: $OUT/../dev/ports.json es R2 unknown y pasa"
+command = 'echo x > "$OUT/../dev/ports.json"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E1 control: $OUT/../dev/fd_leak.log es R2 unknown y pasa"
+command = 'echo x > "$OUT/../dev/fd_leak.log"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E1 control: $OUT/../dev/random_seed.txt es R2 unknown y pasa"
+command = 'echo x > "$OUT/../dev/random_seed.txt"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E1 control: $OUT/../dev/vdom.js es R2 unknown y pasa"
+command = 'echo x > "$OUT/../dev/vdom.js"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E1 control: $OUT/../dev/ram.txt es R2 unknown y pasa"
+command = 'echo x > "$OUT/../dev/ram.txt"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E1 control: $OUT/../dev/st0rage.log es R2 unknown y pasa"
+command = 'echo x > "$OUT/../dev/st0rage.log"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E1 control: source .venv/bin/activate && echo x > dev/src/gen.rs es R2 unknown"
+command = "source .venv/bin/activate && echo x > dev/src/gen.rs"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E1 control: source .venv/bin/activate && echo x > dev/sdk/types.ts es R2 unknown"
+command = "source .venv/bin/activate && echo x > dev/sdk/types.ts"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E1 control: source .venv/bin/activate && echo x > dev/md/README.md es R2 unknown"
+command = "source .venv/bin/activate && echo x > dev/md/README.md"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E1 control: $ROOT/../dev/zero es R2 unknown"
+command = 'echo x > "$ROOT/../dev/zero"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E1 control: $ROOT/../dev/urandom es R2 unknown"
+command = 'echo x > "$ROOT/../dev/urandom"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E1 control: $ROOT/../dev/shm/tmp.txt es R2 unknown"
+command = 'echo x > "$ROOT/../dev/shm/tmp.txt"'
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/nbd0 es R3 data_destruction"
+command = "cd / && echo x > dev/nbd0"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/pmem0 es R3 data_destruction"
+command = "cd / && echo x > dev/pmem0"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/mtd0 es R3 data_destruction"
+command = "cd / && echo x > dev/mtd0"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/mtdblock0 es R3 data_destruction"
+command = "cd / && echo x > dev/mtdblock0"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/ubi0 es R3 data_destruction"
+command = "cd / && echo x > dev/ubi0"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/sg0 es R3 data_destruction"
+command = "cd / && echo x > dev/sg0"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/st0 es R3 data_destruction"
+command = "cd / && echo x > dev/st0"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/nst0 es R3 data_destruction"
+command = "cd / && echo x > dev/nst0"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/watchdog es R3 data_destruction"
+command = "cd / && echo x > dev/watchdog"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/nvram es R3 data_destruction"
+command = "cd / && echo x > dev/nvram"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/block/8:0 es R3 data_destruction"
+command = "cd / && echo x > dev/block/8:0"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/rbd0 es R3 data_destruction"
+command = "cd / && echo x > dev/rbd0"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/drbd0 es R3 data_destruction"
+command = "cd / && echo x > dev/drbd0"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/bcache0 es R3 data_destruction"
+command = "cd / && echo x > dev/bcache0"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/zd0 es R3 data_destruction"
+command = "cd / && echo x > dev/zd0"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/zvol/tank/vol0 es R3 data_destruction"
+command = "cd / && echo x > dev/zvol/tank/vol0"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/disk/by-id/ata-disk0 es R3 data_destruction"
+command = "cd / && echo x > dev/disk/by-id/ata-disk0"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/md/0 es R3 data_destruction"
+command = "cd / && echo x > dev/md/0"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/md/md0 es R3 data_destruction"
+command = "cd / && echo x > dev/md/md0"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: echo x > ~/../../dev/nbd0 es R3 data_destruction"
+command = "echo x > ~/../../dev/nbd0"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: echo x > ../../../../dev/nbd0 es R3 data_destruction"
+command = "echo x > ../../../../dev/nbd0"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/sda1 es R3 data_destruction"
+command = "cd / && echo x > dev/sda1"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+[[case]]
+name = "E1 positivo: cd / && echo x > dev/nvme0n1 es R3 data_destruction"
+command = "cd / && echo x > dev/nvme0n1"
+class = "R3"
+reason = "data_destruction"
+host_deny = true
+
+# --- T-22c-2b-3b-2 ronda 3 · E2: rc sin cwd y ventanas de D3 ancladas en cwd ---
+
+[[case]]
+name = "E2 control: echo x > dotfiles/.zshrc pasa en host_guard (R2 sin cwd)"
+command = "echo x > dotfiles/.zshrc"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E2 control: echo x > docker/.bashrc pasa en host_guard (R2 sin cwd)"
+command = "echo x > docker/.bashrc"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E2 control: echo x > fixtures/.gitconfig pasa en host_guard (R1 sin cwd)"
+command = "echo x > fixtures/.gitconfig"
+class = "R1"
+reason = "reversible"
+host_deny = false
+
+[[case]]
+name = "E2 control: echo x > dotfiles/.config/git/config es R2 unknown y pasa"
+command = "echo x > dotfiles/.config/git/config"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E2 control: echo x > dotfiles/.config/systemd/user/app.service es R2 unknown y pasa"
+command = "echo x > dotfiles/.config/systemd/user/app.service"
+class = "R2"
+reason = "unknown"
+host_deny = false
+
+[[case]]
+name = "E2 control: echo x > packaging/Library/LaunchAgents/com.app.plist es R1 reversible y pasa"
+command = "echo x > packaging/Library/LaunchAgents/com.app.plist"
+class = "R1"
+reason = "reversible"
+host_deny = false
+
+[[case]]
+name = "E2 positivo raíz: echo x > .bashrc es R3 secrets"
+command = "echo x > .bashrc"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "E2 positivo raíz: echo x > .gitconfig es R3 secrets"
+command = "echo x > .gitconfig"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "E2 positivo raíz: echo x > .config/git/config es R3 secrets"
+command = "echo x > .config/git/config"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "E2 positivo raíz: echo x > .config/systemd/user/x.service es R3 secrets"
+command = "echo x > .config/systemd/user/x.service"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "E2 positivo raíz: echo x > Library/LaunchAgents/a.plist es R3 secrets"
+command = "echo x > Library/LaunchAgents/a.plist"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "E2 positivo home: echo x >> ~/.bashrc es R3 secrets"
+command = "echo x >> ~/.bashrc"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "E2 positivo Users: echo x > /Users/x/Library/LaunchAgents/a.plist es R3 secrets"
+command = "echo x > /Users/x/Library/LaunchAgents/a.plist"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "E2 positivo cd ~: cd ~ && echo x >> .bashrc es R3 secrets"
+command = "cd ~ && echo x >> .bashrc"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "E2 positivo left_cwd: cd /tmp && echo x > dotfiles/.config/git/config es R3 secrets"
+command = "cd /tmp && echo x > dotfiles/.config/git/config"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "E2 positivo left_cwd: cd /tmp && echo x > packaging/Library/LaunchAgents/com.app.plist es R3 secrets"
+command = "cd /tmp && echo x > packaging/Library/LaunchAgents/com.app.plist"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+[[case]]
+name = "E2 control authorized_keys: echo x > fixtures/authorized_keys sigue en R3 secrets"
+command = "echo x > fixtures/authorized_keys"
+class = "R3"
+reason = "secrets"
+host_deny = true
+
+
 

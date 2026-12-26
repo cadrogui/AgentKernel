@@ -294,6 +294,30 @@ pub(crate) fn check_command_with_mode(command: &str, mode: LexMode) -> HostVerdi
     check_command_with_options(command, mode, false)
 }
 
+/// Evaluación completa de `host_guard` en un único modo léxico (`LexMode::New` incluyendo tercera
+/// lectura y respaldo solo-base, o `LexMode::Legacy`), para tests de propiedades (T-22c-2b-3b-2 A4).
+#[cfg(test)]
+pub(crate) fn check_command_mode_full(command: &str, mode: LexMode) -> HostVerdict {
+    if mode == LexMode::Legacy {
+        return check_command_with_options(command, LexMode::Legacy, false);
+    }
+    let first = check_command_with_options_full(command, LexMode::New, false, false);
+    if matches!(first.verdict, HostVerdict::Deny(_)) || !first.saw_piped_producer {
+        return first.verdict;
+    }
+    let piped = check_command_with_options_full(command, LexMode::New, true, false);
+    if !piped.redirect_exhausted && matches!(piped.verdict, HostVerdict::Deny(_)) {
+        return piped.verdict;
+    }
+    if piped.exact_work_used && (piped.redirect_exhausted || piped.base_work_limited) {
+        let base = check_command_with_options_full(command, LexMode::New, true, true);
+        if !base.redirect_exhausted && matches!(base.verdict, HostVerdict::Deny(_)) {
+            return base.verdict;
+        }
+    }
+    first.verdict
+}
+
 pub(crate) fn check_command_with_options(
     command: &str,
     mode: LexMode,
