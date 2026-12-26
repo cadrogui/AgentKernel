@@ -2828,3 +2828,24 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: antes de correr una mutación de "esta prueba detecta la regla X", leer la entrada que manda la prueba y seguirla por el código mutado hasta el resultado; si otra regla la rechaza igual, la mutación no dice nada sobre la prueba. Entonces, o se elige una entrada que solo X rechaza, o se anota qué suite cubre X de verdad. Una mutación que no se detecta se informa siempre, con la explicación, nunca se omite del resumen.
 - Trigger: una mutación del tipo `if <condición> {` → `if false {` en un validador con varias comprobaciones en cadena; una suite de caja negra (script contra un contenedor) usada para validar una regla que también tiene test unitario.
 - Aplicaciones: 1 (T-26b-2b; queda como mejora menor sumar a `egress-verify` un pedido `GET <host permitido>:443`)
+
+### L-1128 · Tope fijo de 3 s desde antes de `docker run` vence antes de que el falso emita uso (T-31, 2026-12-25)
+- Síntoma: `timeout_kills_the_container` (`crates/supervisor/tests/docker.rs`) fallaba de forma repetida al correr el binario completo bajo carga (`result.usage.turn_total().input > 0`), aunque el contenedor sí moría por timeout y se eliminaba.
+- Causa raíz: el tope de 3 s corría desde antes de arrancar el contenedor (`docker run` + relay Perl + `fake-claude`); con 15 tests en paralelo y carga del host, el arranque superaba los 3 s y el driver cortaba antes de que `hang` escribiera `hang.jsonl`.
+- Regla: un test de timeout en Docker que afirma uso previo deriva el tope desde un arranque medido en el mismo test (`clamp(startup * 3, 10 s, 25 s)`), manteniendo el tope + margen estrictamente por debajo de la duración natural de `hang` (60 s), y expresa la cota superior de duración contra ese tope elegido.
+- Trigger: `Duration::from_secs(N)` con `N ≤ 5` pasado a una corrida Docker que afirma salida o uso parcial antes de vencer.
+- Aplicaciones: 1 (T-31: `crates/supervisor/tests/docker.rs`)
+
+### L-1129 · `hang` dura 60 s: al lanzar varios workers en Docker en serie, los primeros vencen y reintentan antes del `kill` (T-31, 2026-12-25)
+- Síntoma: `five_killed_workers_leave_containers_the_reconciler_removes` (`crates/ak-worker/tests/sandbox_docker.rs`) daba `count(DISTINCT run_id) FROM ledger_entries = 6..9` en vez de `5` bajo carga (y en L-1090 llegó a ver 4 contenedores en vez de 5).
+- Causa raíz: el escenario `hang` de `fake-claude` solo duerme 60 s y luego sale sin `result` (`missing_result`, reintentable). Al arrancar 5 workers en serie bajo carga, el quinto tardó > 60 s desde el primero: los primeros terminaron con `missing_result`, asentaron su uso y tomaron otro issue antes de que el test llamara a `kill_all()`. Además, matar apenas aparece el contenedor sin esperar el hito de uso emitido dejaba una ventana para matar antes de que `stream.jsonl` tuviera uso.
+- Regla: todo test que mantiene varios contenedores abiertos hasta matarlos usa un escenario que no vence solo (`hang_until_killed`, esperando en primer plano sin subprocesos sueltos) y espera por cada corrida el hito en disco (`.record/usage_emitted` y `stream.jsonl` no vacío) antes de matar los procesos.
+- Trigger: un test que lanza múltiples workers Docker en bucle con `FAKE_CLAUDE_SCENARIO=hang` o cuenta `runs`/`ledger_entries` exactos tras matar workers.
+- Aplicaciones: 1 (T-31: `crates/ak-worker/tests/sandbox_docker.rs`, `crates/drivers/tests/fixtures/fake-claude`)
+
+### L-1130 · Verificadores Docker que heredan el `verify_timeout` de 10 s de `common::setup` fallan con `Timeout` bajo carga (T-31, 2026-12-26)
+- Síntoma: `docker_findings_verifier_passes_valid_and_rejects_line_out_of_range`, `docker_real_auditor_role_passes_with_valid_deliverables` (incluso sin carga extra, con `Timeout` en `findings` y `base_unpinned` en `diff`) y otros nueve tests de `sandbox_docker.rs` fallaban con `FailReason::Timeout` (`timeout_secs: 10`) cuando Docker estaba lento.
+- Causa raíz: `common::setup` fija `verify_timeout = 10 s` (válido en modo host), pero `Suite::from_specs` hereda ese valor como `default_timeout` para todos los verificadores sin `timeout_secs` explícito, incluida la fijación de base `DiffCheck::pin_base` (`crates/verifiers/src/checks.rs:623-625`) y los dos contenedores en serie de `FindingsCheck`. Bajo carga, levantar `ak-verify-*` supera los 10 s.
+- Regla: fijar un `verify_timeout` holgado (90 s) en `docker_config` (`crates/ak-worker/tests/sandbox_docker.rs`) para cubrir todos los tests con Docker sin tocar `common::setup` (modo host); los tests cuyo objeto es probar el vencimiento del verificador declaran un `timeout_secs` corto explícito en su rol (p. ej. `timeout_secs = 2`).
+- Trigger: `FailReason::Timeout` con `timeout_secs: 10` o `base_unpinned` ("tope vencido al fijar la base") en `sandbox_docker.rs`.
+- Aplicaciones: 1 (T-31: `crates/ak-worker/tests/sandbox_docker.rs`)

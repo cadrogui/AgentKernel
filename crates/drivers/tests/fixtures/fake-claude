@@ -391,6 +391,12 @@ case "$scenario" in
         echo $! > "$record/grandchild_pid"
         sleep 60
         ;;
+    hang_until_killed)
+        # Emite uso, deja un hito en disco y espera en primer plano hasta que lo maten.
+        cat "$here/stream/hang.jsonl"
+        touch "$record/usage_emitted"
+        while :; do sleep 60; done
+        ;;
     background)
         # Termina bien, pero deja un nieto en segundo plano con stdout heredado.
         cat "$here/stream/success.jsonl"

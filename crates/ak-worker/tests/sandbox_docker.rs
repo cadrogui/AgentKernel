@@ -34,6 +34,10 @@ fn docker_config(scenario: &str, memory: &str) -> (common::Setup, WorkerConfig) 
     let s = setup(scenario, None);
     let mut config = s.config.clone();
     config.claude_bin = FAKE.into();
+    // `common::setup` usa 10 s (modo host); en Docker cada verificador (y `DiffCheck::pin_base`)
+    // levanta contenedores `ak-verify-*` que bajo carga superan 10 s. Los tests que prueban el
+    // vencimiento del verificador declaran un `timeout_secs` corto explícito en su rol.
+    config.verify_timeout = Duration::from_secs(90);
     config.sandbox = SandboxMode::Docker(DockerSettings {
         image: image(),
         cpus: "1".into(),
@@ -562,7 +566,8 @@ fn spawn_docker_worker(s: &common::Setup, config: &WorkerConfig, pool: &PgPool, 
         .env("AK_WORKER_ID", id)
         .env("AK_LEASE_TTL_SECS", "10")
         .env("AK_LEASE_GRACE_SECS", "0")
-        .env("AK_RUN_TIMEOUT_SECS", "300")
+        // Cinco arranques en serie (hasta 120 s cada uno) superan el tope por defecto de 300 s.
+        .env("AK_RUN_TIMEOUT_SECS", "900")
         .env("AK_MAX_RUNS_PER_DAY", "50")
         .env("AK_SANDBOX", "docker")
         .env("AK_SANDBOX_IMAGE", image())
@@ -573,7 +578,7 @@ fn spawn_docker_worker(s: &common::Setup, config: &WorkerConfig, pool: &PgPool, 
             "AK_AGENT_ENV",
             "FAKE_CLAUDE_SCENARIO,FAKE_CLAUDE_RECORD,FAKE_CLAUDE_AUTH,CLAUDE_CODE_OAUTH_TOKEN",
         )
-        .env("FAKE_CLAUDE_SCENARIO", "hang")
+        .env("FAKE_CLAUDE_SCENARIO", "hang_until_killed")
         .env("FAKE_CLAUDE_RECORD", "/workspace/.record")
         .env("FAKE_CLAUDE_AUTH", "oauth_token")
         .env(
@@ -646,27 +651,50 @@ async fn five_killed_workers_leave_containers_the_reconciler_removes(pool: PgPoo
             &pool,
             &format!("muerto-{n}"),
         ));
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
-            let recorded = count(
-                &pool,
-                "SELECT count(*) FROM runs WHERE sandbox_container IS NOT NULL AND ended_at IS NULL",
+            let active_runs: Vec<uuid::Uuid> = sqlx::query_scalar(
+                "SELECT id FROM runs WHERE sandbox_container IS NOT NULL AND ended_at IS NULL",
             )
-            .await;
+            .fetch_all(&pool)
+            .await
+            .unwrap();
             let running = docker().owned(&owner).unwrap().len();
-            if recorded == n + 1 && running == usize::try_from(n + 1).unwrap() {
+            let expected = usize::try_from(n + 1).unwrap();
+            let ready_count = active_runs
+                .iter()
+                .filter(|run_id| {
+                    let record_ready = s
+                        .workspaces
+                        .path()
+                        .join(run_id.to_string())
+                        .join(".record/usage_emitted")
+                        .is_file();
+                    let stream_path = s
+                        .workspaces
+                        .path()
+                        .join(".spool")
+                        .join(run_id.to_string())
+                        .join("stream.jsonl");
+                    let stream_ready = std::fs::metadata(&stream_path)
+                        .map(|m| m.len() > 0)
+                        .unwrap_or(false);
+                    record_ready && stream_ready
+                })
+                .count();
+            if active_runs.len() == expected && ready_count == expected && running == expected {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "no arrancó la corrida {n} ({recorded}, {running})"
+                "no arrancó la corrida {n} con hito (activas={}, listas={ready_count}, contenedores={running})",
+                active_runs.len()
             );
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
-    // kill -9 de los cinco workers: los contenedores siguen vivos.
+    // kill -9 de los cinco workers: con `hang_until_killed` los contenedores siguen vivos.
     children.kill_all();
-    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(docker().owned(&owner).unwrap().len(), 5);
 
     // Otro worker arranca: el reconciliador elimina los cinco en menos de 2 minutos.
@@ -698,6 +726,7 @@ async fn five_killed_workers_leave_containers_the_reconciler_removes(pool: PgPoo
         .await,
         0
     );
+    assert_eq!(count(&pool, "SELECT count(*) FROM runs").await, 5);
     assert_eq!(
         count(&pool, "SELECT count(DISTINCT run_id) FROM ledger_entries").await,
         5
@@ -1674,7 +1703,7 @@ async fn a_long_tool_runs_after_the_run_and_its_result_wakes_the_agent(pool: PgP
     assert!(run.trace.contains(&job_ref), "el agente recibió el job_ref");
     // La corrida terminó y su contenedor ya no está; el comando sigue en el suyo.
     let name = ak_supervisor::tool_container_name(ak_domain::ToolJobId::from_uuid(tool_job));
-    let until = Instant::now() + Duration::from_secs(15);
+    let until = Instant::now() + Duration::from_secs(60);
     let running = loop {
         // El contenedor arranca en segundo plano (la tarea de la herramienta).
         tokio::time::sleep(Duration::from_millis(200)).await;
