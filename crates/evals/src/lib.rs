@@ -12,6 +12,7 @@ use std::path::Path;
 
 pub mod baseline;
 pub mod case;
+pub mod orphans;
 pub mod profile;
 pub mod report;
 pub mod runner;

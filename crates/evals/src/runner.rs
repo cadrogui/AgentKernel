@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use ak_domain::{CacheTtl, CorrelationId, EventId, IssueState, TenantId};
+use ak_domain::{CacheTtl, CorrelationId, EventId, IssueEvent, IssueState, TenantId};
 use ak_ledger::{EntryDraft, LedgerRepository, PriceTable, PriceVersion};
 use ak_store::{PgPool, issues, reports, runs};
 use ak_worker::{Worker, WorkerConfig};
@@ -32,7 +32,8 @@ pub const REAL_BIN_VAR: &str = "AK_EVALS_CLAUDE_BIN";
 const EVAL_MAX_RUNS_PER_DAY: &str = "1000";
 
 /// Variables del `claude` FALSO que pasan al agente.
-const FAKE_AGENT_ENV: &str = "FAKE_CLAUDE_SCENARIO,FAKE_EVAL_PATH,FAKE_EVAL_TEXT";
+const FAKE_AGENT_ENV: &str =
+    "FAKE_CLAUDE_SCENARIO,FAKE_EVAL_PATH,FAKE_EVAL_TEXT,FAKE_CLAUDE_RECORD";
 
 /// Lo que el harness toma del entorno del proceso, explícito para que los tests no toquen el
 /// entorno (L-056).
@@ -324,15 +325,32 @@ pub async fn execute(
             let mut vars = base.clone();
             if profile.claude == ClaudeKind::Fake {
                 let fake = case.fake.as_ref();
-                vars.insert(
-                    "FAKE_CLAUDE_SCENARIO".into(),
-                    fake.map_or("success", |f| f.scenario.as_str()).to_owned(),
-                );
+                let scenario = fake.map_or("success", |f| f.scenario.as_str());
+                vars.insert("FAKE_CLAUDE_SCENARIO".into(), scenario.to_owned());
                 if let Some(path) = fake.and_then(|f| f.path.clone()) {
                     vars.insert("FAKE_EVAL_PATH".into(), path);
                 }
                 if let Some(text) = fake.and_then(|f| f.text.clone()) {
                     vars.insert("FAKE_EVAL_TEXT".into(), text);
+                }
+                if profile.sandbox() == "docker" {
+                    // En Docker el directorio de trabajo es `/workspace`: activamos `.record` solo
+                    // para escenarios que lo necesitan (p. ej. `hang`), evitando ensuciar el
+                    // workdir en los casos normales (`eval_write` / `success`).
+                    if !matches!(scenario, "eval_write" | "success") {
+                        vars.insert("FAKE_CLAUDE_RECORD".into(), "/workspace/.record".into());
+                    }
+                } else {
+                    let record_dir = env
+                        .scratch
+                        .join("fake-record")
+                        .join(format!("{}-{repetition}", case.id));
+                    std::fs::create_dir_all(&record_dir)
+                        .map_err(|e| EvalError::io(&record_dir, &e))?;
+                    vars.insert(
+                        "FAKE_CLAUDE_RECORD".into(),
+                        record_dir.display().to_string(),
+                    );
                 }
             }
             results.push(run_case(pool, case, repetition, &vars, prices).await?);
@@ -392,22 +410,36 @@ async fn run_case(
     let metrics = ak_telemetry::Metrics::new().map_err(|e| EvalError::Invalid(e.to_string()))?;
     let clock = Instant::now();
     let mut worker = Worker::new(config, pool.clone(), metrics).await?;
-    let timed_out = match tokio::time::timeout(
-        Duration::from_secs(case.timeout_secs),
-        worker.run_until_idle(),
-    )
-    .await
-    {
-        Ok(done) => {
-            done?;
-            false
-        }
-        Err(_) => {
-            tracing::warn!(case = %case.id, "caso cortado por timeout_secs");
-            true
-        }
-    };
+    let idle = worker
+        .run_until_idle_with_timeout(Duration::from_secs(case.timeout_secs))
+        .await?;
     drop(worker);
+    if !idle.surviving_sandboxes.is_empty() {
+        return Err(EvalError::Invalid(format!(
+            "caso {}: tras vencer timeout_secs ({} s) quedaron sandboxes vivos: {}",
+            case.id,
+            case.timeout_secs,
+            idle.surviving_sandboxes.join(", ")
+        )));
+    }
+    let timed_out = idle.timed_out;
+    if timed_out {
+        tracing::warn!(case = %case.id, "caso cortado por timeout_secs");
+        // La corrida cortada vuelve el issue a `queued` (InfraFailure): lo pausamos para que el
+        // worker del caso siguiente (con otro entorno/escenario) no vuelva a tomar este issue.
+        let mut tx = pool.begin().await?;
+        if let Some(current) = issues::get(&mut tx, issue_id).await? {
+            let state = if current.state == IssueState::Open {
+                issues::apply(&mut tx, issue_id, IssueEvent::MarkActionable).await?
+            } else {
+                current.state
+            };
+            if state == IssueState::Queued {
+                issues::pause(&mut tx, issue_id, issues::PauseReason::NoProgress).await?;
+            }
+        }
+        tx.commit().await?;
+    }
     let wall_ms = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let mut conn = pool.acquire().await?;
