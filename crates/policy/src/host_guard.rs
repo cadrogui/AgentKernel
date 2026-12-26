@@ -636,7 +636,7 @@ fn check_single_reading(
     if budget.is_redirect_scan_exhausted() {
         return None;
     }
-    let (class, rfloor) = classify_command_ctx_with_floor(words, redirects, classify_ctx);
+    let (class, has_r3_floor) = classify_command_ctx_with_floor(words, redirects, classify_ctx);
     if classify_ctx.is_redirect_scan_exhausted() {
         return None;
     }
@@ -646,7 +646,7 @@ fn check_single_reading(
     if class.class == RiskClass::R3
         && (ambiguous
             || !routine_cleanup(words, mode)
-            || rfloor.is_some_and(|c| c.class == RiskClass::R3)
+            || has_r3_floor
             || class.reason == crate::RiskReason::Secrets)
     {
         return Some(format!(

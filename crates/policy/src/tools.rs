@@ -245,21 +245,85 @@ fn is_secret_path(path: &str) -> bool {
         || EXTS.iter().any(|e| name.ends_with(e))
 }
 
-/// Variante angosta de [`is_secret_path`] para palabras de `argv` en `Bash` (T-22c-2b-3b-3a §2).
+/// Alcance del predicado de credenciales en `argv` (T-22c-2b-3b-3a ronda 2, P2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArgvSecretScope {
+    /// Primera mitad del Nivel A: solo almacenes dedicados (`.ssh`, `.aws`, `.kube`, `.gnupg`,
+    /// `.azure`, `.config/gcloud`, `gcloud/<cred>`, `.docker/config.json`, `/proc/*/{environ,cmdline,mem}`,
+    /// `etc/{shadow,gshadow,sudoers}`). Usado en `aws`, `gh`, `gcloud`, `az` y `kubectl`/`oc`
+    /// fuera de sus opciones/subcomandos de archivo local.
+    StoreOnly,
+    /// Nivel A completo: almacenes dedicados, o ruta con prefijo (`/`, `~`, `./`, `../`, `$…/`)
+    /// hacia un nombre o extensión de credencial.
+    LevelA,
+    /// Nivel B: Nivel A completo más nombres/extensiones relativas sueltas, `credentials` con
+    /// prefijo (`/`, `~`, `../`, `$…/`), `shadow`/`gshadow`/`sudoers` si `etc_dir` está activo, y
+    /// cualquier operando relativo no-opción si hay directorio de credenciales activo.
+    LevelB,
+}
+
+const ENV_TEMPLATES_ARGV: [&str; 6] = [
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+    ".env.dist",
+    ".env.test",
+    ".env.ci",
+];
+
+fn is_excluded_argv_name(name_lower: &str) -> bool {
+    !name_lower.is_empty()
+        && (name_lower.ends_with(".pub")
+            || name_lower.starts_with("known_hosts")
+            || ENV_TEMPLATES_ARGV.contains(&name_lower))
+}
+
+fn is_excluded_argv_candidate(candidate: &str) -> bool {
+    let last = candidate
+        .rsplit('/')
+        .find(|s| !s.is_empty() && *s != ".")
+        .unwrap_or("");
+    let lower = last.to_ascii_lowercase();
+    is_excluded_argv_name(&lower)
+}
+
+/// Variante angosta de [`is_secret_path`] para palabras de `argv` en `Bash` (T-22c-2b-3b-3a ronda 2).
 /// No toca `classify_read`/`classify_write`:
-/// - `gcloud` exige la ventana `.config/gcloud` o un componente `gcloud` seguido de un archivo o
-///   directorio de credenciales de gcloud.
-/// - `credentials`, `shadow`, `gshadow` y `sudoers` solo cuentan si `allow_bare_non_dotfile` es
-///   verdadero (la palabra contiene `/` o el nivel tiene `left_cwd`).
-/// - Las plantillas `.env.{example,sample,template,dist}` no cuentan.
-fn is_secret_path_argv(path: &str, allow_bare_non_dotfile: bool) -> bool {
-    let parts = components(path);
+/// - Excluye `*.pub`, `known_hosts*`, las plantillas `.env.{example,sample,template,dist,test,ci}`,
+///   `.npmrc` sin prefijo `/` ni `~`, y `/etc/ssl/` salvo `/etc/ssl/private`.
+/// - Primera mitad del Nivel A (`StoreOnly` / `LevelA` / `LevelB`): almacenes dedicados.
+/// - Segunda mitad del Nivel A (`LevelA`): prefijo `/`, `~`, `./`, `../` o `$…/` + nombre o extensión.
+/// - Nivel B (`LevelB`): también nombres/extensiones relativos sueltos, `credentials` con prefijo
+///   `/`, `~`, `../` o `$…/`, y `shadow`/`gshadow`/`sudoers` si `etc_dir` está activo.
+fn is_secret_path_argv(
+    path: &str,
+    raw_cand: &str,
+    scope: ArgvSecretScope,
+    etc_dir: bool,
+    ignore_ext: bool,
+) -> bool {
+    let parts: Vec<&str> = path
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
     let name = parts.last().copied().unwrap_or("");
-    const DIRS: [&str; 6] = [".ssh", ".aws", ".kube", ".gnupg", ".azure", ".docker"];
+    if is_excluded_argv_name(name) {
+        return false;
+    }
+    let stripped = strip_macos_private(&parts);
+    if stripped.len() >= 2
+        && stripped[0] == "etc"
+        && stripped[1] == "ssl"
+        && stripped.get(2) != Some(&"private")
+    {
+        return false;
+    }
+
+    const STORE_DIRS: [&str; 5] = [".ssh", ".aws", ".kube", ".gnupg", ".azure"];
     if parts.first() == Some(&"proc") && matches!(name, "environ" | "cmdline" | "mem") {
         return true;
     }
-    let gcloud_hit = parts.windows(2).any(|w| {
+    let store_window_hit = parts.windows(2).any(|w| {
         matches!(
             w,
             [".config", "gcloud"]
@@ -271,28 +335,45 @@ fn is_secret_path_argv(path: &str, allow_bare_non_dotfile: bool) -> bool {
                         | "legacy_credentials"
                         | "configurations"
                 ]
+                | [".docker", "config.json"]
+                | ["etc", "shadow" | "gshadow" | "sudoers"]
         )
     });
-    const DOTFILE_NAMES: [&str; 6] = [
-        ".env",
-        ".netrc",
-        ".npmrc",
-        ".pypirc",
-        ".pgpass",
-        ".git-credentials",
-    ];
-    const BARE_NAMES: [&str; 4] = ["credentials", "shadow", "gshadow", "sudoers"];
-    const ENV_TEMPLATES: [&str; 4] = [".env.example", ".env.sample", ".env.template", ".env.dist"];
+    if parts.iter().any(|p| STORE_DIRS.contains(p)) || store_window_hit {
+        return true;
+    }
+    if scope == ArgvSecretScope::StoreOnly {
+        return false;
+    }
+
+    let has_root_or_tilde = raw_cand.starts_with('/') || raw_cand.starts_with('~');
+    let has_non_dot_prefix = has_root_or_tilde
+        || raw_cand.starts_with("../")
+        || (raw_cand.starts_with('$') && raw_cand.contains('/'));
+    let has_slash_prefix = has_non_dot_prefix || raw_cand.starts_with("./");
+
+    if name == ".npmrc" {
+        return has_root_or_tilde;
+    }
+
+    const DOTFILE_NAMES: [&str; 5] = [".env", ".netrc", ".pypirc", ".pgpass", ".git-credentials"];
     const EXTS: [&str; 6] = [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"];
-    parts.iter().any(|p| DIRS.contains(p))
-        || gcloud_hit
-        || DOTFILE_NAMES.contains(&name)
-        || (allow_bare_non_dotfile && BARE_NAMES.contains(&name))
-        || (name.starts_with(".env.") && !ENV_TEMPLATES.contains(&name))
+    let is_cred_name_or_ext = DOTFILE_NAMES.contains(&name)
+        || name.starts_with(".env.")
         || name.starts_with("id_rsa")
         || name.starts_with("id_ed25519")
         || name.starts_with("id_ecdsa")
-        || EXTS.iter().any(|e| name.ends_with(e))
+        || (!ignore_ext && EXTS.iter().any(|e| name.ends_with(e)));
+
+    match scope {
+        ArgvSecretScope::StoreOnly => false,
+        ArgvSecretScope::LevelA => has_slash_prefix && is_cred_name_or_ext,
+        ArgvSecretScope::LevelB => {
+            is_cred_name_or_ext
+                || (name == "credentials" && has_non_dot_prefix)
+                || (etc_dir && matches!(name, "shadow" | "gshadow" | "sudoers"))
+        }
+    }
 }
 
 fn is_ci_or_hook(path: &str) -> bool {
@@ -554,6 +635,9 @@ pub fn classify_write(tool: &str, path: Option<&str>, cwd: Option<&str>) -> Clas
     Classification::new(RiskClass::R1, RiskReason::Reversible, raw)
 }
 
+/// Cantidad de combinaciones de [`DirState`] para indexar cachés sin alocar claves.
+pub(crate) const DIR_STATE_BUCKETS: usize = 32;
+
 /// Estado de directorio acumulado por nivel de evaluación del clasificador de comandos (T-22c-2b-3b-1, D2).
 /// Independiente del orden dentro de un nivel y heredado hacia niveles anidados (`sh -c`, `eval`, …).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -569,6 +653,9 @@ pub(crate) struct DirState {
     /// base desconocida (`cd /`, `cd` con `..` que escapa o expansión, `cd -`, `popd`, `pushd`
     /// sin destino o con `+N`/`-N`, `eval` no literal, `source`/`.`) (D2a).
     pub(crate) can_reach_root: bool,
+    /// Algún `cd`/`pushd` del nivel pudo entrar en `/etc` (o `/private/etc`): habilita `shadow`,
+    /// `gshadow` y `sudoers` sueltos en el Nivel B (P2.4).
+    pub(crate) etc_dir: bool,
 }
 
 impl DirState {
@@ -578,15 +665,129 @@ impl DirState {
             secret_dir: self.secret_dir || other.secret_dir,
             hook_dir: self.hook_dir || other.hook_dir,
             can_reach_root: self.can_reach_root || other.can_reach_root,
+            etc_dir: self.etc_dir || other.etc_dir,
         }
     }
 
-    /// Índice compacto en `0..16` para indexar cachés sin alocar claves.
+    /// Índice compacto en `0..32` para indexar cachés sin alocar claves.
     pub(crate) const fn index(self) -> usize {
         (self.left_cwd as usize)
             | ((self.secret_dir as usize) << 1)
             | ((self.hook_dir as usize) << 2)
             | ((self.can_reach_root as usize) << 3)
+            | ((self.etc_dir as usize) << 4)
+    }
+}
+
+/// Propiedades precomputadas una vez por `ClassifyCtx` a partir del `cwd` normalizado (P1 y P2.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CwdHints {
+    /// El `cwd` contiene un metacarácter de expansión (`[`, `]`, `$`, `*`, `?`, `{`, `}`, `` ` ``):
+    /// obliga a calcular `collapsed_one`/`collapsed_run` si el destino tiene `..` (P1.2).
+    pub(crate) has_exp: bool,
+    /// Verdadero si un nombre relativo simple (`is_plain_write_filename`) en este `cwd` no puede
+    /// completar ninguna ventana de escritura R3 ni sensible (P1.3).
+    pub(crate) plain_write_ok: bool,
+    /// El `cwd` ya está dentro de un almacén de credenciales de Nivel A (P2.5).
+    pub(crate) secret_dir: bool,
+    /// El `cwd` está en `/etc` o `/private/etc` (P2.4).
+    pub(crate) etc_dir: bool,
+}
+
+impl Default for CwdHints {
+    fn default() -> Self {
+        Self {
+            has_exp: false,
+            plain_write_ok: true,
+            secret_dir: false,
+            etc_dir: false,
+        }
+    }
+}
+
+impl CwdHints {
+    pub(crate) fn from_cwd(cwd: Option<&str>) -> Self {
+        let Some(c) = cwd else {
+            return Self::default();
+        };
+        let has_exp = has_target_expansion(c);
+        let lower = c.to_ascii_lowercase();
+        let raw_parts = components(&lower);
+        let stripped = strip_macos_private(&raw_parts);
+        let plain_write_ok = !matches!(
+            stripped.first().copied(),
+            Some("dev" | "etc" | "var" | "lib" | "usr" | "proc")
+        ) && !raw_parts.iter().any(|p| {
+            matches!(
+                *p,
+                ".ssh"
+                    | ".aws"
+                    | ".kube"
+                    | ".gnupg"
+                    | ".azure"
+                    | ".docker"
+                    | ".git"
+                    | ".github"
+                    | ".githooks"
+                    | ".circleci"
+                    | ".config"
+                    | "library"
+            ) || p.starts_with("gcloud")
+        });
+        let secret_dir = raw_parts
+            .iter()
+            .any(|p| matches!(*p, ".ssh" | ".aws" | ".kube" | ".gnupg" | ".azure"))
+            || raw_parts.windows(2).any(|w| {
+                matches!(
+                    w,
+                    [".config", "gcloud"]
+                        | [
+                            "gcloud",
+                            "credentials.db"
+                                | "access_tokens.db"
+                                | "application_default_credentials.json"
+                                | "legacy_credentials"
+                                | "configurations"
+                        ]
+                )
+            });
+        let etc_dir = stripped.first() == Some(&"etc");
+        Self {
+            has_exp,
+            plain_write_ok,
+            secret_dir,
+            etc_dir,
+        }
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_DISABLE_FAST_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_fast_path_disabled<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_DISABLE_FAST_PATH.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_DISABLE_FAST_PATH.with(|c| c.replace(true));
+    let _guard = Guard(prev);
+    f()
+}
+
+#[inline]
+fn fast_path_disabled() -> bool {
+    #[cfg(test)]
+    {
+        TEST_DISABLE_FAST_PATH.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
     }
 }
 
@@ -642,6 +843,17 @@ struct LexicalPath {
     always_floating: bool,
     /// Verdadero si el destino completo (sin `..`) debe evaluarse además como ruta desde `/`.
     eval_full_as_abs_when_floating: bool,
+}
+
+impl LexicalPath {
+    /// Evalúa `pred` sobre `collapsed_one` y `collapsed_run`; cuando no se calcularon por el
+    /// camino rápido, valen la ruta completa `full` (que incluye `cwd`, P1.1).
+    fn any_collapsed(&self, mut pred: impl FnMut(&str) -> bool) -> bool {
+        match (&self.collapsed_one, &self.collapsed_run) {
+            (Some(c1), Some(c2)) => pred(c1) || pred(c2),
+            _ => pred(&self.full),
+        }
+    }
 }
 
 pub(crate) fn segment_has_expansion(seg: &str) -> bool {
@@ -1113,27 +1325,6 @@ fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
         && s[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
-fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
-    haystack
-        .as_bytes()
-        .windows(needle_lower.len())
-        .any(|w| w.eq_ignore_ascii_case(needle_lower))
-}
-
-/// Verdadero si el `cwd` normalizado está en un prefijo del sistema/dispositivo/persistencia donde
-/// escribir un archivo simple por nombre relativo puede disparar reglas de `lex.full`.
-fn cwd_is_special_for_write(c: &str) -> bool {
-    starts_with_ascii_ci(c, "/dev")
-        || starts_with_ascii_ci(c, "/etc")
-        || starts_with_ascii_ci(c, "/private")
-        || starts_with_ascii_ci(c, "/var")
-        || starts_with_ascii_ci(c, "/lib")
-        || starts_with_ascii_ci(c, "/usr/lib")
-        || starts_with_ascii_ci(c, "/proc")
-        || contains_ascii_ci(c, b".config")
-        || contains_ascii_ci(c, b"library")
-}
-
 /// Verdadero si un nombre simple (sin `/`, sin `~`, sin expansión) no puede disparar ninguna regla
 /// R3 ni sensible de [`classify_redirect_write`]. Cero asignaciones en heap.
 fn is_plain_write_filename(target: &str) -> bool {
@@ -1238,26 +1429,29 @@ fn classify_dev_abs(abs_lower: &str, uncertain: bool) -> (bool, bool) {
 pub(crate) fn classify_redirect_write(
     target: &str,
     cwd: Option<&str>,
+    cwd_hints: CwdHints,
     dir_state: DirState,
 ) -> Option<Classification> {
     if target.is_empty() {
         return Some(Classification::unknown(">"));
     }
+    let slow = fast_path_disabled();
     // Camino rápido 1 (T-22c-2b-3b-3a §6): sumideros exactos vuelven antes de resolver.
-    if target.starts_with('/') && is_exact_dev_sink(target) {
+    if !slow && target.starts_with('/') && is_exact_dev_sink(target) {
         return None;
     }
     let has_exp = has_target_expansion(target);
-    // Camino rápido 2 (T-22c-2b-3b-3a §6): nombre relativo simple sin `/`, `~`, expansión ni
-    // `DirState` activo sobre un `cwd` normal (p. ej. 80 000 redirecciones `>a`).
-    if !has_exp
+    // Camino rápido 2 (T-22c-2b-3b-3a §6 + P1.3): nombre relativo simple sin `/`, `~`, expansión ni
+    // `DirState` activo sobre un `cwd` sin componentes en ninguna ventana.
+    if !slow
+        && !has_exp
         && !target.starts_with('~')
         && !target.contains('/')
         && !dir_state.left_cwd
         && !dir_state.secret_dir
         && !dir_state.hook_dir
         && !dir_state.can_reach_root
-        && !cwd.is_some_and(cwd_is_special_for_write)
+        && cwd_hints.plain_write_ok
         && is_plain_write_filename(target)
     {
         return Some(Classification::new(
@@ -1267,7 +1461,8 @@ pub(crate) fn classify_redirect_write(
         ));
     }
     let has_dd = has_dotdot_segment(target);
-    let lex = resolve_lexical(target, cwd, dir_state.can_reach_root, has_dd && has_exp);
+    let need_collapsed = slow || (has_dd && (has_exp || cwd_hints.has_exp));
+    let lex = resolve_lexical(target, cwd, dir_state.can_reach_root, need_collapsed);
     let raw_lower = target.to_ascii_lowercase();
 
     // 1. Sumideros exentos: coincidencia exacta en minúsculas, sin expansión ni `cd` sobre relativo.
@@ -1284,7 +1479,7 @@ pub(crate) fn classify_redirect_write(
 
     let rel_can_reach_root = lex.is_rel_input && (dir_state.can_reach_root || lex.always_floating);
     let floating_active = lex.escaped_unknown_base || rel_can_reach_root;
-    let cuts = if has_dd || lex.eval_full_as_abs_when_floating {
+    let cuts = if slow || has_dd || lex.eval_full_as_abs_when_floating {
         scan_post_dotdot_cuts(
             &raw_lower,
             rel_can_reach_root,
@@ -1304,14 +1499,7 @@ pub(crate) fn classify_redirect_write(
         is_user_persistence_window(&lex.rel)
             || is_user_persistence_window(&lex.full)
             || is_user_persistence_window(&raw_lower)
-            || lex
-                .collapsed_one
-                .as_deref()
-                .is_some_and(is_user_persistence_window)
-            || lex
-                .collapsed_run
-                .as_deref()
-                .is_some_and(is_user_persistence_window)
+            || lex.any_collapsed(is_user_persistence_window)
     } else {
         is_user_persistence_anchored(&lex.rel)
     };
@@ -1323,34 +1511,28 @@ pub(crate) fn classify_redirect_write(
         });
 
     // Reglas R3 `secrets`: se evalúan sobre la unión de (a) crudo, (b) sin colapsar expansiones,
-    // (c1/c2) colapsando expansiones y (d) cortes posteriores a `..` / base incierta bajo D2a.
+    // (c1/c2) colapsando expansiones (o `lex.full` cuando no se calcularon, P1.1) y (d) cortes
+    // posteriores a `..` / base incierta bajo D2a.
     let secret_or_hook_or_write_r3 = is_secret_path(&lex.rel)
         || (is_secret_path(&lex.full) && !lex.inside)
         || is_secret_path(&raw_lower)
-        || lex.collapsed_one.as_deref().is_some_and(is_secret_path)
-        || lex.collapsed_run.as_deref().is_some_and(is_secret_path)
+        || lex.any_collapsed(is_secret_path)
         || (floating_active && lex.floating_abs.as_deref().is_some_and(is_secret_path))
         || cuts.proc_secret
         || is_ci_or_hook(&lex.rel)
         || is_ci_or_hook(&raw_lower)
-        || lex.collapsed_one.as_deref().is_some_and(is_ci_or_hook)
-        || lex.collapsed_run.as_deref().is_some_and(is_ci_or_hook)
+        || lex.any_collapsed(is_ci_or_hook)
         || is_authorized_keys(&lex.rel)
         || is_authorized_keys(&lex.full)
         || is_authorized_keys(&raw_lower)
-        || lex.collapsed_one.as_deref().is_some_and(is_authorized_keys)
-        || lex.collapsed_run.as_deref().is_some_and(is_authorized_keys)
+        || lex.any_collapsed(is_authorized_keys)
         || user_persistence_r3
         || (rc_r3_context
             && (is_rc_or_gitconfig(&lex.rel)
                 || is_rc_or_gitconfig(&lex.full)
                 || is_rc_or_gitconfig(&raw_lower)
-                || lex.collapsed_one.as_deref().is_some_and(is_rc_or_gitconfig)
-                || lex.collapsed_run.as_deref().is_some_and(is_rc_or_gitconfig)))
-        || (lex.is_abs
-            && (is_system_write_r3(&lex.full)
-                || lex.collapsed_one.as_deref().is_some_and(is_system_write_r3)
-                || lex.collapsed_run.as_deref().is_some_and(is_system_write_r3)))
+                || lex.any_collapsed(is_rc_or_gitconfig)))
+        || (lex.is_abs && (is_system_write_r3(&lex.full) || lex.any_collapsed(is_system_write_r3)))
         || (raw_lower.starts_with('/') && is_system_write_r3(&raw_lower))
         || (floating_active && lex.floating_abs.as_deref().is_some_and(is_system_write_r3))
         || floating_launch_r3
@@ -1427,18 +1609,21 @@ pub(crate) fn classify_redirect_write(
 pub(crate) fn classify_redirect_read(
     target: &str,
     cwd: Option<&str>,
+    cwd_hints: CwdHints,
     dir_state: DirState,
 ) -> Option<Classification> {
     if target.is_empty() {
         return None;
     }
+    let slow = fast_path_disabled();
     let has_dd = has_dotdot_segment(target);
     let has_exp = has_target_expansion(target);
-    let lex = resolve_lexical(target, cwd, dir_state.can_reach_root, has_dd && has_exp);
+    let need_collapsed = slow || (has_dd && (has_exp || cwd_hints.has_exp));
+    let lex = resolve_lexical(target, cwd, dir_state.can_reach_root, need_collapsed);
     let raw_lower = target.to_ascii_lowercase();
     let rel_can_reach_root = lex.is_rel_input && (dir_state.can_reach_root || lex.always_floating);
     let floating_active = lex.escaped_unknown_base || rel_can_reach_root;
-    let cuts = if has_dd || lex.eval_full_as_abs_when_floating {
+    let cuts = if slow || has_dd || lex.eval_full_as_abs_when_floating {
         scan_post_dotdot_cuts(
             &raw_lower,
             rel_can_reach_root,
@@ -1450,8 +1635,7 @@ pub(crate) fn classify_redirect_read(
     if is_secret_path(&lex.rel)
         || (is_secret_path(&lex.full) && !lex.inside)
         || is_secret_path(&raw_lower)
-        || lex.collapsed_one.as_deref().is_some_and(is_secret_path)
-        || lex.collapsed_run.as_deref().is_some_and(is_secret_path)
+        || lex.any_collapsed(is_secret_path)
         || (floating_active && lex.floating_abs.as_deref().is_some_and(is_secret_path))
         || cuts.proc_secret
         || (lex.is_rel_input && dir_state.secret_dir)
@@ -1465,23 +1649,29 @@ pub(crate) fn classify_redirect_read(
     None
 }
 
-/// Piso de riesgo léxico para una ruta candidata extraída de `argv` en `Bash` (T-22c-2b-3b-3a §1–§2).
-/// Usa el predicado angosto [`is_secret_path_argv`] con prefiltro sin asignaciones (T-22c-2b-3b-3a §6).
+/// Piso de riesgo léxico para una ruta candidata extraída de `argv` en `Bash` (T-22c-2b-3b-3a ronda 2).
+/// Usa [`is_secret_path_argv`] con alcance [`ArgvSecretScope`] y prefiltro sin asignaciones.
 /// `allow_secret_dir` es verdadero solo cuando la palabra de `argv` no era una opción (`-…`).
 pub(crate) fn classify_argv_secret(
     candidate: &str,
     cwd: Option<&str>,
+    cwd_hints: CwdHints,
     dir_state: DirState,
+    scope: ArgvSecretScope,
     allow_secret_dir: bool,
+    ignore_ext: bool,
 ) -> Option<Classification> {
     if candidate.is_empty() {
         return None;
     }
-    let secret_dir_active = allow_secret_dir && dir_state.secret_dir;
+    // P2.5: directorio de credenciales activo (por `cd` del nivel o por `cwd`) aplica solo como Nivel B.
+    let secret_dir_active = scope == ArgvSecretScope::LevelB
+        && allow_secret_dir
+        && (dir_state.secret_dir || cwd_hints.secret_dir);
     if !secret_dir_active && !might_be_secret_argv_candidate(candidate) {
         return None;
     }
-    if secret_dir_active && !candidate.starts_with('/') {
+    if secret_dir_active && !candidate.starts_with('/') && !is_excluded_argv_candidate(candidate) {
         let is_rel_tilde = !candidate.starts_with('~')
             || matches!(
                 tilde_kind(candidate.split('/').next().unwrap_or("")),
@@ -1495,15 +1685,15 @@ pub(crate) fn classify_argv_secret(
             ));
         }
     }
-    let allow_bare = candidate.contains('/') || dir_state.left_cwd;
+    let etc_dir = dir_state.etc_dir || cwd_hints.etc_dir;
+    let slow = fast_path_disabled();
     let has_dd = has_dotdot_segment(candidate);
     let has_exp = has_target_expansion(candidate);
-    // Camino rápido sin `..`, sin expansión, sin `~` y sin `can_reach_root`: los componentes no
-    // cambian con `cwd` (salvo el prefijo de `cwd`, que solo aplica cuando `!lex.inside`, caso
-    // imposible en relativas sin `..` ni `~`).
-    if !has_dd && !has_exp && !candidate.starts_with('~') && !dir_state.can_reach_root {
+    // Camino rápido sin `..`, sin expansión, sin `~` y sin `can_reach_root`: `is_secret_path_argv`
+    // ignora segmentos `.`, así que basta con evaluar `raw_lower`.
+    if !slow && !has_dd && !has_exp && !candidate.starts_with('~') && !dir_state.can_reach_root {
         let raw_lower = candidate.to_ascii_lowercase();
-        if is_secret_path_argv(&raw_lower, allow_bare) {
+        if is_secret_path_argv(&raw_lower, candidate, scope, etc_dir, ignore_ext) {
             return Some(Classification::new(
                 RiskClass::R3,
                 RiskReason::Secrets,
@@ -1512,11 +1702,12 @@ pub(crate) fn classify_argv_secret(
         }
         return None;
     }
-    let lex = resolve_lexical(candidate, cwd, dir_state.can_reach_root, has_dd && has_exp);
+    let need_collapsed = slow || (has_dd && (has_exp || cwd_hints.has_exp));
+    let lex = resolve_lexical(candidate, cwd, dir_state.can_reach_root, need_collapsed);
     let raw_lower = candidate.to_ascii_lowercase();
     let rel_can_reach_root = lex.is_rel_input && (dir_state.can_reach_root || lex.always_floating);
     let floating_active = lex.escaped_unknown_base || rel_can_reach_root;
-    let cuts = if has_dd || lex.eval_full_as_abs_when_floating {
+    let cuts = if slow || has_dd || lex.eval_full_as_abs_when_floating {
         scan_post_dotdot_cuts(
             &raw_lower,
             rel_can_reach_root,
@@ -1525,7 +1716,7 @@ pub(crate) fn classify_argv_secret(
     } else {
         PostDotDotHits::default()
     };
-    let check = |p: &str| is_secret_path_argv(p, allow_bare);
+    let check = |p: &str| is_secret_path_argv(p, candidate, scope, etc_dir, ignore_ext);
     if check(&lex.rel)
         || (check(&lex.full) && !lex.inside)
         || check(&raw_lower)
@@ -1533,7 +1724,7 @@ pub(crate) fn classify_argv_secret(
         || lex.collapsed_run.as_deref().is_some_and(check)
         || (floating_active && lex.floating_abs.as_deref().is_some_and(check))
         || cuts.proc_secret
-        || (secret_dir_active && lex.is_rel_input)
+        || (secret_dir_active && lex.is_rel_input && !is_excluded_argv_candidate(candidate))
     {
         return Some(Classification::new(
             RiskClass::R3,
@@ -1544,13 +1735,19 @@ pub(crate) fn classify_argv_secret(
     None
 }
 
+fn is_etc_dir_path(path: &str) -> bool {
+    let parts = components(path);
+    strip_macos_private(&parts).first() == Some(&"etc")
+}
+
 /// Efecto sobre [`DirState`] de un `cd`/`pushd`/`chdir` hacia `target`.
 /// Si `can_reach_root` es verdadero (otro comando del nivel o un ancestro puede dejar en `/` o en
 /// una base desconocida, D2a/D2d), un destino relativo se evalúa además como absoluto para
-/// `hook_dir`/`secret_dir`.
+/// `hook_dir`/`secret_dir`/`etc_dir`.
 pub(crate) fn classify_dir_change(
     target: &str,
     cwd: Option<&str>,
+    cwd_hints: CwdHints,
     can_reach_root: bool,
 ) -> DirState {
     if target.is_empty() {
@@ -1559,6 +1756,7 @@ pub(crate) fn classify_dir_change(
             secret_dir: false,
             hook_dir: false,
             can_reach_root: false,
+            etc_dir: false,
         };
     }
     if target == "-" {
@@ -1567,11 +1765,14 @@ pub(crate) fn classify_dir_change(
             secret_dir: false,
             hook_dir: false,
             can_reach_root: true,
+            etc_dir: false,
         };
     }
+    let slow = fast_path_disabled();
     let has_dd = has_dotdot_segment(target);
     let has_exp = has_target_expansion(target);
-    let lex = resolve_lexical(target, cwd, can_reach_root, has_dd && has_exp);
+    let need_collapsed = slow || (has_dd && (has_exp || cwd_hints.has_exp));
+    let lex = resolve_lexical(target, cwd, can_reach_root, need_collapsed);
     let raw_lower = target.to_ascii_lowercase();
     let target_can_reach_root = has_exp
         || target_escapes_base(target)
@@ -1579,7 +1780,7 @@ pub(crate) fn classify_dir_change(
         || (lex.is_abs && lex.full == "/");
     let rel_can_reach_root = lex.is_rel_input && (can_reach_root || lex.always_floating);
     let floating_active = lex.escaped_unknown_base || rel_can_reach_root;
-    let cuts = if has_dd || lex.eval_full_as_abs_when_floating || rel_can_reach_root {
+    let cuts = if slow || has_dd || lex.eval_full_as_abs_when_floating || rel_can_reach_root {
         scan_post_dotdot_cuts(
             &raw_lower,
             rel_can_reach_root,
@@ -1591,23 +1792,19 @@ pub(crate) fn classify_dir_change(
     let secret_dir = is_secret_path(&lex.rel)
         || (is_secret_path(&lex.full) && !lex.inside)
         || is_secret_path(&raw_lower)
-        || lex.collapsed_one.as_deref().is_some_and(is_secret_path)
-        || lex.collapsed_run.as_deref().is_some_and(is_secret_path)
+        || lex.any_collapsed(is_secret_path)
         || (floating_active && lex.floating_abs.as_deref().is_some_and(is_secret_path))
         || cuts.proc_secret;
+    let etc_dir = (lex.is_abs
+        && (is_etc_dir_path(&lex.full) || lex.any_collapsed(is_etc_dir_path)))
+        || (raw_lower.starts_with('/') && is_etc_dir_path(&raw_lower))
+        || (floating_active && lex.floating_abs.as_deref().is_some_and(is_etc_dir_path));
     let rel_parts = components(&lex.rel);
     let full_parts = components(&lex.full);
     let raw_parts = components(&raw_lower);
-    let c1_parts = lex.collapsed_one.as_deref().map(components);
-    let c2_parts = lex.collapsed_run.as_deref().map(components);
     let is_dev_dir = (lex.is_abs
         && (full_parts.first() == Some(&"dev")
-            || c1_parts
-                .as_deref()
-                .is_some_and(|p| p.first() == Some(&"dev"))
-            || c2_parts
-                .as_deref()
-                .is_some_and(|p| p.first() == Some(&"dev"))))
+            || lex.any_collapsed(|p| components(p).first() == Some(&"dev"))))
         || (raw_lower.starts_with('/') && raw_parts.first() == Some(&"dev"))
         || (floating_active
             && lex
@@ -1624,8 +1821,7 @@ pub(crate) fn classify_dir_change(
         });
     let is_write_r3_dir = (lex.is_abs
         && (is_write_r3_dir_abs_parts(&full_parts)
-            || c1_parts.as_deref().is_some_and(is_write_r3_dir_abs_parts)
-            || c2_parts.as_deref().is_some_and(is_write_r3_dir_abs_parts)))
+            || lex.any_collapsed(|p| is_write_r3_dir_abs_parts(&components(p)))))
         || (raw_lower.starts_with('/') && is_write_r3_dir_abs_parts(&raw_parts))
         || (floating_active
             && lex
@@ -1634,24 +1830,20 @@ pub(crate) fn classify_dir_change(
                 .is_some_and(|f| is_write_r3_dir_abs_parts(&components(f))))
         || is_write_r3_dir_any_parts(&rel_parts)
         || is_write_r3_dir_any_parts(&raw_parts)
-        || c1_parts.as_deref().is_some_and(is_write_r3_dir_any_parts)
-        || c2_parts.as_deref().is_some_and(is_write_r3_dir_any_parts)
+        || lex.any_collapsed(|p| is_write_r3_dir_any_parts(&components(p)))
         || floating_launch_dir
         || cuts.write_r3_dir;
     let hook_dir = is_ci_or_hook(&lex.rel)
         || is_ci_or_hook(&raw_lower)
-        || lex.collapsed_one.as_deref().is_some_and(is_ci_or_hook)
-        || lex.collapsed_run.as_deref().is_some_and(is_ci_or_hook)
+        || lex.any_collapsed(is_ci_or_hook)
         || rel_parts.contains(&".git")
         || rel_parts.contains(&".github")
         || raw_parts.contains(&".git")
         || raw_parts.contains(&".github")
-        || c1_parts
-            .as_deref()
-            .is_some_and(|p| p.contains(&".git") || p.contains(&".github"))
-        || c2_parts
-            .as_deref()
-            .is_some_and(|p| p.contains(&".git") || p.contains(&".github"))
+        || lex.any_collapsed(|p| {
+            let parts = components(p);
+            parts.contains(&".git") || parts.contains(&".github")
+        })
         || is_dev_dir
         || is_write_r3_dir;
     DirState {
@@ -1659,6 +1851,7 @@ pub(crate) fn classify_dir_change(
         secret_dir,
         hook_dir,
         can_reach_root: target_can_reach_root,
+        etc_dir,
     }
 }
 
@@ -1667,23 +1860,67 @@ mod argv_secret_tests {
     use super::*;
 
     #[test]
-    fn secret_dir_elevates_relative_non_option_only() {
+    fn secret_dir_elevates_relative_non_option_only_in_level_b() {
         let st = DirState {
             left_cwd: true,
             secret_dir: true,
             hook_dir: false,
             can_reach_root: false,
+            etc_dir: false,
         };
-        let hit = classify_argv_secret("config", Some("/workspace"), st, true);
+        let hints = CwdHints::from_cwd(Some("/workspace"));
+        let hit = classify_argv_secret(
+            "config",
+            Some("/workspace"),
+            hints,
+            st,
+            ArgvSecretScope::LevelB,
+            true,
+            false,
+        );
         assert!(
             matches!(
                 hit,
                 Some(ref c) if c.class == RiskClass::R3 && c.reason == RiskReason::Secrets && c.subject == "config"
             ),
-            "con secret_dir activo un argumento relativo no-opción debe dar R3 secrets: {hit:?}"
+            "con secret_dir activo un argumento relativo no-opción en Nivel B debe dar R3 secrets: {hit:?}"
         );
-        // Una opción (`allow_secret_dir = false`) o una ruta absoluta inocua no dispara `secret_dir`.
-        assert!(classify_argv_secret("json", Some("/workspace"), st, false).is_none());
-        assert!(classify_argv_secret("/tmp/notas.txt", Some("/workspace"), st, true).is_none());
+        // En Nivel A o StoreOnly, o como opción (`allow_secret_dir = false`), o ruta absoluta inocua: None.
+        assert!(
+            classify_argv_secret(
+                "config",
+                Some("/workspace"),
+                hints,
+                st,
+                ArgvSecretScope::LevelA,
+                true,
+                false,
+            )
+            .is_none()
+        );
+        assert!(
+            classify_argv_secret(
+                "json",
+                Some("/workspace"),
+                hints,
+                st,
+                ArgvSecretScope::LevelB,
+                false,
+                false,
+            )
+            .is_none()
+        );
+        assert!(
+            classify_argv_secret(
+                "/tmp/notas.txt",
+                Some("/workspace"),
+                hints,
+                st,
+                ArgvSecretScope::LevelB,
+                true,
+                false,
+            )
+            .is_none()
+        );
     }
 }

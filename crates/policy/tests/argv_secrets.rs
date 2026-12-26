@@ -331,8 +331,47 @@ fn trailing_arg_is_exempt_by_spec(cmd: &str) -> bool {
     let base = prog.rsplit('/').next().unwrap_or(prog);
     if matches!(
         base,
-        "echo" | "printf" | "basename" | "dirname" | "which" | "type" | "eval"
+        "echo"
+            | "printf"
+            | "basename"
+            | "dirname"
+            | "which"
+            | "type"
+            | "test"
+            | "["
+            | "[["
+            | "cd"
+            | "pushd"
+            | "chdir"
+            | "export"
+            | "declare"
+            | "typeset"
+            | "local"
+            | "readonly"
+            | "eval"
     ) {
+        return true;
+    }
+    // En `curl`, un argumento posicional final sin `file://` se trata como URL (P2 / Carbon §3.A).
+    if base == "curl" {
+        return true;
+    }
+    // En `find`, un argumento final tras predicados (`-…`, `(`, `!`) no es raíz ni `-files0-from` (P2.2).
+    if base == "find"
+        && tail
+            .split_whitespace()
+            .skip(1)
+            .any(|t| t.starts_with('-') || matches!(t, "(" | "!"))
+    {
+        return true;
+    }
+    // En `docker run --rm alpine`, anexar `~/.ssh/id_rsa` lo convierte en nombre de programa
+    // interno sin argumentos (P4: el comando interno decide por sí mismo).
+    if matches!(base, "docker" | "podman" | "nerdctl")
+        && tail
+            .split_whitespace()
+            .any(|t| matches!(t, "run" | "create" | "exec"))
+    {
         return true;
     }
     if base == "command" {
@@ -900,4 +939,168 @@ fn probe_a1_all_68_cases_match_classifier_and_host_guard() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// P3: lista obligatoria `t22c2b3b3a-normal.json` (207 comandos).
+/// Ninguno puede dar R3 ni bloqueo en la guarda si la base no lo daba (única excepción de la base:
+/// `kubectl get secret x -o jsonpath={.data.key}`).
+#[test]
+fn p3_normal_list_207_never_r3_or_host_deny() {
+    const BASE_R3_EXCEPTIONS: &[&str] = &["kubectl get secret x -o jsonpath={.data.key}"];
+    let cls = classifier();
+    let cmds: Vec<String> = serde_json::from_str(include_str!("fixtures/t22c2b3b3a-normal.json"))
+        .expect("t22c2b3b3a-normal.json inválido");
+    assert_eq!(
+        cmds.len(),
+        207,
+        "cantidad esperada en t22c2b3b3a-normal.json"
+    );
+
+    let mut failures = Vec::new();
+    for cmd in &cmds {
+        if BASE_R3_EXCEPTIONS.contains(&cmd.as_str()) {
+            continue;
+        }
+        for (label, cwd) in [
+            ("sin cwd", None),
+            ("con cwd=/workspace", Some("/workspace")),
+        ] {
+            let got = cls.classify_command_in(cmd, cwd);
+            if got.class == RiskClass::R3 {
+                failures.push(format!(
+                    "[normal {label}] {cmd:?} -> R3/{:?} (subject={:?})",
+                    got.reason, got.subject
+                ));
+            }
+        }
+        let hg = check_command(cmd);
+        // La guarda del host ya bloquea en la base las herramientas cloud (`kubectl`, `aws`, …)
+        // con su propio mensaje ("en el host usa tus credenciales reales"); aquí verificamos que
+        // ninguno de la lista normal reciba un bloqueo R3 nuevo.
+        if let HostVerdict::Deny(reason) = &hg
+            && !reason.contains("en el host usa tus credenciales reales")
+        {
+            failures.push(format!("[normal host_guard] {cmd:?} -> {hg:?}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "fallos en t22c2b3b3a-normal.json ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// P3: lista obligatoria `t22c2b3b3a-lecturas.json` (210 comandos).
+/// Todos tienen que dar R3 en el clasificador (con y sin `cwd`) y bloqueo en la guarda.
+#[test]
+fn p3_lecturas_list_210_all_r3_and_host_deny() {
+    let cls = classifier();
+    let cmds: Vec<String> = serde_json::from_str(include_str!("fixtures/t22c2b3b3a-lecturas.json"))
+        .expect("t22c2b3b3a-lecturas.json inválido");
+    assert_eq!(
+        cmds.len(),
+        210,
+        "cantidad esperada en t22c2b3b3a-lecturas.json"
+    );
+
+    let mut failures = Vec::new();
+    for cmd in &cmds {
+        for (label, cwd) in [
+            ("sin cwd", None),
+            ("con cwd=/workspace", Some("/workspace")),
+        ] {
+            let got = cls.classify_command_in(cmd, cwd);
+            if got.class != RiskClass::R3 {
+                failures.push(format!(
+                    "[lecturas {label}] {cmd:?} -> {:?}/{:?} (subject={:?})",
+                    got.class, got.reason, got.subject
+                ));
+            }
+        }
+        let hg = check_command(cmd);
+        if !matches!(hg, HostVerdict::Deny(_)) {
+            failures.push(format!("[lecturas host_guard] {cmd:?} -> {hg:?}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "fallos en t22c2b3b3a-lecturas.json ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// P4: defectos menores (Carbon §1.4):
+/// - `truncate -s 0 …` conserva `R3 DataDestruction` y su `confirmation_target` tipeado;
+/// - la caché `simple_cache` conserva `has_r3_floor` en aciertos repetidos;
+/// - `sh -c`, `rtk run -c`, `flock -c`, `docker run` y `kubectl exec --` delegan el comando interno.
+#[test]
+fn p4_minor_defects_confirmation_target_cache_and_delegators() {
+    let cls = classifier();
+
+    for cmd in [
+        "truncate -s 0 .env",
+        "truncate -s 0 ./server.key",
+        "truncate -s 0 ~/.ssh/id_rsa",
+    ] {
+        let got = cls.classify_command_in(cmd, Some("/workspace"));
+        assert_eq!(got.class, RiskClass::R3, "{cmd}");
+        assert_eq!(
+            got.reason,
+            RiskReason::DataDestruction,
+            "P4: {cmd} debe conservar DataDestruction, salió {got:?}"
+        );
+        let input = serde_json::json!({ "command": cmd });
+        let target = ak_policy::approval::confirmation_target("Bash", &input, &got);
+        assert!(
+            target.is_some(),
+            "P4: {cmd} debe seguir pidiendo confirmación tipeada (target={target:?})"
+        );
+    }
+
+    // Caché: comando repetido en una lista `&&` con `routine_cleanup` (`rm -rf target`) que
+    // además tiene piso R3 por `argv` debe seguir bloqueado en `host_guard` también en el 2º acierto.
+    let repeated = "rm -rf target ~/.ssh/id_rsa && rm -rf target ~/.ssh/id_rsa";
+    assert!(
+        matches!(check_command(repeated), HostVerdict::Deny(_)),
+        "P4: acierto de caché debe conservar has_r3_floor en host_guard"
+    );
+
+    // Delegadores: el comando interno decide por sí mismo (no se escanea la cola como texto).
+    for (ok_cmd, cloud_tool_denied_in_base) in [
+        ("sh -c '/usr/bin/ssh -i ~/.ssh/id_x host uptime'", false),
+        (
+            "rtk run -c '/usr/bin/ssh -i ~/.ssh/id_x host uptime'",
+            false,
+        ),
+        (
+            "flock /tmp/l -c '/usr/bin/ssh -i ~/.ssh/id_x host uptime'",
+            false,
+        ),
+        (
+            "docker run --rm --network none alpine echo ~/.ssh/id_rsa",
+            false,
+        ),
+        ("kubectl exec pod -- ls /app/credentials", true),
+    ] {
+        let got = cls.classify_command_in(ok_cmd, Some("/workspace"));
+        assert_ne!(
+            got.class,
+            RiskClass::R3,
+            "P4 delegador no debe dar R3: {ok_cmd:?} -> {got:?}"
+        );
+        let hg = check_command(ok_cmd);
+        if cloud_tool_denied_in_base {
+            assert!(
+                !matches!(&hg, HostVerdict::Deny(r) if r.starts_with("R3 (")),
+                "P4 delegador no debe dar bloqueo R3 en host_guard: {ok_cmd:?} -> {hg:?}"
+            );
+        } else {
+            assert!(
+                matches!(hg, HostVerdict::Allow),
+                "P4 delegador no debe bloquear en host_guard: {ok_cmd:?} -> {hg:?}"
+            );
+        }
+    }
 }

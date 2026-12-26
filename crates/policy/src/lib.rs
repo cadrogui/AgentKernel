@@ -3461,4 +3461,158 @@ mod legacy_veto_tests {
             legacy_prefix_drops
         );
     }
+
+    /// P1.4: camino rápido vs camino lento sobre todos los `cwd` y comandos de `t22c2b3b3a-cwd-probe.py`
+    /// más los `cwd` y comandos de la revisión de Carbon (§1.1–§1.2). Falla si se quita cualquiera
+    /// de las tres correcciones de P1.
+    #[test]
+    fn p1_fast_path_matches_slow_path_across_all_cwds_and_commands() {
+        const CWDS: &[&str] = &[
+            "/workspace",
+            "/workspace/.github/workflows",
+            "/workspace/.git/hooks",
+            "/workspace/.git",
+            "/home/agent/.ssh",
+            "/home/agent/.aws",
+            "/root/.kube",
+            "/Users/x/.config/gcloud",
+            "/Users/x/.docker",
+            "/Users/x",
+            "/home/agent",
+            "/root",
+            "/",
+            "/etc",
+            "/etc/cron.d",
+            "/dev",
+            "/proc/1",
+            "/proc",
+            "/Users/x/Library/LaunchAgents",
+            "/home/agent/.config/systemd/user",
+            "/home/agent/.config/git",
+            "/workspace/.husky",
+            "/workspace/policies",
+            "/workspace/.env",
+            "/workspace/certs.pem",
+            "/workspace/infra",
+            "/usr/lib/systemd/system",
+            "/private/etc",
+            "/var/spool/cron",
+            // Adicionales de Carbon §1.1–§1.2:
+            "/Users/x/.config/[id]",
+            "/workspace/.github/[id]",
+            "/etc/[x]",
+            "/private/etc/[x]",
+            "/workspace/.github",
+            "/workspace/gcloud-sdk",
+            "/workspace/.githooks",
+            "/workspace/.circleci",
+            "/Users/x/.azure",
+            "/Users/x/.gnupg",
+        ];
+        const CMDS: &[&str] = &[
+            "echo x > a",
+            "echo x > a.yml",
+            "echo x > config",
+            "echo x >> known_hosts",
+            "echo x > pre-commit",
+            "echo x > notas.txt",
+            "echo x > sda",
+            "echo x > passwd",
+            "echo x > x.plist",
+            "echo x > a.service",
+            "echo x > ./a.yml",
+            "echo x > sub/a.yml",
+            "echo x > ../a",
+            "echo x > ../../a",
+            "echo x > ~/a",
+            "echo x > $A/a",
+            "cat < a",
+            "cat < config",
+            "cat < credentials",
+            "cat < ./config",
+            "cat < environ",
+            "cat < 1/environ",
+            "cat < ../config",
+            "cat config",
+            "cat credentials",
+            "cat ./credentials",
+            "cat shadow",
+            "cat environ",
+            "cat hosts",
+            "cat notas.txt",
+            "cat ../a",
+            "ls",
+            "ls .",
+            "cp a b",
+            "cd sub && echo x > a.yml",
+            "cd . && cat < config",
+            "cd .. && cat < .ssh/config",
+            "cd .. && echo x > a",
+            "echo x > jenkinsfile",
+            "echo x > base.cedar",
+            "echo x > 1",
+            "echo x &> log",
+            "echo x >| a",
+            "echo x > authorized_keys",
+            "echo x > .bashrc",
+            "echo x > crontab",
+            "echo x > mem",
+            // Adicionales de Carbon §1.1–§1.2:
+            "echo x > ../git/config",
+            "echo x > ../workflows/ci.yml",
+            "echo x > ../passwd",
+            "echo x > ../crontab",
+            "echo x > workflows",
+            "echo x > hooks",
+            "cat < README.md",
+        ];
+
+        let cfg = crate::RiskConfig::parse(include_str!("../../../policies/risk.toml")).unwrap();
+        let cls = Classifier::new(cfg);
+        let mut mismatches = Vec::new();
+        for &cwd in CWDS {
+            for &cmd in CMDS {
+                let fast = cls.classify_command_in(cmd, Some(cwd));
+                let slow = crate::tools::with_fast_path_disabled(|| {
+                    cls.classify_command_in(cmd, Some(cwd))
+                });
+                if fast != slow {
+                    mismatches.push(format!(
+                        "cwd={cwd:?} cmd={cmd:?}: fast={fast:?} != slow={slow:?}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "divergencias entre camino rápido y camino lento ({}):\n{}",
+            mismatches.len(),
+            mismatches
+                .iter()
+                .take(20)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    /// P4: un acierto de `simple_cache` devuelve `(C, has_r3_floor)` sin recalcular y conserva
+    /// `has_r3_floor == true` cuando el comando tenía piso R3 por `argv`.
+    #[test]
+    fn p4_simple_cache_preserves_has_r3_floor() {
+        let mut ctx = rules::ClassifyCtx::new(64);
+        let words: Vec<String> = ["cat", "~/.ssh/id_rsa"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (c1, floor1) = rules::classify_command_ctx_with_floor(&words, &[], &mut ctx);
+        assert_eq!(c1.class, RiskClass::R3);
+        assert!(floor1, "primera llamada debe marcar has_r3_floor=true");
+        let (c2, floor2) = rules::classify_command_ctx_with_floor(&words, &[], &mut ctx);
+        assert_eq!(c2, c1);
+        assert!(
+            floor2,
+            "acierto de simple_cache debe conservar has_r3_floor=true"
+        );
+    }
 }
