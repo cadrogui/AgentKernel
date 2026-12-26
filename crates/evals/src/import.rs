@@ -8,7 +8,7 @@
 //! De la salida completa solo pasan al repositorio los contadores por modelo y los metadatos
 //! explícitos de la corrida: ni texto, ni rutas, ni prompts, ni ids de sesión o cuenta.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ak_drivers::{SandboxEnv, usage_from_stream};
@@ -26,6 +26,22 @@ use crate::raw::{
 /// `server/src/services/heartbeat/scheduling.ts:1419`, `run-state.ts:1105`,
 /// `packages/adapters/claude-local/src/server/execute.ts:263-271`.
 pub const PAPERCLIP_TIMER_WAKE_REASON: &str = "heartbeat_timer";
+
+/// Marcador en `--map` para una tarea real de Paperclip que no pertenece al set de casos
+/// (por ejemplo, sub-issues o tareas auxiliares creadas por los agentes): se importa con
+/// `case_id = None` y `actionable_work = true`.
+pub const OUT_OF_SET_TASK_MARKER: &str = "-";
+
+/// Motivos de despertar sin `PAPERCLIP_TASK_ID` que son claramente trabajo accionable fuera del
+/// set en Paperclip (`02addd8598d34401ba0189cb210de657222c7361`):
+/// - `approval_approved` y `approval_cancelled`: `server/src/routes/approvals.ts:228-252`,
+///   `:577-600` (aprobación sin issue asociado, `primaryIssueId == null`).
+/// - `approval_rejected`: `server/src/services/plugin-host-services.ts:2949-2964`.
+pub const PAPERCLIP_ACTIONABLE_NO_TASK_WAKE_REASONS: &[&str] = &[
+    "approval_approved",
+    "approval_rejected",
+    "approval_cancelled",
+];
 
 /// Metadatos que acompañan a un `stream-json` para construir un [`RunRecord`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +92,11 @@ impl CaptureSidecar {
 pub struct BatchImportSummary {
     pub total_captures: usize,
     pub imported: usize,
+    /// Cantidad de `paperclip_run_id` distintos que generaron más de una captura
+    /// (por ejemplo, cuando `claude_local` relanza la CLI tras fallar `--resume`).
+    pub multi_capture_runs: usize,
+    /// Capturas de trabajo real fuera del set (`-` en `--map` o motivo accionable sin tarea).
+    pub out_of_set: usize,
     pub truncated: usize,
     pub unclosed: usize,
     pub zero_usage: usize,
@@ -200,9 +221,10 @@ pub fn resolve_finished_at(stream_path: &Path, sidecar: &CaptureSidecar) -> Date
         .map_or(sidecar.started_at, |mtime| mtime.max(sidecar.started_at))
 }
 
-/// Carga un mapa `<paperclip_issue_id> <case_id>` (también acepta `=` o `->`; ignora líneas
-/// vacías y comentarios `#`). Falla con archivo y línea ante formato inválido o clave repetida.
-pub fn load_task_map(path: &Path) -> Result<BTreeMap<String, String>, EvalError> {
+/// Carga un mapa `<paperclip_issue_id> <case_id|->` (también acepta `=` o `->`; ignora líneas
+/// vacías y comentarios `#`). El valor `-` indica una tarea real fuera del set (`None`); falla
+/// con archivo y línea ante formato inválido o clave repetida.
+pub fn load_task_map(path: &Path) -> Result<BTreeMap<String, Option<String>>, EvalError> {
     let text = std::fs::read_to_string(path).map_err(|e| EvalError::io(path, &e))?;
     let mut map = BTreeMap::new();
     for (idx, raw) in text.lines().enumerate() {
@@ -224,7 +246,7 @@ pub fn load_task_map(path: &Path) -> Result<BTreeMap<String, String>, EvalError>
         };
         let Some((task_id, case_id)) = parsed else {
             return Err(EvalError::Invalid(format!(
-                "{}:{line_no}: línea de mapa inválida (esperado `<paperclip_issue_id> <case_id>`)",
+                "{}:{line_no}: línea de mapa inválida (esperado `<paperclip_issue_id> <case_id|->`)",
                 path.display()
             )));
         };
@@ -234,7 +256,12 @@ pub fn load_task_map(path: &Path) -> Result<BTreeMap<String, String>, EvalError>
                 path.display()
             )));
         }
-        if map.insert(task_id.to_owned(), case_id.to_owned()).is_some() {
+        let mapped = if case_id == OUT_OF_SET_TASK_MARKER {
+            None
+        } else {
+            Some(case_id.to_owned())
+        };
+        if map.insert(task_id.to_owned(), mapped).is_some() {
             return Err(EvalError::Invalid(format!(
                 "{}:{line_no}: paperclip_issue_id repetido en el mapa: {task_id:?}",
                 path.display()
@@ -245,16 +272,25 @@ pub fn load_task_map(path: &Path) -> Result<BTreeMap<String, String>, EvalError>
 }
 
 /// Importa un directorio completo de capturas (`<base>.jsonl` + `<base>.meta.json`) usando el
-/// mapa `<paperclip_issue_id> → <case_id>` y la regla comprobada en Paperclip para decidir
+/// mapa `<paperclip_issue_id> → <case_id|->` y la regla comprobada en Paperclip para decidir
 /// `actionable_work`:
-/// - con `paperclip_task_id` presente: debe existir en `task_map` → `actionable_work = true`;
+/// - con `paperclip_task_id` presente: debe existir en `task_map` (`case_id` del set o `-` para
+///   trabajo real fuera del set) → `actionable_work = true`;
 /// - sin `paperclip_task_id` y `paperclip_wake_reason == "heartbeat_timer"`: despertar por timer
 ///   sin tarea (`scheduling.ts:1419`, `run-state.ts:1105`) → `case_id = None`,
 ///   `actionable_work = false`;
+/// - sin `paperclip_task_id` y `paperclip_wake_reason` en
+///   [`PAPERCLIP_ACTIONABLE_NO_TASK_WAKE_REASONS`] (`approvals.ts:228-252`, `:577-600`;
+///   `plugin-host-services.ts:2949-2964`): trabajo accionable fuera del set → `case_id = None`,
+///   `actionable_work = true`;
 /// - cualquier otro caso sin `paperclip_task_id`: no se supone, se lista en `undecidable`.
+///
+/// El `id` del registro es el nombre único de la captura (el archivo sin `.jsonl`), no
+/// `paperclip_run_id`, porque `claude_local` puede relanzar la CLI más de una vez dentro de una
+/// misma corrida (`packages/adapters/claude-local/src/server/execute.ts:951`).
 pub fn import_captures_dir(
     captures_dir: &Path,
-    task_map: &BTreeMap<String, String>,
+    task_map: &BTreeMap<String, Option<String>>,
     default_role: Option<&str>,
 ) -> Result<BatchImportOutcome, EvalError> {
     let entries = std::fs::read_dir(captures_dir).map_err(|e| EvalError::io(captures_dir, &e))?;
@@ -273,6 +309,7 @@ pub fn import_captures_dir(
         ..Default::default()
     };
     let mut records = Vec::new();
+    let mut pc_run_counts: BTreeMap<String, usize> = BTreeMap::new();
 
     for stream_path in streams {
         let file_name = stream_path
@@ -309,39 +346,69 @@ pub fn import_captures_dir(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let (case_id, actionable_work) = if let Some(tid) = task_id {
-            if let Some(cid) = task_map.get(tid) {
-                (Some(cid.clone()), true)
-            } else {
-                summary.unmapped.push((file_name, tid.to_owned()));
-                continue;
+        let (case_id, actionable_work, is_out_of_set) = if let Some(tid) = task_id {
+            match task_map.get(tid) {
+                Some(Some(cid)) => (Some(cid.clone()), true, false),
+                Some(None) => (None, true, true),
+                None => {
+                    summary.unmapped.push((file_name, tid.to_owned()));
+                    continue;
+                }
             }
-        } else if sidecar.paperclip_wake_reason.as_deref() == Some(PAPERCLIP_TIMER_WAKE_REASON) {
-            (None, false)
         } else {
-            let reason = match sidecar.paperclip_wake_reason.as_deref() {
-                Some(r) => format!(
-                    "sin `paperclip_task_id` y `paperclip_wake_reason = {r:?}` (no es `{PAPERCLIP_TIMER_WAKE_REASON}`)"
-                ),
-                None => "sin `paperclip_task_id` ni `paperclip_wake_reason`".to_owned(),
-            };
-            summary.undecidable.push((file_name, reason));
-            continue;
+            let wake_reason = sidecar
+                .paperclip_wake_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match wake_reason {
+                Some(PAPERCLIP_TIMER_WAKE_REASON) => (None, false, false),
+                Some(r) if PAPERCLIP_ACTIONABLE_NO_TASK_WAKE_REASONS.contains(&r) => {
+                    (None, true, true)
+                }
+                Some(r) => {
+                    summary.undecidable.push((
+                        file_name,
+                        format!(
+                            "sin `paperclip_task_id` y `paperclip_wake_reason = {r:?}` (no clasificado automáticamente)"
+                        ),
+                    ));
+                    continue;
+                }
+                None => {
+                    summary.undecidable.push((
+                        file_name,
+                        "sin `paperclip_task_id` ni `paperclip_wake_reason`".to_owned(),
+                    ));
+                    continue;
+                }
+            }
         };
 
-        let run_id = sidecar
+        // El id del registro es el de la captura (único por archivo), nunca `paperclip_run_id`.
+        let capture_id = if stem.is_empty() {
+            file_name.clone()
+        } else {
+            stem.clone()
+        };
+        if let Some(pc_run) = sidecar
             .paperclip_run_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map_or_else(|| stem.clone(), ToOwned::to_owned);
+        {
+            *pc_run_counts.entry(pc_run.to_owned()).or_default() += 1;
+        }
+        if is_out_of_set {
+            summary.out_of_set += 1;
+        }
         let unclosed = !sidecar.is_closed();
         if unclosed {
             summary.unclosed += 1;
         }
         let finished_at = resolve_finished_at(&stream_path, &sidecar);
         let meta = ImportRunMeta {
-            id: run_id,
+            id: capture_id,
             role: role.to_owned(),
             case_id,
             started_at: sidecar.started_at,
@@ -362,13 +429,16 @@ pub fn import_captures_dir(
         summary.imported += 1;
     }
 
+    summary.multi_capture_runs = pc_run_counts.values().filter(|&&count| count > 1).count();
     records.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(BatchImportOutcome { records, summary })
 }
 
 /// Escribe o fusiona `new_runs` en `out_path` de forma **idempotente** y determinista:
-/// conserva `header` y `case_outcome` existentes, reemplaza corridas con el mismo `id` sin
-/// duplicar líneas, y ordena las salidas canónicamente.
+/// conserva `header` y `case_outcome` existentes, admite reimportar un registro con el mismo `id`
+/// **solo si su contenido es idéntico** (si el contenido difiere, falla sin sobrescribir), y
+/// verifica al final que el archivo escrito contiene tantos registros nuevos o ya presentes como
+/// elementos de `new_runs`.
 pub fn merge_runs_into_jsonl(out_path: &Path, new_runs: &[RunRecord]) -> Result<(), EvalError> {
     let mut headers: Vec<HeaderRecord> = Vec::new();
     let mut runs_by_id: BTreeMap<String, RunRecord> = BTreeMap::new();
@@ -381,7 +451,18 @@ pub fn merge_runs_into_jsonl(out_path: &Path, new_runs: &[RunRecord]) -> Result<
             match item.record {
                 RawRecord::Header(h) => headers.push(h),
                 RawRecord::Run(r) => {
-                    runs_by_id.insert(r.id.clone(), r);
+                    if let Some(prev) = runs_by_id.get(&r.id) {
+                        if prev != &r {
+                            return Err(EvalError::Invalid(format!(
+                                "{}:{}: id de corrida repetido con contenido distinto: {:?}",
+                                out_path.display(),
+                                item.loc.line,
+                                r.id
+                            )));
+                        }
+                    } else {
+                        runs_by_id.insert(r.id.clone(), r);
+                    }
                 }
                 RawRecord::CaseOutcome(o) => {
                     outcomes_by_key.insert((o.case_id.clone(), o.repetition), o);
@@ -390,8 +471,44 @@ pub fn merge_runs_into_jsonl(out_path: &Path, new_runs: &[RunRecord]) -> Result<
         }
     }
 
+    let existing_before = runs_by_id.len();
+    let mut seen_in_batch: BTreeSet<&str> = BTreeSet::new();
+    let mut added_new: usize = 0;
+    let mut already_present: usize = 0;
+
     for run in new_runs {
-        runs_by_id.insert(run.id.clone(), run.clone());
+        if !seen_in_batch.insert(run.id.as_str()) {
+            return Err(EvalError::Invalid(format!(
+                "id de corrida duplicado en el lote de importación: {:?} (dos capturas no pueden compartir id)",
+                run.id
+            )));
+        }
+        if let Some(existing) = runs_by_id.get(&run.id) {
+            if existing != run {
+                return Err(EvalError::Invalid(format!(
+                    "conflicto al fusionar {}: el id {:?} ya existe con contenido distinto (no se sobrescribe en silencio)",
+                    out_path.display(),
+                    run.id
+                )));
+            }
+            already_present += 1;
+        } else {
+            runs_by_id.insert(run.id.clone(), run.clone());
+            added_new += 1;
+        }
+    }
+
+    if added_new + already_present != new_runs.len()
+        || runs_by_id.len() != existing_before + added_new
+    {
+        return Err(EvalError::Invalid(format!(
+            "inconsistencia al fusionar {}: se esperaban {} registros (nuevos={}, ya_presentes={}) pero quedaron {}",
+            out_path.display(),
+            new_runs.len(),
+            added_new,
+            already_present,
+            runs_by_id.len()
+        )));
     }
 
     let mut out = String::new();
@@ -401,11 +518,20 @@ pub fn merge_runs_into_jsonl(out_path: &Path, new_runs: &[RunRecord]) -> Result<
         out.push_str(&line);
         out.push('\n');
     }
+    let mut written_runs: usize = 0;
     for r in runs_by_id.into_values() {
         let line = serde_json::to_string(&RawRecord::Run(r))
             .map_err(|e| EvalError::Invalid(format!("error al serializar corrida: {e}")))?;
         out.push_str(&line);
         out.push('\n');
+        written_runs += 1;
+    }
+    if written_runs != existing_before + added_new {
+        return Err(EvalError::Invalid(format!(
+            "inconsistencia al serializar {}: se escribieron {written_runs} corridas en lugar de {}",
+            out_path.display(),
+            existing_before + added_new
+        )));
     }
     for o in outcomes_by_key.into_values() {
         let line = serde_json::to_string(&RawRecord::CaseOutcome(o))

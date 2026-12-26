@@ -107,34 +107,41 @@ Paperclip no integra RTK de serie (sin referencias en `02addd8598d34401ba0189cb2
    ```
 2. Prepará la copia local de Limceron en la VM/contenedor en el commit base `ca602961292549402d940f2670f2080518f8adee` y quitá el remoto (`git remote remove origin`).
 3. Creá en Paperclip un issue por cada `<id>.toml` (los 30 casos, sin `_set.toml`), usando `title` y `body` del TOML. No incluyas `verify_cmd` en el enunciado que ve el agente. **Sin verificar**: el formato exacto del endpoint HTTP de creación de issues en la versión de Paperclip que instales (ver `docs/reference/paperclip.md` para `Authorization: Bearer $PAPERCLIP_API_KEY`).
-4. Guardá el mapa de IDs fuera del repo (p. ej. `/var/tmp/ak-baseline-captures/task-map.txt`), con una línea `<paperclip_issue_id> <case_id>` por caso:
+4. Guardá el mapa de IDs fuera del repo (p. ej. `/var/tmp/ak-baseline-captures/task-map.txt`), con una línea `<paperclip_issue_id> <case_id>` por caso. Si los agentes crean sub-issues o tareas propias fuera del set, anotá `<paperclip_issue_id> -` para marcarlas como trabajo real fuera del set:
    ```text
-   # mapa <paperclip_issue_id> <case_id>
+   # mapa <paperclip_issue_id> <case_id|->
    pc-issue-001 tb-001-build-gcc14
    pc-issue-002 tb-002-test-stage0-dep
+   pc-subissue-9 -
    ```
 
 ## 6. Cómo importar todas las capturas (sin hacerlo a mano)
 
-Durante la semana, `scripts/paperclip-claude-capture.sh` escribe en `$AK_BASELINE_CAPTURE_DIR` un par `<marca>-<run_id>-<pid>.jsonl` y `.meta.json` por cada corrida `stream-json` (las sondas `--version`, `--help` y `login` pasan directo sin generar archivos).
+Durante la semana, `scripts/paperclip-claude-capture.sh` escribe en `$AK_BASELINE_CAPTURE_DIR` un par `<marca>-<run_id>-<pid>.jsonl` y `.meta.json` por cada invocación `stream-json` (las sondas `--version`, `--help` y `login` pasan directo sin generar archivos). El `id` de cada registro en el crudo es el nombre único de la captura (sin `.jsonl`), no `paperclip_run_id`, porque `claude_local` puede relanzar la CLI dentro de una misma corrida tras fallar `--resume` (`packages/adapters/claude-local/src/server/execute.ts:951`).
 
 1. Creá el archivo NDJSON de datos crudos (p. ej. `evals/baseline/raw/paperclip.jsonl`, **solo cuando tengas la corrida real**) con la cabecera (`kind = "header"`, `schema = 1`):
    ```json
    {"kind":"header","schema":1,"tool":"paperclip","tool_version":"<versión o commit>","started_at":"<UTC inicio>","finished_at":"<UTC fin>","set_name":"limceron-auditoria","set_sha256":"<sha256 del paso 5>","flags":{"engine":"cli","maxDailyRuns":"<N>","maxTurnsPerRun":"30","model":"claude-sonnet-5-5","rtk":"1.0.1","skipTimerWhenNoActionableWork":"true","workspaceStrategy":"git_worktree"},"machine":"<SO, arch, RAM sin datos personales>"}
    ```
-2. Importá el directorio completo de una vez (operación **idempotente**: reimportar produce exactamente el mismo archivo, sin duplicar líneas):
+2. Importá el directorio completo de una vez (operación **idempotente**: reimportar las mismas capturas produce exactamente el mismo archivo, sin duplicar líneas; si un `id` ya existe con distinto contenido, la fusión **falla** en lugar de sobrescribir en silencio):
    ```bash
    cargo run -p ak-evals -- baseline import \
      --captures /var/tmp/ak-baseline-captures/raw-streams \
      --map /var/tmp/ak-baseline-captures/task-map.txt \
      --out evals/baseline/raw/paperclip.jsonl
    ```
-   - **Regla de `actionable_work`** (comprobada en Paperclip `packages/adapters/claude-local/src/server/execute.ts:263-271`, `server/src/services/heartbeat/scheduling.ts:1419` y `run-state.ts:1105`):
-     - si `.meta.json` trae `paperclip_task_id`, se busca en `--map` → `case_id = Some(...)` y `actionable_work = true`; si el ID no está en el mapa, la importación **falla** listándolo;
-     - si no trae `paperclip_task_id` y `paperclip_wake_reason == "heartbeat_timer"`, es un despertar por timer sin tarea → `case_id = None` y `actionable_work = false`;
-     - cualquier otra captura sin `paperclip_task_id`, sin `.meta.json` o sin `role` se lista y **hace fallar la importación** (nunca se supone).
-   - Al terminar imprime el resumen: `capturas`, `importadas`, `truncadas`, `sin_cierre`, `sin_uso`, `sin_mapa`, `sin_meta`, `indecidibles`.
-   - Para casos excepcionales (un archivo puntual que quedó indecidible), existe el modo de archivo único con `--actionable true|false` **obligatorio**:
+   - **Regla de `actionable_work` y motivos sin tarea** (comprobados en Paperclip `02addd8598d34401ba0189cb210de657222c7361`, `packages/adapters/claude-local/src/server/execute.ts:263-271`):
+     - con `paperclip_task_id` presente en `.meta.json`: se busca en `--map`:
+       - `<case_id>` → `case_id = Some(...)`, `actionable_work = true`;
+       - `-` → trabajo real fuera del set (`case_id = None`, `actionable_work = true`, suma al rol y a `[total]` y se informa separado de los despertares ociosos en `baseline.md`);
+       - ausente del mapa → la importación **falla** listándolo.
+     - sin `paperclip_task_id`:
+       - `heartbeat_timer` (`server/src/services/heartbeat/scheduling.ts:1418-1423`, `run-state.ts:1105`): despertar periódico por timer sin tarea → **ocioso** (`case_id = None`, `actionable_work = false`).
+       - `approval_approved`, `approval_rejected`, `approval_cancelled` (`server/src/routes/approvals.ts:228-252`, `:577-600`; `server/src/services/plugin-host-services.ts:2949-2964`): decisión sobre una aprobación sin issue asociado (`primaryIssueId == null`) → **trabajo fuera del set** (`case_id = None`, `actionable_work = true`).
+       - `manual` / `null` (invocación manual vía `/agents/:id/wakeup` o `/agents/:id/heartbeat/invoke`, `server/src/routes/agents.ts:7283-7319`, `:7529-7548`), `onboarding_chat_greeting` (`server/src/services/heartbeat/queue.ts:3977`), y motivos libres de plugins (`plugin_invoke` / `plugin_session`, `server/src/services/plugin-host-services.ts:3084-3099`, `:3569-3586`): **ambiguos**, siguen fallando como `indecidibles` para que decidas explícitamente con el modo de archivo único.
+     - cualquier captura sin `.meta.json` o sin `role` también **hace fallar la importación**.
+   - Al terminar imprime el resumen: `capturas`, `importadas`, `corridas_multicaptura`, `fuera_del_set`, `truncadas`, `sin_cierre`, `sin_uso`, `sin_mapa`, `sin_meta`, `indecidibles`.
+   - Para casos excepcionales (un archivo puntual que quedó indecidible), existe el modo de archivo único con `--actionable true|false` **obligatorio** (también rechaza sobrescribir un `id` existente con distinto contenido):
      ```bash
      cargo run -p ak-evals -- baseline import <archivo>.jsonl \
        --sidecar <archivo>.meta.json --id <run-id> --role dev \

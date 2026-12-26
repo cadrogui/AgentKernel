@@ -66,6 +66,8 @@ pub struct ComputedBaseline {
     pub total_tokens: Tokens,
     pub no_case_runs: u64,
     pub no_case_weighted: u64,
+    pub out_of_set_runs: u64,
+    pub out_of_set_weighted: u64,
     pub unsplit_cache_write_runs: u64,
     pub unsplit_cache_write_tokens: u64,
     pub zero_usage_runs: u64,
@@ -222,6 +224,8 @@ pub fn compute_baseline(
     let mut total_idle_weighted = 0u64;
     let mut no_case_runs = 0u64;
     let mut no_case_weighted = 0u64;
+    let mut out_of_set_runs = 0u64;
+    let mut out_of_set_weighted = 0u64;
     let mut unsplit_cache_write_runs = 0u64;
     let mut unsplit_cache_write_tokens = 0u64;
     let mut zero_usage_runs = 0u64;
@@ -250,6 +254,10 @@ pub fn compute_baseline(
         if run.case_id.is_none() {
             no_case_runs += 1;
             no_case_weighted = no_case_weighted.saturating_add(run_tokens.weighted);
+            if run.actionable_work {
+                out_of_set_runs += 1;
+                out_of_set_weighted = out_of_set_weighted.saturating_add(run_tokens.weighted);
+            }
         }
         let acc = runs_by_role.entry(run.role.clone()).or_default();
         acc.runs += 1;
@@ -417,6 +425,8 @@ pub fn compute_baseline(
         total_tokens,
         no_case_runs,
         no_case_weighted,
+        out_of_set_runs,
+        out_of_set_weighted,
         unsplit_cache_write_runs,
         unsplit_cache_write_tokens,
         zero_usage_runs,
@@ -518,7 +528,7 @@ pub fn render_markdown(computed: &ComputedBaseline) -> String {
              | Corridas totales | {} |\n\
              | Tokens ponderados totales | {} |\n\
              | **Tokens ponderados por issue entregado** | **{}** |\n\
-             | Corridas sin caso (`case_id` ausente) | {} ({} tokens ponderados) |\n\
+             | Trabajo fuera del set (`case_id` ausente, `actionable_work = true`) | {} ({} tokens ponderados) |\n\
              | Despertares ociosos (`actionable_work = false`) | {} ({} tokens ponderados) |",
             t.cases,
             t.delivered,
@@ -526,8 +536,8 @@ pub fn render_markdown(computed: &ComputedBaseline) -> String {
             computed.total_runs,
             t.total_weighted,
             t.weighted_per_delivered,
-            computed.no_case_runs,
-            computed.no_case_weighted,
+            computed.out_of_set_runs,
+            computed.out_of_set_weighted,
             t.idle_wakes,
             t.idle_weighted
         );

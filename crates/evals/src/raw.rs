@@ -44,15 +44,6 @@ pub struct ModelTokenUsage {
 }
 
 impl ModelTokenUsage {
-    /// Suma todos los contadores comprobando desborde.
-    pub fn checked_total_raw(&self) -> Option<u64> {
-        self.input
-            .checked_add(self.cache_write_5m)?
-            .checked_add(self.cache_write_1h)?
-            .checked_add(self.cache_read)?
-            .checked_add(self.output)
-    }
-
     /// `true` si alguno de los cinco contadores supera [`MAX_TOKENS_PER_COUNTER`].
     pub fn exceeds_counter_cap(&self) -> bool {
         [
@@ -366,7 +357,7 @@ pub fn validate_raw(
             )));
         }
         for (model, u) in &run.usage_by_model {
-            let _price = prices.table.model(model).map_err(|_| {
+            prices.table.model(model).map_err(|_| {
                 loc.format_err(format!(
                     "modelo {:?} ausente de la tabla congelada ({})",
                     model,
@@ -379,7 +370,7 @@ pub fn validate_raw(
                     model, u.cache_write_unsplit_tokens, u.cache_write_5m
                 )));
             }
-            if u.exceeds_counter_cap() || u.checked_total_raw().is_none() {
+            if u.exceeds_counter_cap() {
                 return Err(loc.format_err(format!(
                     "desborde de tokens en corrida {:?}, modelo {:?} (tope por contador: {MAX_TOKENS_PER_COUNTER})",
                     run.id, model

@@ -23,7 +23,7 @@ use ak_evals::baseline_calc::{
 };
 use ak_evals::import::{
     ImportRunMeta, import_captures_dir, import_stream_file, import_stream_json, load_sidecar,
-    load_task_map,
+    load_task_map, merge_runs_into_jsonl,
 };
 use ak_evals::raw::{
     ModelTokenUsage, RawRecord, RawRunOutcome, load_raw_records, parse_jsonl_str, validate_raw,
@@ -989,12 +989,12 @@ fn batch_import_directory_is_idempotent_and_rejects_ambiguous_captures() {
             _ => None,
         })
         .collect();
-    assert!(by_id["pc-1"].actionable_work);
-    assert_eq!(by_id["pc-1"].case_id.as_deref(), Some("readme-titulo"));
-    assert!(!by_id["pc-2"].actionable_work);
-    assert_eq!(by_id["pc-2"].case_id, None);
-    assert_eq!(by_id["pc-3"].outcome, RawRunOutcome::Truncated);
-    assert!(by_id["pc-4"].usage_by_model.is_empty());
+    assert!(by_id["01-task"].actionable_work);
+    assert_eq!(by_id["01-task"].case_id.as_deref(), Some("readme-titulo"));
+    assert!(!by_id["02-timer"].actionable_work);
+    assert_eq!(by_id["02-timer"].case_id, None);
+    assert_eq!(by_id["03-killed"].outcome, RawRunOutcome::Truncated);
+    assert!(by_id["04-empty"].usage_by_model.is_empty());
 
     // Errores que NUNCA se suponen: sin mapa, sin .meta.json, indecidible.
     let bad_dir = tmp.path().join("bad-captures");
@@ -1121,7 +1121,7 @@ fn wrapper_preserves_child_umask_and_survives_sigkill_as_truncated() {
     assert_eq!(sidecar.paperclip_run_id.as_deref(), Some("pc-sigkill-1"));
 
     let mut task_map = BTreeMap::new();
-    task_map.insert("issue-kill".to_owned(), "readme-titulo".to_owned());
+    task_map.insert("issue-kill".to_owned(), Some("readme-titulo".to_owned()));
     let imported = import_captures_dir(&kill_dir, &task_map, None).unwrap();
     assert!(!imported.summary.has_errors());
     assert_eq!(imported.summary.unclosed, 1);
@@ -1395,4 +1395,303 @@ fn full_guide_rehearsal_with_fake_claude_end_to_end() {
     let md = std::fs::read_to_string(&out_md).unwrap();
     assert!(md.contains(&set.sha256));
     assert!(md.contains("no se registró uso de tokens"), "{md}");
+}
+
+fn synthetic_stream_line(msg_id: &str, input: u64, output: u64) -> String {
+    format!(
+        r#"{{"type":"assistant","message":{{"id":"{msg_id}","model":"claude-sonnet-5-5","usage":{{"input_tokens":{input},"output_tokens":{output}}}}}}}
+{{"type":"result","subtype":"success","is_error":false,"modelUsage":{{"claude-sonnet-5-5":{{"inputTokens":{input},"outputTokens":{output}}}}}}}
+"#
+    )
+}
+
+#[test]
+fn q1_same_paperclip_run_id_preserves_both_captures_and_rejects_conflict() {
+    let bin = env!("CARGO_BIN_EXE_ak-evals");
+    let set = synthetic_set();
+    let prices = frozen_prices();
+    let tmp = tempfile::tempdir().unwrap();
+    let cap_dir = tmp.path().join("captures");
+    std::fs::create_dir_all(&cap_dir).unwrap();
+
+    // Dos capturas con el mismo `paperclip_run_id` (caso real de `runAttempt(null)` tras fallar `--resume`).
+    let s1 = "20261226T080000Z-pc-retry-101";
+    let s2 = "20261226T080100Z-pc-retry-102";
+    std::fs::write(
+        cap_dir.join(format!("{s1}.jsonl")),
+        synthetic_stream_line("msg_a1", 1000, 200),
+    )
+    .unwrap();
+    std::fs::write(
+        cap_dir.join(format!("{s1}.meta.json")),
+        r#"{"started_at":"2026-12-26T08:00:00Z","finished_at":"2026-12-26T08:00:30Z","exit_code":1,"paperclip_run_id":"pc-retry","paperclip_task_id":"pc-issue-1","role":"dev"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        cap_dir.join(format!("{s2}.jsonl")),
+        synthetic_stream_line("msg_a2", 3000, 500),
+    )
+    .unwrap();
+    std::fs::write(
+        cap_dir.join(format!("{s2}.meta.json")),
+        r#"{"started_at":"2026-12-26T08:01:00Z","finished_at":"2026-12-26T08:01:45Z","exit_code":0,"paperclip_run_id":"pc-retry","paperclip_task_id":"pc-issue-1","role":"dev"}"#,
+    )
+    .unwrap();
+
+    let map_path = tmp.path().join("map.txt");
+    std::fs::write(&map_path, "pc-issue-1 readme-titulo\n").unwrap();
+    let task_map = load_task_map(&map_path).unwrap();
+
+    let imported = import_captures_dir(&cap_dir, &task_map, None).unwrap();
+    assert!(!imported.summary.has_errors());
+    assert_eq!(imported.summary.imported, 2);
+    assert_eq!(imported.summary.multi_capture_runs, 1);
+    assert_eq!(imported.records.len(), 2);
+    assert_eq!(imported.records[0].id, s1);
+    assert_eq!(imported.records[1].id, s2);
+
+    // Fusión a JSONL vía CLI (`baseline import --captures`) + idempotencia + conteo multicaptura.
+    let raw_path = tmp.path().join("raw.jsonl");
+    let header = format!(
+        r#"{{"kind":"header","schema":1,"tool":"paperclip","tool_version":"test","started_at":"2026-12-26T00:00:00Z","finished_at":"2026-12-26T23:59:59Z","set_name":"{}","set_sha256":"{}","flags":{{}},"machine":"test"}}"#,
+        set.meta.name, set.sha256
+    );
+    std::fs::write(&raw_path, format!("{header}\n")).unwrap();
+
+    let cli = Command::new(bin)
+        .args([
+            "baseline",
+            "import",
+            "--captures",
+            cap_dir.to_str().unwrap(),
+            "--map",
+            map_path.to_str().unwrap(),
+            "--out",
+            raw_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&cli.stdout);
+    assert!(stdout.contains("importadas=2"), "{stdout}");
+    assert!(stdout.contains("corridas_multicaptura=1"), "{stdout}");
+
+    // Reimportar lo mismo es idempotente.
+    let first_bytes = std::fs::read(&raw_path).unwrap();
+    merge_runs_into_jsonl(&raw_path, &imported.records).unwrap();
+    assert_eq!(std::fs::read(&raw_path).unwrap(), first_bytes);
+
+    // En el archivo crudo quedaron 2 corridas y al calcular se suman los tokens de ambas.
+    let mut raw_text = std::fs::read_to_string(&raw_path).unwrap();
+    for case in &set.cases {
+        raw_text.push_str(&format!(
+            r#"{{"kind":"case_outcome","schema":1,"case_id":"{}","repetition":1,"verify_exit_code":0,"verified_at":"2026-12-26T12:00:00Z"}}"#,
+            case.id
+        ));
+        raw_text.push('\n');
+    }
+    std::fs::write(&raw_path, &raw_text).unwrap();
+
+    let located = load_raw_records(&raw_path).unwrap();
+    let dataset = validate_raw(&located, &set, &prices).unwrap();
+    assert_eq!(dataset.runs.len(), 2);
+    let computed = compute_baseline(&dataset, &set, &prices, DEFAULT_SOURCE_DOC).unwrap();
+    assert_eq!(computed.total_runs, 2);
+    assert_eq!(computed.total_tokens.input, 4000);
+    assert_eq!(computed.total_tokens.output, 700);
+    // claude-sonnet-5-5: r_out = 5x -> 4000 + 5 * 700 = 7500.
+    assert_eq!(computed.total_tokens.weighted, 7500);
+
+    // Conflicto en `merge_runs_into_jsonl`: mismo `id` con distinto contenido -> error sin sobrescribir.
+    let before_conflict = std::fs::read(&raw_path).unwrap();
+    let mut modified = imported.records[0].clone();
+    modified.actionable_work = false;
+    let err = merge_runs_into_jsonl(&raw_path, &[modified]).unwrap_err();
+    assert!(err.to_string().contains("contenido distinto"), "{err}");
+    assert_eq!(std::fs::read(&raw_path).unwrap(), before_conflict);
+
+    // Conflicto en modo archivo único vía CLI: mismo `id` con distinto contenido -> falla.
+    let single_err = Command::new(bin)
+        .args([
+            "baseline",
+            "import",
+            cap_dir.join(format!("{s2}.jsonl")).to_str().unwrap(),
+            "--sidecar",
+            cap_dir.join(format!("{s2}.meta.json")).to_str().unwrap(),
+            "--id",
+            s1,
+            "--role",
+            "dev",
+            "--case-id",
+            "readme-titulo",
+            "--actionable",
+            "true",
+            "--out",
+            raw_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!single_err.status.success());
+    assert_eq!(std::fs::read(&raw_path).unwrap(), before_conflict);
+}
+
+#[test]
+fn q2_out_of_set_marker_and_no_task_wake_reasons() {
+    let set = synthetic_set();
+    let prices = frozen_prices();
+    let tmp = tempfile::tempdir().unwrap();
+    let cap_dir = tmp.path().join("captures");
+    std::fs::create_dir_all(&cap_dir).unwrap();
+
+    // 1. Caso del set.
+    std::fs::write(
+        cap_dir.join("c1-set.jsonl"),
+        synthetic_stream_line("m1", 1000, 100),
+    )
+    .unwrap();
+    std::fs::write(
+        cap_dir.join("c1-set.meta.json"),
+        r#"{"started_at":"2026-12-26T08:00:00Z","finished_at":"2026-12-26T08:01:00Z","exit_code":0,"paperclip_run_id":"r1","paperclip_task_id":"pc-1","role":"dev"}"#,
+    )
+    .unwrap();
+
+    // 2. Sub-issue / tarea real fuera del set (`-` en el mapa).
+    std::fs::write(
+        cap_dir.join("c2-subissue.jsonl"),
+        synthetic_stream_line("m2", 2000, 200),
+    )
+    .unwrap();
+    std::fs::write(
+        cap_dir.join("c2-subissue.meta.json"),
+        r#"{"started_at":"2026-12-26T08:02:00Z","finished_at":"2026-12-26T08:03:00Z","exit_code":0,"paperclip_run_id":"r2","paperclip_task_id":"pc-sub-99","role":"dev"}"#,
+    )
+    .unwrap();
+
+    // 3. Despertar sin tarea por aprobación (`approval_approved` -> trabajo fuera del set).
+    std::fs::write(
+        cap_dir.join("c3-approval.jsonl"),
+        synthetic_stream_line("m3", 500, 100),
+    )
+    .unwrap();
+    std::fs::write(
+        cap_dir.join("c3-approval.meta.json"),
+        r#"{"started_at":"2026-12-26T08:04:00Z","finished_at":"2026-12-26T08:05:00Z","exit_code":0,"paperclip_run_id":"r3","paperclip_wake_reason":"approval_approved","role":"dev"}"#,
+    )
+    .unwrap();
+
+    // 4. Despertar ocioso por timer (`heartbeat_timer`).
+    std::fs::write(
+        cap_dir.join("c4-idle.jsonl"),
+        synthetic_stream_line("m4", 400, 20),
+    )
+    .unwrap();
+    std::fs::write(
+        cap_dir.join("c4-idle.meta.json"),
+        r#"{"started_at":"2026-12-26T08:06:00Z","finished_at":"2026-12-26T08:07:00Z","exit_code":0,"paperclip_run_id":"r4","paperclip_wake_reason":"heartbeat_timer","role":"dev"}"#,
+    )
+    .unwrap();
+
+    let map_path = tmp.path().join("map.txt");
+    std::fs::write(&map_path, "pc-1 readme-titulo\npc-sub-99 -\n").unwrap();
+    let task_map = load_task_map(&map_path).unwrap();
+    assert_eq!(
+        task_map.get("pc-1"),
+        Some(&Some("readme-titulo".to_owned()))
+    );
+    assert_eq!(task_map.get("pc-sub-99"), Some(&None));
+
+    let imported = import_captures_dir(&cap_dir, &task_map, None).unwrap();
+    assert!(!imported.summary.has_errors());
+    assert_eq!(imported.summary.imported, 4);
+    assert_eq!(imported.summary.out_of_set, 2);
+
+    let by_id: BTreeMap<_, _> = imported
+        .records
+        .iter()
+        .map(|r| (r.id.as_str(), r))
+        .collect();
+    assert_eq!(by_id["c2-subissue"].case_id, None);
+    assert!(by_id["c2-subissue"].actionable_work);
+    assert_eq!(by_id["c3-approval"].case_id, None);
+    assert!(by_id["c3-approval"].actionable_work);
+    assert_eq!(by_id["c4-idle"].case_id, None);
+    assert!(!by_id["c4-idle"].actionable_work);
+
+    // Cálculo: el trabajo fuera del set suma al rol y a `[total]` y se muestra separado de ociosos.
+    let raw_path = tmp.path().join("raw.jsonl");
+    let header = format!(
+        r#"{{"kind":"header","schema":1,"tool":"paperclip","tool_version":"test","started_at":"2026-12-26T00:00:00Z","finished_at":"2026-12-26T23:59:59Z","set_name":"{}","set_sha256":"{}","flags":{{}},"machine":"test"}}"#,
+        set.meta.name, set.sha256
+    );
+    std::fs::write(&raw_path, format!("{header}\n")).unwrap();
+    merge_runs_into_jsonl(&raw_path, &imported.records).unwrap();
+    let mut raw_text = std::fs::read_to_string(&raw_path).unwrap();
+    for case in &set.cases {
+        raw_text.push_str(&format!(
+            r#"{{"kind":"case_outcome","schema":1,"case_id":"{}","repetition":1,"verify_exit_code":0,"verified_at":"2026-12-26T12:00:00Z"}}"#,
+            case.id
+        ));
+        raw_text.push('\n');
+    }
+    std::fs::write(&raw_path, &raw_text).unwrap();
+
+    let located = load_raw_records(&raw_path).unwrap();
+    let dataset = validate_raw(&located, &set, &prices).unwrap();
+    let computed = compute_baseline(&dataset, &set, &prices, DEFAULT_SOURCE_DOC).unwrap();
+
+    // c1: 1000 + 5*100 = 1500
+    // c2 (fuera del set): 2000 + 5*200 = 3000
+    // c3 (fuera del set): 500 + 5*100 = 1000  -> out_of_set = 2 corridas, 4000 ponderados
+    // c4 (ocioso): 400 + 5*20 = 500           -> idle = 1 corrida, 500 ponderados
+    // total: 6000 ponderados (4 casos entregados -> 1500/issue)
+    assert_eq!(computed.out_of_set_runs, 2);
+    assert_eq!(computed.out_of_set_weighted, 4000);
+    let total = computed.baseline.total.as_ref().unwrap();
+    assert_eq!(total.idle_wakes, 1);
+    assert_eq!(total.idle_weighted, 500);
+    assert_eq!(total.total_weighted, 6000);
+    assert_eq!(computed.roles[0].tokens.weighted, 6000);
+
+    let md = render_markdown(&computed);
+    assert!(
+        md.contains("Trabajo fuera del set (`case_id` ausente, `actionable_work = true`) | 2 (4000 tokens ponderados)"),
+        "{md}"
+    );
+    assert!(
+        md.contains("Despertares ociosos (`actionable_work = false`) | 1 (500 tokens ponderados)"),
+        "{md}"
+    );
+
+    // Un `paperclip_task_id` ausente del mapa sigue fallando, y un motivo ambiguo (`manual`) sigue fallando.
+    std::fs::write(
+        cap_dir.join("c5-unmapped.jsonl"),
+        synthetic_stream_line("m5", 100, 10),
+    )
+    .unwrap();
+    std::fs::write(
+        cap_dir.join("c5-unmapped.meta.json"),
+        r#"{"started_at":"2026-12-26T08:08:00Z","finished_at":"2026-12-26T08:09:00Z","exit_code":0,"paperclip_run_id":"r5","paperclip_task_id":"pc-desconocido","role":"dev"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        cap_dir.join("c6-manual.jsonl"),
+        synthetic_stream_line("m6", 100, 10),
+    )
+    .unwrap();
+    std::fs::write(
+        cap_dir.join("c6-manual.meta.json"),
+        r#"{"started_at":"2026-12-26T08:10:00Z","finished_at":"2026-12-26T08:11:00Z","exit_code":0,"paperclip_run_id":"r6","paperclip_wake_reason":"manual","role":"dev"}"#,
+    )
+    .unwrap();
+
+    let bad = import_captures_dir(&cap_dir, &task_map, None).unwrap();
+    assert!(bad.summary.has_errors());
+    assert_eq!(bad.summary.unmapped.len(), 1);
+    assert_eq!(bad.summary.unmapped[0].1, "pc-desconocido");
+    assert_eq!(bad.summary.undecidable.len(), 1);
+    assert!(bad.summary.undecidable[0].1.contains("manual"));
 }

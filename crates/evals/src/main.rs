@@ -345,9 +345,11 @@ fn run_baseline_import_dir(args: ImportDirArgs) -> Result<ExitCode, Box<dyn Erro
     let outcome = import_captures_dir(&args.captures, &task_map, args.default_role.as_deref())?;
     let s = &outcome.summary;
     println!(
-        "ak-evals: capturas={} importadas={} truncadas={} sin_cierre={} sin_uso={} sin_mapa={} sin_meta={} indecidibles={}",
+        "ak-evals: capturas={} importadas={} corridas_multicaptura={} fuera_del_set={} truncadas={} sin_cierre={} sin_uso={} sin_mapa={} sin_meta={} indecidibles={}",
         s.total_captures,
         s.imported,
+        s.multi_capture_runs,
+        s.out_of_set,
         s.truncated,
         s.unclosed,
         s.zero_usage,
@@ -366,6 +368,14 @@ fn run_baseline_import_dir(args: ImportDirArgs) -> Result<ExitCode, Box<dyn Erro
             eprintln!("ak-evals: indecidible: {file} ({reason})");
         }
         return Ok(ExitCode::FAILURE);
+    }
+    if outcome.records.len() != s.imported {
+        return Err(format!(
+            "inconsistencia interna: se importaron {} capturas pero se generaron {} registros",
+            s.imported,
+            outcome.records.len()
+        )
+        .into());
     }
     merge_runs_into_jsonl(&args.out, &outcome.records)?;
     println!("ak-evals: escrito {}", args.out.display());
