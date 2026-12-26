@@ -20,11 +20,17 @@ use crate::runner::FrozenPrices;
 /// Versión del esquema de los registros crudos.
 pub const RAW_SCHEMA_VERSION: u32 = 1;
 
+/// Tope por contador individual que hace imposible el desborde al ponderar con `ak_ledger::price`
+/// (10^12 tokens por contador en una corrida/modelo).
+pub const MAX_TOKENS_PER_COUNTER: u64 = 1_000_000_000_000;
+
 /// Desglose de tokens por modelo de una corrida.
 ///
-/// Si la fuente no separó la escritura de cache de 5 min y la de 1 h, `cache_write_ttl_split`
-/// debe ser `false` y `cache_write_1h` debe ser `0`: el total se asigna a `cache_write_5m` y el
-/// cálculo lo deja explícito en las limitaciones de `baseline.md`.
+/// Emite exactamente los cinco contadores de `ak_drivers::RunUsage::billable_by_model()` sin
+/// reclasificar. `cache_write_unsplit_tokens` registra cuántos tokens de escritura de cache
+/// llegaron sin desglose de TTL (por ejemplo, el exceso de `modelUsage` de subagentes o un evento
+/// `assistant` sin objeto `cache_creation`), que `billable_by_model()` imputa a `cache_write_5m`;
+/// el cálculo informa la suma en las limitaciones de `baseline.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelTokenUsage {
@@ -33,7 +39,8 @@ pub struct ModelTokenUsage {
     pub cache_write_1h: u64,
     pub cache_read: u64,
     pub output: u64,
-    pub cache_write_ttl_split: bool,
+    #[serde(default)]
+    pub cache_write_unsplit_tokens: u64,
 }
 
 impl ModelTokenUsage {
@@ -44,6 +51,28 @@ impl ModelTokenUsage {
             .checked_add(self.cache_write_1h)?
             .checked_add(self.cache_read)?
             .checked_add(self.output)
+    }
+
+    /// `true` si alguno de los cinco contadores supera [`MAX_TOKENS_PER_COUNTER`].
+    pub fn exceeds_counter_cap(&self) -> bool {
+        [
+            self.input,
+            self.cache_write_5m,
+            self.cache_write_1h,
+            self.cache_read,
+            self.output,
+        ]
+        .into_iter()
+        .any(|v| v > MAX_TOKENS_PER_COUNTER)
+    }
+
+    /// `true` si los cinco contadores crudos son cero.
+    pub fn is_zero(&self) -> bool {
+        self.input == 0
+            && self.cache_write_5m == 0
+            && self.cache_write_1h == 0
+            && self.cache_read == 0
+            && self.output == 0
     }
 }
 
@@ -337,31 +366,27 @@ pub fn validate_raw(
             )));
         }
         for (model, u) in &run.usage_by_model {
-            let price = prices.table.model(model).map_err(|_| {
+            let _price = prices.table.model(model).map_err(|_| {
                 loc.format_err(format!(
                     "modelo {:?} ausente de la tabla congelada ({})",
                     model,
                     prices.file.display()
                 ))
             })?;
-            if !u.cache_write_ttl_split && u.cache_write_1h > 0 {
+            if u.cache_write_unsplit_tokens > u.cache_write_5m {
                 return Err(loc.format_err(format!(
-                    "modelo {:?}: cache_write_ttl_split = false es incompatible con cache_write_1h = {}",
-                    model, u.cache_write_1h
+                    "modelo {:?}: cache_write_unsplit_tokens ({}) supera cache_write_5m ({})",
+                    model, u.cache_write_unsplit_tokens, u.cache_write_5m
                 )));
             }
-            if u.checked_total_raw().is_none() {
+            if u.exceeds_counter_cap() || u.checked_total_raw().is_none() {
                 return Err(loc.format_err(format!(
-                    "desborde de tokens en corrida {:?}, modelo {:?}",
+                    "desborde de tokens en corrida {:?}, modelo {:?} (tope por contador: {MAX_TOKENS_PER_COUNTER})",
                     run.id, model
                 )));
             }
-            let weighted = checked_model_weighted(u, price).ok_or_else(|| {
-                loc.format_err(format!(
-                    "desborde de tokens ponderados en corrida {:?}, modelo {:?}",
-                    run.id, model
-                ))
-            })?;
+            let weighted =
+                crate::baseline_calc::price_model_usage(&prices.table, model, u).weighted;
             running_input = running_input
                 .checked_add(u.input)
                 .ok_or_else(|| loc.format_err("desborde acumulado de tokens input"))?;
@@ -470,33 +495,6 @@ fn is_role_slug(s: &str) -> bool {
         && s.len() <= 64
         && s.chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-}
-
-/// Comprueba que el cálculo ponderado en u128 no desborde u64 (sin saturar en silencio).
-fn checked_model_weighted(u: &ModelTokenUsage, price: &ak_ledger::ModelPrice) -> Option<u64> {
-    // Fórmula ADR-0010 en aritmética entera (igual que `ak_ledger::weighted_tokens`):
-    // `input + 1.25·cw_5m + 2.0·cw_1h + 0.1·cache_read + (output_price / input_price)·output`
-    let base_centi = 100u128
-        .checked_mul(u128::from(u.input))?
-        .checked_add(125u128.checked_mul(u128::from(u.cache_write_5m))?)?
-        .checked_add(200u128.checked_mul(u128::from(u.cache_write_1h))?)?
-        .checked_add(10u128.checked_mul(u128::from(u.cache_read))?)?;
-    // Para modelos locales (`input == 0`), `r_out_f64` da el cociente configurado.
-    let (num, den) = if price.input > 0 {
-        (u128::from(price.output), u128::from(price.input))
-    } else {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let centi = (price.r_out_f64() * 100.0).round() as u128;
-        (centi, 100u128)
-    };
-    let numerator = base_centi.checked_mul(den)?.checked_add(
-        100u128
-            .checked_mul(u128::from(u.output))?
-            .checked_mul(num)?,
-    )?;
-    let divisor = 100u128.checked_mul(den)?;
-    let rounded = numerator.checked_add(divisor / 2)? / divisor;
-    u64::try_from(rounded).ok()
 }
 
 /// Hash SHA-256 sobre la serialización JSON canónica de la cabecera y los registros ordenados.

@@ -5,6 +5,10 @@
 # Deja pasar stdin, stdout (byte a byte), stderr, señales (INT/TERM/HUP) y código de salida
 # sin cambios, y guarda aparte la salida `stream-json` + un `.meta.json` mínimo (sin texto,
 # prompts, rutas ni credenciales) en `$AK_BASELINE_CAPTURE_DIR` (fuera del repositorio).
+# Escribe `.meta.json` **al empezar** y lo completa atómicamente al terminar: si Paperclip mata
+# el grupo con `SIGKILL` por timeout (`adapter-utils/src/server-utils.ts:147`), la captura sigue
+# teniendo metadatos y el importador la marca como `truncated`.
+# Crea el directorio con permisos `0700` y los archivos con `0600` sin tocar el `umask` del hijo.
 # Si no puede escribir la captura, avisa por stderr y la corrida continúa normalmente.
 #
 # Variables:
@@ -55,10 +59,12 @@ if ! mkdir -p "$capture_dir" 2>/dev/null; then
   echo "paperclip-claude-capture: aviso: no se pudo crear $capture_dir; corriendo sin captura" >&2
   exec "$real_claude" "$@"
 fi
+chmod 0700 "$capture_dir" 2>/dev/null || true
 
 exec perl -e '
 use strict;
 use warnings;
+use Fcntl qw(O_WRONLY O_CREAT O_TRUNC);
 use POSIX qw(strftime :sys_wait_h);
 use Errno qw(EINTR);
 
@@ -80,6 +86,43 @@ sub json_escape {
   return $s;
 }
 
+sub write_meta {
+  my ($meta_path, $started_at, $finished_at, $exit_code) = @_;
+  my @fields = ("\"started_at\":\"" . json_escape($started_at) . "\"");
+  if (defined $finished_at) {
+    push @fields, "\"finished_at\":\"" . json_escape($finished_at) . "\"";
+  }
+  if (defined $exit_code) {
+    push @fields, "\"exit_code\":$exit_code";
+  }
+  for my $pair (
+    ["paperclip_run_id", "PAPERCLIP_RUN_ID"],
+    ["paperclip_task_id", "PAPERCLIP_TASK_ID"],
+    ["paperclip_wake_reason", "PAPERCLIP_WAKE_REASON"],
+    ["role", "AK_BASELINE_ROLE"],
+  ) {
+    my ($json_k, $env_k) = @$pair;
+    if (defined $ENV{$env_k} && $ENV{$env_k} ne "") {
+      push @fields, "\"$json_k\":\"" . json_escape($ENV{$env_k}) . "\"";
+    }
+  }
+  my $tmp_path = "$meta_path.tmp.$$";
+  if (sysopen(my $mfh, $tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600)) {
+    chmod(0600, $tmp_path);
+    binmode($mfh);
+    my $payload = "{" . join(",", @fields) . "}\n";
+    my $ok = print($mfh $payload) && close($mfh);
+    if (!$ok || !rename($tmp_path, $meta_path)) {
+      print STDERR "paperclip-claude-capture: aviso: no se pudo escribir $meta_path ($!)\n";
+      unlink($tmp_path);
+    }
+  } else {
+    print STDERR "paperclip-claude-capture: aviso: no se pudo abrir $tmp_path ($!)\n";
+  }
+}
+
+chmod(0700, $capture_dir);
+
 my $started_at = utc_now();
 my $stamp = strftime("%Y%m%dT%H%M%SZ", gmtime(time()));
 my $run_tag = $ENV{PAPERCLIP_RUN_ID} // "";
@@ -90,9 +133,14 @@ my $meta_path   = "$capture_dir/$base.meta.json";
 
 my $cap_fh;
 my $cap_ok = 1;
-if (!open($cap_fh, ">:raw", $stream_path)) {
+if (!sysopen($cap_fh, $stream_path, O_WRONLY | O_CREAT | O_TRUNC, 0600)) {
   print STDERR "paperclip-claude-capture: aviso: no se pudo abrir $stream_path ($!); la corrida sigue sin captura\n";
   $cap_ok = 0;
+} else {
+  chmod(0600, $stream_path);
+  binmode($cap_fh);
+  # Escribimos metadatos iniciales antes de lanzar el hijo: ante SIGKILL la captura sobrevive como truncada.
+  write_meta($meta_path, $started_at, undef, undef);
 }
 
 pipe(my $rd, my $wr) or do {
@@ -115,7 +163,7 @@ if ($pid == 0) {
   close($cap_fh) if $cap_ok;
   open(STDOUT, ">&", $wr) or exit 127;
   close($wr);
-  exec($real_claude, @cmd_args);
+  { exec($real_claude, @cmd_args); }
   print STDERR "paperclip-claude-capture: error al ejecutar $real_claude: $!\n";
   exit 127;
 }
@@ -182,31 +230,7 @@ while (1) {
 
 my $finished_at = utc_now();
 my $exit_code = ($status & 127) ? (128 + ($status & 127)) : ($status >> 8);
-
-my @fields = (
-  "\"started_at\":\"" . json_escape($started_at) . "\"",
-  "\"finished_at\":\"" . json_escape($finished_at) . "\"",
-  "\"exit_code\":$exit_code",
-);
-for my $pair (
-  ["paperclip_run_id", "PAPERCLIP_RUN_ID"],
-  ["paperclip_task_id", "PAPERCLIP_TASK_ID"],
-  ["paperclip_wake_reason", "PAPERCLIP_WAKE_REASON"],
-  ["role", "AK_BASELINE_ROLE"],
-) {
-  my ($json_k, $env_k) = @$pair;
-  if (defined $ENV{$env_k} && $ENV{$env_k} ne "") {
-    push @fields, "\"$json_k\":\"" . json_escape($ENV{$env_k}) . "\"";
-  }
-}
-if (open(my $mfh, ">:raw", $meta_path)) {
-  print $mfh "{" . join(",", @fields) . "}\n";
-  if (!close($mfh)) {
-    print STDERR "paperclip-claude-capture: aviso: error al cerrar $meta_path ($!)\n";
-  }
-} else {
-  print STDERR "paperclip-claude-capture: aviso: no se pudo escribir $meta_path ($!)\n";
-}
+write_meta($meta_path, $started_at, $finished_at, $exit_code);
 
 if ($status & 127) {
   my $sig = $status & 127;

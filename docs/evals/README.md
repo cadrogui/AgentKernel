@@ -4,7 +4,7 @@ Aquí viven el baseline y los resultados de cada experimento. La métrica canón
 
 ## Archivos esperados
 
-- `kit-baseline.md` (T-28, RH-15): hoja de ruta para correr Paperclip + RTK sobre `evals/issues-limceron/`, capturar uso con `scripts/paperclip-claude-capture.sh`, importar (`ak-evals baseline import`) y calcular (`ak-evals baseline compute`).
+- `kit-baseline.md` (T-28, RH-15): hoja de ruta para correr Paperclip + RTK sobre `evals/issues-limceron/`, capturar uso con `scripts/paperclip-claude-capture.sh`, importar (`ak-evals baseline import --captures`), verificar cada árbol final (`scripts/baseline-verify-cases.sh`) y calcular (`ak-evals baseline compute`).
 - `baseline.md` (E0-S5): Paperclip con flags de ahorro + RTK sobre `evals/issues-limceron/`. Metodología, cifras y huellas calculadas desde `evals/baseline/raw/`; las cifras por rol y el `[total]` del sistema van en `evals/baseline/baseline.toml`, que es lo que lee el harness.
 - `reports/<perfil>.{json,md}` (E13-S1): salida de `just evals <perfil>`; los de perfiles `fake-*` no se versionan.
 - `mvp-gate.md` (E9-S3): dos semanas de dogfooding contra el baseline; go/no-go.

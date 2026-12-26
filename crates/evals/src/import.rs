@@ -3,13 +3,13 @@
 //! Reusa [`ak_drivers::usage_from_stream`] (mismo `StreamParser` que el worker): los mensajes
 //! repetidos con el mismo `message.id` se dedupen tomando el máximo campo a campo, las corridas
 //! cortadas sin `result` conservan los turnos medidos, y el uso de subagentes y modelos
-//! auxiliares entra vía `RunUsage::billable_by_model()`.
+//! auxiliares entra vía `RunUsage::billable_by_model()` **sin reclasificar ningún contador**.
 //!
 //! De la salida completa solo pasan al repositorio los contadores por modelo y los metadatos
 //! explícitos de la corrida: ni texto, ni rutas, ni prompts, ni ids de sesión o cuenta.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use ak_drivers::{SandboxEnv, usage_from_stream};
 use chrono::{DateTime, Utc};
@@ -17,7 +17,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::EvalError;
-use crate::raw::{ModelTokenUsage, RAW_SCHEMA_VERSION, RawRunOutcome, RunRecord};
+use crate::raw::{
+    CaseOutcomeRecord, HeaderRecord, ModelTokenUsage, RAW_SCHEMA_VERSION, RawRecord, RawRunOutcome,
+    RunRecord, parse_jsonl_str,
+};
+
+/// Razón de despertar por timer sin tarea en Paperclip (`02addd8598d34401ba0189cb210de657222c7361`):
+/// `server/src/services/heartbeat/scheduling.ts:1419`, `run-state.ts:1105`,
+/// `packages/adapters/claude-local/src/server/execute.ts:263-271`.
+pub const PAPERCLIP_TIMER_WAKE_REASON: &str = "heartbeat_timer";
 
 /// Metadatos que acompañan a un `stream-json` para construir un [`RunRecord`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,13 +40,20 @@ pub struct ImportRunMeta {
     pub outcome: Option<RawRunOutcome>,
 }
 
-/// Metadatos mínimos que puede emitir `scripts/paperclip-claude-capture.sh` junto al stream.
+/// Metadatos mínimos que emite `scripts/paperclip-claude-capture.sh` junto al stream.
+///
+/// El envoltorio los escribe **al empezar** (sin `finished_at` ni `exit_code`) y los completa al
+/// terminar. Si Paperclip mata el grupo de procesos con `SIGKILL` por timeout
+/// (`packages/adapter-utils/src/server-utils.ts:147`), la captura queda sin cierre y el
+/// importador la registra como `truncated`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureSidecar {
     pub started_at: DateTime<Utc>,
-    pub finished_at: DateTime<Utc>,
-    pub exit_code: i32,
+    #[serde(default)]
+    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
     #[serde(default)]
     pub paperclip_run_id: Option<String>,
     #[serde(default)]
@@ -49,8 +64,44 @@ pub struct CaptureSidecar {
     pub role: Option<String>,
 }
 
+impl CaptureSidecar {
+    /// `true` si el envoltorio llegó a cerrar el sidecar al terminar el proceso hijo.
+    pub fn is_closed(&self) -> bool {
+        self.finished_at.is_some()
+    }
+}
+
+/// Resumen de la importación de un directorio completo de capturas (`baseline import --captures`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BatchImportSummary {
+    pub total_captures: usize,
+    pub imported: usize,
+    pub truncated: usize,
+    pub unclosed: usize,
+    pub zero_usage: usize,
+    /// Pares `(archivo, paperclip_task_id)` cuyo issue no figura en `--map`.
+    pub unmapped: Vec<(String, String)>,
+    /// Archivos `.jsonl` sin su `.meta.json` correspondiente.
+    pub missing_meta: Vec<String>,
+    /// Pares `(archivo, motivo)` en los que no se pudo decidir `actionable_work` o `role`.
+    pub undecidable: Vec<(String, String)>,
+}
+
+impl BatchImportSummary {
+    pub fn has_errors(&self) -> bool {
+        !self.unmapped.is_empty() || !self.missing_meta.is_empty() || !self.undecidable.is_empty()
+    }
+}
+
+/// Resultado de importar un directorio completo de capturas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchImportOutcome {
+    pub records: Vec<RunRecord>,
+    pub summary: BatchImportSummary,
+}
+
 /// Convierte un stream NDJSON de Claude Code CLI (`--output-format stream-json --verbose`) en un
-/// [`RunRecord`] con solo contadores por modelo.
+/// [`RunRecord`] con exactamente los contadores de `RunUsage::billable_by_model()`.
 pub fn import_stream_json(stream_text: &str, meta: &ImportRunMeta) -> Result<RunRecord, EvalError> {
     if meta.id.trim().is_empty() {
         return Err(EvalError::Invalid(
@@ -71,8 +122,8 @@ pub fn import_stream_json(stream_text: &str, meta: &ImportRunMeta) -> Result<Run
     let inspection = inspect_stream(stream_text);
     let billable = run_usage.billable_by_model();
 
-    // Suma por modelo de los turnos medidos en `assistant`, para detectar si `reported_by_model`
-    // (que no separa TTL) aportó escritura de cache adicional.
+    // Suma por modelo de los turnos medidos en `assistant`, para saber cuántos tokens de escritura
+    // de cache vinieron del exceso de `modelUsage` (que no trae desglose 5m/1h).
     let mut turn_cache_writes: BTreeMap<String, u64> = BTreeMap::new();
     for t in &run_usage.turns {
         let entry = turn_cache_writes.entry(t.model.clone()).or_default();
@@ -86,38 +137,26 @@ pub fn import_stream_json(stream_text: &str, meta: &ImportRunMeta) -> Result<Run
             .reported_by_model
             .get(&model)
             .map_or(0, ak_drivers::TokenCounts::cache_write);
-        let has_unsplit_excess = reported_cw > measured_cw;
-        let assistant_missing_split = inspection.models_without_ttl_split.contains(&model);
-        let ttl_split = if counts.cache_write() == 0 {
-            true
-        } else {
-            !has_unsplit_excess && !assistant_missing_split
-        };
-        // Si la fuente no separó TTL en algún tramo, no adivinamos en silencio: marcamos
-        // `cache_write_ttl_split = false`. Si además había una parte 1h medida en turnos y
-        // exceso sin desglose en `modelUsage`, solo marcamos `false` si no hay `cache_write_1h`
-        // o unificamos en 5m para respetar la invariante de `ModelTokenUsage`.
-        let (cw5, cw1h, split_flag) = if ttl_split {
-            (counts.cache_write_5m, counts.cache_write_1h, true)
-        } else if counts.cache_write_1h == 0 {
-            (counts.cache_write_5m, 0, false)
-        } else {
-            // Caso mixto raro (turnos con 1h + exceso de modelUsage sin TTL): conservamos
-            // la parte 1h medida y marcamos `true` solo si no se perdió información, o bien
-            // todo el exceso ya fue a 5m. Como el validador exige `cache_write_1h == 0` cuando
-            // `cache_write_ttl_split == false`, colapsamos a 5m para ser conservadores y
-            // explícitos en la limitación.
-            (counts.cache_write(), 0, false)
-        };
+        let excess_unsplit = reported_cw.saturating_sub(measured_cw);
+        let assistant_unsplit = inspection
+            .assistant_unsplit_by_model
+            .get(&model)
+            .copied()
+            .unwrap_or(0);
+        // Nunca reclasificamos: emitimos exactamente `billable_by_model()` y registramos cuántos
+        // tokens de escritura llegaron sin desglose de TTL (siempre `<= cache_write_5m`).
+        let unsplit = assistant_unsplit
+            .saturating_add(excess_unsplit)
+            .min(counts.cache_write_5m);
         usage_by_model.insert(
             model,
             ModelTokenUsage {
                 input: counts.input,
-                cache_write_5m: cw5,
-                cache_write_1h: cw1h,
+                cache_write_5m: counts.cache_write_5m,
+                cache_write_1h: counts.cache_write_1h,
                 cache_read: counts.cache_read,
                 output: counts.output,
-                cache_write_ttl_split: split_flag,
+                cache_write_unsplit_tokens: unsplit,
             },
         );
     }
@@ -149,16 +188,254 @@ pub fn load_sidecar(path: &Path) -> Result<CaptureSidecar, EvalError> {
     serde_json::from_str(&text).map_err(|e| EvalError::parse(path, e))
 }
 
-struct StreamInspection {
-    inferred_outcome: RawRunOutcome,
-    models_without_ttl_split: BTreeSet<String>,
+/// Resuelve `finished_at` a partir del sidecar; si quedó sin cierre (por ejemplo tras `SIGKILL`),
+/// usa el `mtime` del archivo de stream acotado a `>= started_at` para ser determinista.
+pub fn resolve_finished_at(stream_path: &Path, sidecar: &CaptureSidecar) -> DateTime<Utc> {
+    if let Some(finished) = sidecar.finished_at {
+        return finished;
+    }
+    std::fs::metadata(stream_path)
+        .and_then(|m| m.modified())
+        .map(DateTime::<Utc>::from)
+        .map_or(sidecar.started_at, |mtime| mtime.max(sidecar.started_at))
 }
 
-/// Inspección liviana del stream: detecta si hubo evento `result` (y su resultado) y si algún
-/// evento `assistant` tuvo `cache_creation_input_tokens > 0` sin objeto `cache_creation`.
+/// Carga un mapa `<paperclip_issue_id> <case_id>` (también acepta `=` o `->`; ignora líneas
+/// vacías y comentarios `#`). Falla con archivo y línea ante formato inválido o clave repetida.
+pub fn load_task_map(path: &Path) -> Result<BTreeMap<String, String>, EvalError> {
+    let text = std::fs::read_to_string(path).map_err(|e| EvalError::io(path, &e))?;
+    let mut map = BTreeMap::new();
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line_no = idx + 1;
+        let parsed = if let Some((k, v)) = line.split_once("->") {
+            Some((k.trim(), v.trim()))
+        } else if let Some((k, v)) = line.split_once('=') {
+            Some((k.trim(), v.trim()))
+        } else {
+            let mut parts = line.split_whitespace();
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(k), Some(v), None) => Some((k, v)),
+                _ => None,
+            }
+        };
+        let Some((task_id, case_id)) = parsed else {
+            return Err(EvalError::Invalid(format!(
+                "{}:{line_no}: línea de mapa inválida (esperado `<paperclip_issue_id> <case_id>`)",
+                path.display()
+            )));
+        };
+        if task_id.is_empty() || case_id.is_empty() {
+            return Err(EvalError::Invalid(format!(
+                "{}:{line_no}: clave o case_id vacío en el mapa",
+                path.display()
+            )));
+        }
+        if map.insert(task_id.to_owned(), case_id.to_owned()).is_some() {
+            return Err(EvalError::Invalid(format!(
+                "{}:{line_no}: paperclip_issue_id repetido en el mapa: {task_id:?}",
+                path.display()
+            )));
+        }
+    }
+    Ok(map)
+}
+
+/// Importa un directorio completo de capturas (`<base>.jsonl` + `<base>.meta.json`) usando el
+/// mapa `<paperclip_issue_id> → <case_id>` y la regla comprobada en Paperclip para decidir
+/// `actionable_work`:
+/// - con `paperclip_task_id` presente: debe existir en `task_map` → `actionable_work = true`;
+/// - sin `paperclip_task_id` y `paperclip_wake_reason == "heartbeat_timer"`: despertar por timer
+///   sin tarea (`scheduling.ts:1419`, `run-state.ts:1105`) → `case_id = None`,
+///   `actionable_work = false`;
+/// - cualquier otro caso sin `paperclip_task_id`: no se supone, se lista en `undecidable`.
+pub fn import_captures_dir(
+    captures_dir: &Path,
+    task_map: &BTreeMap<String, String>,
+    default_role: Option<&str>,
+) -> Result<BatchImportOutcome, EvalError> {
+    let entries = std::fs::read_dir(captures_dir).map_err(|e| EvalError::io(captures_dir, &e))?;
+    let mut streams: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| EvalError::io(captures_dir, &e))?;
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            streams.push(path);
+        }
+    }
+    streams.sort();
+
+    let mut summary = BatchImportSummary {
+        total_captures: streams.len(),
+        ..Default::default()
+    };
+    let mut records = Vec::new();
+
+    for stream_path in streams {
+        let file_name = stream_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let stem = stream_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let meta_path = stream_path.with_file_name(format!("{stem}.meta.json"));
+        if !meta_path.is_file() {
+            summary.missing_meta.push(file_name);
+            continue;
+        }
+        let sidecar = load_sidecar(&meta_path)?;
+        let role = sidecar
+            .role
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+            .or(default_role);
+        let Some(role) = role else {
+            summary.undecidable.push((
+                file_name,
+                "falta `role` en .meta.json (y sin --role)".to_owned(),
+            ));
+            continue;
+        };
+
+        let task_id = sidecar
+            .paperclip_task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (case_id, actionable_work) = if let Some(tid) = task_id {
+            if let Some(cid) = task_map.get(tid) {
+                (Some(cid.clone()), true)
+            } else {
+                summary.unmapped.push((file_name, tid.to_owned()));
+                continue;
+            }
+        } else if sidecar.paperclip_wake_reason.as_deref() == Some(PAPERCLIP_TIMER_WAKE_REASON) {
+            (None, false)
+        } else {
+            let reason = match sidecar.paperclip_wake_reason.as_deref() {
+                Some(r) => format!(
+                    "sin `paperclip_task_id` y `paperclip_wake_reason = {r:?}` (no es `{PAPERCLIP_TIMER_WAKE_REASON}`)"
+                ),
+                None => "sin `paperclip_task_id` ni `paperclip_wake_reason`".to_owned(),
+            };
+            summary.undecidable.push((file_name, reason));
+            continue;
+        };
+
+        let run_id = sidecar
+            .paperclip_run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| stem.clone(), ToOwned::to_owned);
+        let unclosed = !sidecar.is_closed();
+        if unclosed {
+            summary.unclosed += 1;
+        }
+        let finished_at = resolve_finished_at(&stream_path, &sidecar);
+        let meta = ImportRunMeta {
+            id: run_id,
+            role: role.to_owned(),
+            case_id,
+            started_at: sidecar.started_at,
+            finished_at,
+            actionable_work,
+            outcome: unclosed.then_some(RawRunOutcome::Truncated),
+        };
+        let record = import_stream_file(&stream_path, &meta)?;
+        if record.outcome == RawRunOutcome::Truncated {
+            summary.truncated += 1;
+        }
+        if record.usage_by_model.is_empty()
+            || record.usage_by_model.values().all(ModelTokenUsage::is_zero)
+        {
+            summary.zero_usage += 1;
+        }
+        records.push(record);
+        summary.imported += 1;
+    }
+
+    records.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(BatchImportOutcome { records, summary })
+}
+
+/// Escribe o fusiona `new_runs` en `out_path` de forma **idempotente** y determinista:
+/// conserva `header` y `case_outcome` existentes, reemplaza corridas con el mismo `id` sin
+/// duplicar líneas, y ordena las salidas canónicamente.
+pub fn merge_runs_into_jsonl(out_path: &Path, new_runs: &[RunRecord]) -> Result<(), EvalError> {
+    let mut headers: Vec<HeaderRecord> = Vec::new();
+    let mut runs_by_id: BTreeMap<String, RunRecord> = BTreeMap::new();
+    let mut outcomes_by_key: BTreeMap<(String, u32), CaseOutcomeRecord> = BTreeMap::new();
+
+    if out_path.exists() {
+        let existing =
+            std::fs::read_to_string(out_path).map_err(|e| EvalError::io(out_path, &e))?;
+        for item in parse_jsonl_str(out_path, &existing)? {
+            match item.record {
+                RawRecord::Header(h) => headers.push(h),
+                RawRecord::Run(r) => {
+                    runs_by_id.insert(r.id.clone(), r);
+                }
+                RawRecord::CaseOutcome(o) => {
+                    outcomes_by_key.insert((o.case_id.clone(), o.repetition), o);
+                }
+            }
+        }
+    }
+
+    for run in new_runs {
+        runs_by_id.insert(run.id.clone(), run.clone());
+    }
+
+    let mut out = String::new();
+    for h in headers {
+        let line = serde_json::to_string(&RawRecord::Header(h))
+            .map_err(|e| EvalError::Invalid(format!("error al serializar cabecera: {e}")))?;
+        out.push_str(&line);
+        out.push('\n');
+    }
+    for r in runs_by_id.into_values() {
+        let line = serde_json::to_string(&RawRecord::Run(r))
+            .map_err(|e| EvalError::Invalid(format!("error al serializar corrida: {e}")))?;
+        out.push_str(&line);
+        out.push('\n');
+    }
+    for o in outcomes_by_key.into_values() {
+        let line = serde_json::to_string(&RawRecord::CaseOutcome(o))
+            .map_err(|e| EvalError::Invalid(format!("error al serializar resultado: {e}")))?;
+        out.push_str(&line);
+        out.push('\n');
+    }
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| EvalError::io(parent, &e))?;
+    }
+    std::fs::write(out_path, out).map_err(|e| EvalError::io(out_path, &e))
+}
+
+struct StreamInspection {
+    inferred_outcome: RawRunOutcome,
+    /// Tokens de escritura de cache en turnos `assistant` top-level que no trajeron objeto
+    /// `cache_creation`, deduplicados por `message.id` (mismo criterio que `StreamParser`).
+    assistant_unsplit_by_model: BTreeMap<String, u64>,
+}
+
+/// Inspección liviana del stream: detecta si hubo evento `result` (y su resultado) y suma por
+/// modelo los tokens de escritura de cache de turnos `assistant` sin objeto `cache_creation`.
 fn inspect_stream(text: &str) -> StreamInspection {
     let mut inferred_outcome = RawRunOutcome::Truncated;
-    let mut models_without_ttl_split = BTreeSet::new();
+    // Dedup por `(model, message.id)` igual que `StreamParser` (toma el máximo si se repite).
+    let mut per_msg: BTreeMap<(String, String), (u64, bool)> = BTreeMap::new();
+    let mut anon_seq: u64 = 0;
 
     for line in text.lines() {
         let line = line.trim();
@@ -180,14 +457,26 @@ fn inspect_stream(text: &str) -> StreamInspection {
                 let Some(usage) = msg.get("usage") else {
                     continue;
                 };
+                if model.is_empty() {
+                    continue;
+                }
+                let msg_id = match msg.get("id").and_then(Value::as_str) {
+                    Some(id) if !id.is_empty() => id.to_owned(),
+                    _ => {
+                        anon_seq += 1;
+                        format!("__anon_{anon_seq}")
+                    }
+                };
                 let cw = usage
                     .get("cache_creation_input_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
                 let has_split = usage.get("cache_creation").is_some_and(Value::is_object);
-                if cw > 0 && !has_split && !model.is_empty() {
-                    models_without_ttl_split.insert(model.to_owned());
-                }
+                let entry = per_msg
+                    .entry((model.to_owned(), msg_id))
+                    .or_insert((0, false));
+                entry.0 = entry.0.max(cw);
+                entry.1 = entry.1 || has_split;
             }
             Some("result") => {
                 let subtype = v.get("subtype").and_then(Value::as_str).unwrap_or_default();
@@ -203,8 +492,16 @@ fn inspect_stream(text: &str) -> StreamInspection {
         }
     }
 
+    let mut assistant_unsplit_by_model: BTreeMap<String, u64> = BTreeMap::new();
+    for ((model, _), (cw, has_split)) in per_msg {
+        if !has_split && cw > 0 {
+            let entry = assistant_unsplit_by_model.entry(model).or_default();
+            *entry = entry.saturating_add(cw);
+        }
+    }
+
     StreamInspection {
         inferred_outcome,
-        models_without_ttl_split,
+        assistant_unsplit_by_model,
     }
 }

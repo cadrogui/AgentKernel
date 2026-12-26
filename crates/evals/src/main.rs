@@ -11,7 +11,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ak_evals::baseline_calc::{DEFAULT_SOURCE_DOC, compute_baseline, render_markdown, render_toml};
-use ak_evals::import::{ImportRunMeta, import_stream_file, load_sidecar};
+use ak_evals::import::{
+    ImportRunMeta, import_captures_dir, import_stream_file, load_sidecar, load_task_map,
+    merge_runs_into_jsonl, resolve_finished_at,
+};
 use ak_evals::orphans::{self, DbOwnerTag, OrphanMode, OrphanOutcome};
 use ak_evals::raw::{RawRecord, RawRunOutcome, load_raw_records, validate_raw};
 use ak_evals::{CaseSet, FrozenPrices, HarnessEnv, LoadedBaseline, Profile, baseline, report};
@@ -21,13 +24,15 @@ use sqlx::{Connection, PgConnection};
 
 const USAGE: &str = "uso:
   ak-evals <perfil|ruta.toml> [--out <dir>] [--baseline <archivo>] [--keep-db] [--orphans clean|dry-run|skip]
-  ak-evals baseline import <stream.jsonl> --id <id> --role <rol> [--case-id <id>] [--started-at <utc>] [--finished-at <utc>] [--sidecar <meta.json>] [--actionable true|false] [--outcome <estado>] [--out <archivo.jsonl>]
+  ak-evals baseline import --captures <dir> --map <archivo> --out <archivo.jsonl> [--role <rol>]
+  ak-evals baseline import <stream.jsonl> --id <id> --role <rol> --actionable true|false [--case-id <id>] [--started-at <utc>] [--finished-at <utc>] [--sidecar <meta.json>] [--outcome <estado>] [--out <archivo.jsonl>]
   ak-evals baseline compute --raw <archivo|dir> --set <dir> [--prices <archivo>] --out-toml <archivo> --out-md <archivo> [--source <doc>]
   ak-evals baseline validate-set <dir>";
 
 enum Command {
     Eval(EvalArgs),
-    BaselineImport(ImportArgs),
+    BaselineImportSingle(ImportSingleArgs),
+    BaselineImportDir(ImportDirArgs),
     BaselineCompute(ComputeArgs),
     BaselineValidateSet { dir: PathBuf },
 }
@@ -40,7 +45,7 @@ struct EvalArgs {
     orphans: OrphanMode,
 }
 
-struct ImportArgs {
+struct ImportSingleArgs {
     stream: PathBuf,
     id: String,
     role: String,
@@ -51,6 +56,13 @@ struct ImportArgs {
     actionable: bool,
     outcome: Option<RawRunOutcome>,
     out: Option<PathBuf>,
+}
+
+struct ImportDirArgs {
+    captures: PathBuf,
+    map: PathBuf,
+    out: PathBuf,
+    default_role: Option<String>,
 }
 
 struct ComputeArgs {
@@ -121,6 +133,8 @@ fn parse_baseline_args(rest: &[String]) -> Result<Command, String> {
 
 fn parse_import_args(rest: &[String]) -> Result<Command, String> {
     let mut it = rest.iter();
+    let mut captures = None;
+    let mut map = None;
     let mut stream = None;
     let mut id = None;
     let mut role = None;
@@ -128,12 +142,14 @@ fn parse_import_args(rest: &[String]) -> Result<Command, String> {
     let mut started_at = None;
     let mut finished_at = None;
     let mut sidecar = None;
-    let mut actionable = true;
+    let mut actionable: Option<bool> = None;
     let mut outcome = None;
     let mut out = None;
 
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--captures" => captures = Some(PathBuf::from(it.next().ok_or(USAGE)?)),
+            "--map" => map = Some(PathBuf::from(it.next().ok_or(USAGE)?)),
             "--id" => id = Some(it.next().ok_or(USAGE)?.clone()),
             "--role" => role = Some(it.next().ok_or(USAGE)?.clone()),
             "--case-id" => case_id = Some(it.next().ok_or(USAGE)?.clone()),
@@ -156,11 +172,11 @@ fn parse_import_args(rest: &[String]) -> Result<Command, String> {
             "--sidecar" => sidecar = Some(PathBuf::from(it.next().ok_or(USAGE)?)),
             "--actionable" => {
                 let s = it.next().ok_or(USAGE)?;
-                actionable = match s.as_str() {
+                actionable = Some(match s.as_str() {
                     "true" => true,
                     "false" => false,
                     _ => return Err(format!("--actionable debe ser true o false, no {s:?}")),
-                };
+                });
             }
             "--outcome" => {
                 let s = it.next().ok_or(USAGE)?;
@@ -176,7 +192,33 @@ fn parse_import_args(rest: &[String]) -> Result<Command, String> {
         }
     }
 
-    Ok(Command::BaselineImport(ImportArgs {
+    if let Some(captures_dir) = captures {
+        if stream.is_some()
+            || id.is_some()
+            || case_id.is_some()
+            || started_at.is_some()
+            || finished_at.is_some()
+            || sidecar.is_some()
+            || actionable.is_some()
+            || outcome.is_some()
+        {
+            return Err(format!(
+                "baseline import --captures no admite opciones de archivo único; {USAGE}"
+            ));
+        }
+        return Ok(Command::BaselineImportDir(ImportDirArgs {
+            captures: captures_dir,
+            map: map.ok_or("baseline import --captures: falta --map")?,
+            out: out.ok_or("baseline import --captures: falta --out")?,
+            default_role: role,
+        }));
+    }
+
+    if map.is_some() {
+        return Err(format!("--map solo se usa con --captures; {USAGE}"));
+    }
+
+    Ok(Command::BaselineImportSingle(ImportSingleArgs {
         stream: stream.ok_or(USAGE)?,
         id: id.ok_or("baseline import: falta --id")?,
         role: role.ok_or("baseline import: falta --role")?,
@@ -184,7 +226,7 @@ fn parse_import_args(rest: &[String]) -> Result<Command, String> {
         started_at,
         finished_at,
         sidecar,
-        actionable,
+        actionable: actionable.ok_or("baseline import: falta --actionable true|false")?,
         outcome,
         out,
     }))
@@ -249,14 +291,15 @@ async fn main() -> ExitCode {
 async fn run() -> Result<ExitCode, Box<dyn Error>> {
     let cmd = parse_args().map_err(|e| -> Box<dyn Error> { e.into() })?;
     match cmd {
-        Command::BaselineImport(args) => run_baseline_import(args),
+        Command::BaselineImportSingle(args) => run_baseline_import_single(args),
+        Command::BaselineImportDir(args) => run_baseline_import_dir(args),
         Command::BaselineCompute(args) => run_baseline_compute(args),
         Command::BaselineValidateSet { dir } => run_validate_set(&dir),
         Command::Eval(args) => run_eval(args).await,
     }
 }
 
-fn run_baseline_import(args: ImportArgs) -> Result<ExitCode, Box<dyn Error>> {
+fn run_baseline_import_single(args: ImportSingleArgs) -> Result<ExitCode, Box<dyn Error>> {
     let sidecar = match &args.sidecar {
         Some(path) => Some(load_sidecar(path)?),
         None => None,
@@ -265,9 +308,14 @@ fn run_baseline_import(args: ImportArgs) -> Result<ExitCode, Box<dyn Error>> {
         .started_at
         .or_else(|| sidecar.as_ref().map(|s| s.started_at))
         .ok_or("baseline import: indicá --started-at o --sidecar")?;
+    let unclosed = sidecar.as_ref().is_some_and(|s| !s.is_closed());
     let finished_at = args
         .finished_at
-        .or_else(|| sidecar.as_ref().map(|s| s.finished_at))
+        .or_else(|| {
+            sidecar
+                .as_ref()
+                .map(|s| resolve_finished_at(&args.stream, s))
+        })
         .ok_or("baseline import: indicá --finished-at o --sidecar")?;
 
     let meta = ImportRunMeta {
@@ -277,24 +325,50 @@ fn run_baseline_import(args: ImportArgs) -> Result<ExitCode, Box<dyn Error>> {
         started_at,
         finished_at,
         actionable_work: args.actionable,
-        outcome: args.outcome,
+        outcome: args
+            .outcome
+            .or_else(|| unclosed.then_some(RawRunOutcome::Truncated)),
     };
     let record = import_stream_file(&args.stream, &meta)?;
-    let line = serde_json::to_string(&RawRecord::Run(record))? + "\n";
     if let Some(out) = args.out {
-        if let Some(parent) = out.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&out)?;
-        file.write_all(line.as_bytes())?;
+        merge_runs_into_jsonl(&out, &[record])?;
     } else {
-        print!("{line}");
+        let line = serde_json::to_string(&RawRecord::Run(record))? + "\n";
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(line.as_bytes())?;
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_baseline_import_dir(args: ImportDirArgs) -> Result<ExitCode, Box<dyn Error>> {
+    let task_map = load_task_map(&args.map)?;
+    let outcome = import_captures_dir(&args.captures, &task_map, args.default_role.as_deref())?;
+    let s = &outcome.summary;
+    println!(
+        "ak-evals: capturas={} importadas={} truncadas={} sin_cierre={} sin_uso={} sin_mapa={} sin_meta={} indecidibles={}",
+        s.total_captures,
+        s.imported,
+        s.truncated,
+        s.unclosed,
+        s.zero_usage,
+        s.unmapped.len(),
+        s.missing_meta.len(),
+        s.undecidable.len()
+    );
+    if s.has_errors() {
+        for (file, tid) in &s.unmapped {
+            eprintln!("ak-evals: sin mapa: {file} (paperclip_task_id={tid:?})");
+        }
+        for file in &s.missing_meta {
+            eprintln!("ak-evals: sin .meta.json: {file}");
+        }
+        for (file, reason) in &s.undecidable {
+            eprintln!("ak-evals: indecidible: {file} ({reason})");
+        }
+        return Ok(ExitCode::FAILURE);
+    }
+    merge_runs_into_jsonl(&args.out, &outcome.records)?;
+    println!("ak-evals: escrito {}", args.out.display());
     Ok(ExitCode::SUCCESS)
 }
 

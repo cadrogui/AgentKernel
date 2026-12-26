@@ -84,52 +84,7 @@ pub struct CaseSet {
 
 impl CaseSet {
     pub fn load(dir: &Path) -> Result<Self, EvalError> {
-        let mut files = Vec::new();
-        let entries = std::fs::read_dir(dir).map_err(|e| EvalError::io(dir, &e))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| EvalError::io(dir, &e))?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("toml") {
-                files.push(path);
-            }
-        }
-        files.sort();
-        let mut hasher = Sha256::new();
-        let mut meta = None;
-        let mut cases = Vec::new();
-        for path in &files {
-            let text = std::fs::read_to_string(path).map_err(|e| EvalError::io(path, &e))?;
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            hasher.update(name.as_bytes());
-            hasher.update([0]);
-            hasher.update(text.as_bytes());
-            hasher.update([0]);
-            if name == SET_FILE {
-                let parsed: SetMeta =
-                    toml::from_str(&text).map_err(|e| EvalError::parse(path, e))?;
-                check_provenance(path, &parsed.provenance)?;
-                meta = Some(parsed);
-            } else {
-                cases.push(parse_case(path, &text)?);
-            }
-        }
-        let meta =
-            meta.ok_or_else(|| EvalError::Invalid(format!("{}: falta {SET_FILE}", dir.display())))?;
-        if cases.is_empty() {
-            return Err(EvalError::Invalid(format!(
-                "{}: el set no tiene casos",
-                dir.display()
-            )));
-        }
-        Ok(Self {
-            dir: dir.to_path_buf(),
-            meta,
-            cases,
-            sha256: hex::encode(hasher.finalize()),
-        })
+        Self::validate_all(dir).map_err(|mut errors| errors.remove(0))
     }
 
     /// Valida un directorio de set completo sin detenerse en el primer error: devuelve el set

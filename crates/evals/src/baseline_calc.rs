@@ -67,6 +67,8 @@ pub struct ComputedBaseline {
     pub no_case_runs: u64,
     pub no_case_weighted: u64,
     pub unsplit_cache_write_runs: u64,
+    pub unsplit_cache_write_tokens: u64,
+    pub zero_usage_runs: u64,
     pub pr_48h: Option<Pr48hSummary>,
     pub raw_sha256: String,
     pub set_name: String,
@@ -221,19 +223,27 @@ pub fn compute_baseline(
     let mut no_case_runs = 0u64;
     let mut no_case_weighted = 0u64;
     let mut unsplit_cache_write_runs = 0u64;
+    let mut unsplit_cache_write_tokens = 0u64;
+    let mut zero_usage_runs = 0u64;
 
     for run in &dataset.runs {
         let mut run_tokens = Tokens::default();
-        let mut run_has_unsplit_cw = false;
+        let mut run_unsplit_cw = 0u64;
+        let mut run_is_zero = true;
         for (model, u) in &run.usage_by_model {
+            if !u.is_zero() {
+                run_is_zero = false;
+            }
             let priced = price_model_usage(&prices.table, model, u);
             run_tokens.add(&priced);
-            if !u.cache_write_ttl_split && u.cache_write_5m > 0 {
-                run_has_unsplit_cw = true;
-            }
+            run_unsplit_cw = run_unsplit_cw.saturating_add(u.cache_write_unsplit_tokens);
         }
-        if run_has_unsplit_cw {
+        if run_is_zero {
+            zero_usage_runs += 1;
+        }
+        if run_unsplit_cw > 0 {
             unsplit_cache_write_runs += 1;
+            unsplit_cache_write_tokens = unsplit_cache_write_tokens.saturating_add(run_unsplit_cw);
         }
         total_runs += 1;
         total_tokens.add(&run_tokens);
@@ -358,11 +368,19 @@ pub fn compute_baseline(
          separado cuando los registros crudos traen esos campos."
             .to_owned(),
     );
-    if unsplit_cache_write_runs > 0 {
+    if unsplit_cache_write_tokens > 0 {
         limitations.push(format!(
-            "En {unsplit_cache_write_runs} corrida(s) la fuente no separó la escritura de cache de \
-             5 min y la de 1 h (`cache_write_ttl_split = false`): se ponderó con el peso de 5 min \
-             (1,25×), que es una cota inferior frente al de 1 h (2,0×)."
+            "En {unsplit_cache_write_runs} corrida(s) llegaron {unsplit_cache_write_tokens} tokens \
+             de escritura de cache sin desglose de TTL (`cache_write_unsplit_tokens`): se ponderaron \
+             con el peso de 5 min (1,25×), igual que `ak_drivers::RunUsage::billable_by_model()` \
+             (cota inferior frente a 1 h = 2,0×)."
+        ));
+    }
+    if zero_usage_runs > 0 {
+        limitations.push(format!(
+            "En {zero_usage_runs} corrida(s) no se registró uso de tokens (`usage_by_model` vacío o \
+             en cero): sumaron 0 al numerador; revisá si hubo fallos de captura o corridas abortadas \
+             antes del primer turno."
         ));
     }
     if agent_overclaimed > 0 {
@@ -400,6 +418,8 @@ pub fn compute_baseline(
         no_case_runs,
         no_case_weighted,
         unsplit_cache_write_runs,
+        unsplit_cache_write_tokens,
+        zero_usage_runs,
         pr_48h,
         raw_sha256: dataset.canonical_sha256.clone(),
         set_name: set.meta.name.clone(),
