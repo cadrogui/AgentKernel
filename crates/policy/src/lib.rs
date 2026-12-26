@@ -831,7 +831,14 @@ mod legacy_veto_tests {
         let check_all_three = |label: &str, cmd: &str| {
             let c_new = classify_with_mode(cmd, LexMode::New);
             let c_leg = classify_with_mode(cmd, LexMode::Legacy);
-            assert_eq!(c_new, c_leg, "Classifier difiere ({label}): {cmd:?}");
+            // T-22c-2b-3b-3a: `argv_secret_floor` solo aplica en `LexMode::New` (`Legacy` queda
+            // intacto). Si `New` ya da `R3 secrets`, el veto de `Legacy` nunca puede subir más;
+            // en cualquier otro caso ambos modos deben coincidir exactamente.
+            let new_argv_secret =
+                c_new.class == RiskClass::R3 && c_new.reason == RiskReason::Secrets;
+            if !new_argv_secret {
+                assert_eq!(c_new, c_leg, "Classifier difiere ({label}): {cmd:?}");
+            }
 
             let input = json!({ "command": cmd });
             let g_new =
@@ -842,7 +849,9 @@ mod legacy_veto_tests {
 
             let h_new = host_guard::check_command_with_mode(cmd, LexMode::New);
             let h_leg = host_guard::check_command_with_mode(cmd, LexMode::Legacy);
-            assert_eq!(h_new, h_leg, "host_guard difiere ({label}): {cmd:?}");
+            if !(new_argv_secret && matches!(h_new, host_guard::HostVerdict::Deny(_))) {
+                assert_eq!(h_new, h_leg, "host_guard difiere ({label}): {cmd:?}");
+            }
         };
 
         for cmd in &eligible {

@@ -21,9 +21,10 @@
 //! Es una lista negra: reduce el riesgo, no lo elimina (p. ej. `x=aws; $x iam …`).
 
 use crate::rules::{
-    ClassifyCtx, EnvSplitReadings, Unwrapped, classify_command_ctx_with_floor,
-    dir_state_for_commands, normalize_env_split_readings, r3_pattern, redirect_floor,
-    strip_wrappers_detail, strip_wrappers_detail_readings, tar_exec_commands, words_byte_len,
+    ClassifyCtx, EnvSplitReadings, Unwrapped, argv_secret_floor_words,
+    classify_command_ctx_with_floor, dir_state_for_commands, normalize_env_split_readings,
+    r3_pattern, redirect_floor, strip_wrappers_detail, strip_wrappers_detail_readings,
+    tar_exec_commands, words_byte_len,
 };
 use crate::shell::{
     self, LexMode, Parsed, Redirect, RedirectOp, SYNTHETIC_EVAL_BASE_COST, SimpleCommand,
@@ -437,15 +438,18 @@ fn check_parsed_depth(
             && container(&only.words, mode) == Some(Container::Disposable)
         {
             let rfloor = redirect_floor(&only.redirects, classify_ctx);
+            let afloor = argv_secret_floor_words(&only.words, classify_ctx);
             if classify_ctx.is_exhausted() {
                 return HostVerdict::Deny(BUDGET_EXHAUSTED_REASON.to_owned());
             }
-            if let Some(c) = rfloor.filter(|c| c.class == RiskClass::R3) {
-                return HostVerdict::Deny(format!(
-                    "R3 ({}): {}",
-                    c.reason.as_str(),
-                    short(&c.subject)
-                ));
+            for floor in [rfloor, afloor].into_iter().flatten() {
+                if floor.class == RiskClass::R3 {
+                    return HostVerdict::Deny(format!(
+                        "R3 ({}): {}",
+                        floor.reason.as_str(),
+                        short(&floor.subject)
+                    ));
+                }
             }
             return HostVerdict::Allow;
         }
@@ -642,7 +646,8 @@ fn check_single_reading(
     if class.class == RiskClass::R3
         && (ambiguous
             || !routine_cleanup(words, mode)
-            || rfloor.is_some_and(|c| c.class == RiskClass::R3))
+            || rfloor.is_some_and(|c| c.class == RiskClass::R3)
+            || class.reason == crate::RiskReason::Secrets)
     {
         return Some(format!(
             "R3 ({}): {}",

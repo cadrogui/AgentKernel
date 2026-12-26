@@ -1263,6 +1263,392 @@ pub(crate) fn redirect_floor(redirects: &[Redirect], ctx: &mut ClassifyCtx) -> O
     worst
 }
 
+/// Verdadero si `s` empieza por un esquema URI `^[A-Za-z][A-Za-z0-9+.-]*://`.
+fn uri_scheme_end(s: &str) -> Option<usize> {
+    let pos = s.find("://")?;
+    if pos == 0 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if !bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    if bytes[1..pos]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+    {
+        Some(pos)
+    } else {
+        None
+    }
+}
+
+/// Si `s` es un URI `file://` (sin distinguir mayúsculas), devuelve la ruta local pelada
+/// (quitando además `localhost` si sigue a `file://`).
+fn strip_file_uri(s: &str) -> Option<&str> {
+    let pos = uri_scheme_end(s)?;
+    if !s[..pos].eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let rest = &s[pos + 3..];
+    if rest.len() >= 10
+        && rest.is_char_boundary(9)
+        && rest[..9].eq_ignore_ascii_case("localhost")
+        && rest.as_bytes()[9] == b'/'
+    {
+        Some(&rest[9..])
+    } else {
+        Some(rest)
+    }
+}
+
+/// Prosa (T-22c-2b-3b-3a §2): una palabra con espacios en blanco que no empieza por `/`, `~`,
+/// `./` o `../` no es una ruta.
+fn is_argv_prose(s: &str) -> bool {
+    s.contains(char::is_whitespace)
+        && !s.starts_with('/')
+        && !s.starts_with('~')
+        && !s.starts_with("./")
+        && !s.starts_with("../")
+}
+
+/// Recorre en tiempo lineal `O(word.len())` y sin asignar memoria todas las rutas candidatas
+/// contenidas en una palabra de `argv` (T-22c-2b-3b-3a §3): palabra entera, lado derecho de `=`
+/// (y pares `clave=valor` separados por `,`), sin `@` o `<` inicial cortando en `;`, opción corta
+/// con `@` pegado (`-d@.env`), y ambos lados de `origen:destino` cuando alguno empieza por `/`,
+/// `~` o `.`. Respeta las reglas de URLs y prosa de §2.
+fn for_each_argv_candidate(word: &str, mut f: impl FnMut(&str)) {
+    fn emit_atom(s: &str, f: &mut impl FnMut(&str)) {
+        if s.is_empty() || is_argv_prose(s) {
+            return;
+        }
+        if let Some(local) = strip_file_uri(s) {
+            if !local.is_empty() && !is_argv_prose(local) {
+                f(local);
+            }
+            return;
+        }
+        if uri_scheme_end(s).is_some() {
+            return;
+        }
+        if let Some(rest) = s.strip_prefix('@').or_else(|| s.strip_prefix('<')) {
+            let p = rest.split(';').next().unwrap_or(rest);
+            if !p.is_empty() && !is_argv_prose(p) {
+                if let Some(local) = strip_file_uri(p) {
+                    if !local.is_empty() && !is_argv_prose(local) {
+                        f(local);
+                    }
+                } else if uri_scheme_end(p).is_none() {
+                    f(p);
+                }
+            }
+            return;
+        }
+        f(s);
+        if s.contains(':')
+            && s.split(':')
+                .any(|seg| seg.starts_with('/') || seg.starts_with('~') || seg.starts_with('.'))
+        {
+            for seg in s.split(':') {
+                if seg.is_empty() || is_argv_prose(seg) {
+                    continue;
+                }
+                if let Some(local) = strip_file_uri(seg) {
+                    if !local.is_empty() && !is_argv_prose(local) {
+                        f(local);
+                    }
+                } else if uri_scheme_end(seg).is_none() {
+                    f(seg);
+                }
+            }
+        }
+    }
+
+    emit_atom(word, &mut f);
+
+    // Opción corta con `@` pegado (`curl -d@.env`, `-F@.env;type=text/plain`).
+    if word.starts_with('-')
+        && !word.starts_with("--")
+        && let Some(at_pos) = word.find('@')
+        && at_pos >= 2
+        && word[1..at_pos].bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        emit_atom(&word[at_pos..], &mut f);
+    }
+
+    if let Some((lhs, rhs)) = word.split_once('=')
+        && !lhs.is_empty()
+        && !lhs.contains(char::is_whitespace)
+    {
+        emit_atom(rhs, &mut f);
+        if rhs.contains(',') {
+            for item in rhs.split(',') {
+                if let Some((k, v)) = item.split_once('=')
+                    && !k.is_empty()
+                    && !k.contains(char::is_whitespace)
+                {
+                    emit_atom(v, &mut f);
+                }
+            }
+        }
+    }
+}
+
+/// Programas que nunca abren un archivo por `argv` (T-22c-2b-3b-3a §2).
+fn is_argv_secret_exempt_program(program: &str, args: &[&str]) -> bool {
+    if matches!(
+        program,
+        "echo" | "printf" | "basename" | "dirname" | "which" | "type"
+    ) {
+        return true;
+    }
+    if program == "command" {
+        for &a in args {
+            if a == "--" || !a.starts_with('-') {
+                break;
+            }
+            if !a.starts_with("--") && a[1..].contains(['v', 'V']) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn match_long_exempt_opt(arg: &str, opts: &[&str]) -> usize {
+    if opts.contains(&arg) {
+        return 2;
+    }
+    if let Some((flag, _)) = arg.split_once('=')
+        && opts.contains(&flag)
+    {
+        return 1;
+    }
+    0
+}
+
+fn is_ssh_exempt_o_value(val: &str) -> bool {
+    let key = val.split(['=', ' ', '\t']).next().unwrap_or("");
+    key.eq_ignore_ascii_case("identityfile")
+        || key.eq_ignore_ascii_case("certificatefile")
+        || key.eq_ignore_ascii_case("userknownhostsfile")
+        || key.eq_ignore_ascii_case("globalknownhostsfile")
+}
+
+fn is_git_exempt_c_value(val: &str) -> bool {
+    let key = val.split_once('=').map(|(k, _)| k).unwrap_or(val);
+    key.eq_ignore_ascii_case("core.sshcommand")
+        || key.eq_ignore_ascii_case("http.sslcainfo")
+        || key.eq_ignore_ascii_case("http.sslcert")
+        || key.eq_ignore_ascii_case("http.sslkey")
+        || key.eq_ignore_ascii_case("user.signingkey")
+}
+
+/// Lista cerrada de consumidores exentos (T-22c-2b-3b-3a §4).
+/// Devuelve cuántos elementos de `args` saltear desde `idx` (`0` = no exento, `1` = forma pegada
+/// `--opt=RUTA`/`-iRUTA`, `2` = forma separada `--opt RUTA`/`-i RUTA`), siempre antes de `--`.
+fn argv_exempt_option_skip(program: &str, args: &[&str], idx: usize) -> usize {
+    let arg = args[idx];
+    match program {
+        "ssh" | "scp" | "sftp" | "ssh-copy-id" => {
+            if matches!(arg, "-i" | "-F") {
+                2
+            } else if (arg.starts_with("-i") || arg.starts_with("-F")) && arg.len() > 2 {
+                1
+            } else if arg == "-o" {
+                if args.get(idx + 1).is_some_and(|v| is_ssh_exempt_o_value(v)) {
+                    2
+                } else {
+                    0
+                }
+            } else if let Some(val) = arg.strip_prefix("-o")
+                && !val.is_empty()
+                && is_ssh_exempt_o_value(val)
+            {
+                1
+            } else {
+                0
+            }
+        }
+        "kubectl" | "oc" => match_long_exempt_opt(
+            arg,
+            &[
+                "--kubeconfig",
+                "--certificate-authority",
+                "--client-certificate",
+                "--client-key",
+            ],
+        ),
+        "helm" => match_long_exempt_opt(
+            arg,
+            &[
+                "--kubeconfig",
+                "--ca-file",
+                "--cert-file",
+                "--key-file",
+                "--registry-config",
+                "--repository-config",
+            ],
+        ),
+        "aws" => match_long_exempt_opt(arg, &["--ca-bundle"]),
+        "curl" => {
+            if arg == "-E" {
+                2
+            } else if arg.starts_with("-E") && arg.len() > 2 {
+                1
+            } else {
+                match_long_exempt_opt(
+                    arg,
+                    &[
+                        "--cert",
+                        "--key",
+                        "--cacert",
+                        "--capath",
+                        "--netrc-file",
+                        "--proxy-cert",
+                        "--proxy-key",
+                        "--proxy-cacert",
+                    ],
+                )
+            }
+        }
+        "wget" => match_long_exempt_opt(
+            arg,
+            &[
+                "--ca-certificate",
+                "--ca-directory",
+                "--certificate",
+                "--private-key",
+            ],
+        ),
+        "git" => {
+            if arg == "-c" {
+                if args.get(idx + 1).is_some_and(|v| is_git_exempt_c_value(v)) {
+                    2
+                } else {
+                    0
+                }
+            } else if let Some(val) = arg.strip_prefix("-c")
+                && !val.is_empty()
+                && is_git_exempt_c_value(val)
+            {
+                1
+            } else {
+                0
+            }
+        }
+        "gpg" | "gpg2" | "gpgv" => match_long_exempt_opt(arg, &["--homedir"]),
+        "docker" | "podman" | "nerdctl" => {
+            match_long_exempt_opt(arg, &["--config", "--tlscacert", "--tlscert", "--tlskey"])
+        }
+        "openssl" => {
+            let skip = match_long_exempt_opt(arg, &["-key", "-cert", "-CAfile", "-CApath"]);
+            if skip > 0 {
+                skip
+            } else if matches!(args.first().copied(), Some("x509" | "crl")) {
+                match_long_exempt_opt(arg, &["-in"])
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Helper único de piso `R3 secrets` por rutas de credenciales nombradas en `argv` en
+/// `LexMode::New` (T-22c-2b-3b-3a §1–§4). Aplicado antes de los retornos tempranos de
+/// [`classify_unwrapped`] (que alimenta a [`classify_parsed_ctx`] y [`classify_command_ctx`]) y
+/// en el atajo `Container::Disposable` de `host_guard`.
+pub(crate) fn argv_secret_floor(program: &str, args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
+    if ctx.lex_mode() != LexMode::New || args.is_empty() {
+        return None;
+    }
+    if is_argv_secret_exempt_program(program, args) {
+        return None;
+    }
+    let dir_state = ctx.dir_state();
+    let mut i = 0;
+    let mut after_dd = false;
+    while i < args.len() {
+        let arg = args[i];
+        if !ctx.charge(arg.len()) {
+            return Some(C::new(R3, crate::RiskReason::Unknown, arg));
+        }
+        if !after_dd {
+            if arg == "--" {
+                after_dd = true;
+                i += 1;
+                continue;
+            }
+            let skip = argv_exempt_option_skip(program, args, i);
+            if skip > 0 {
+                if skip == 2
+                    && let Some(&next_arg) = args.get(i + 1)
+                    && !ctx.charge(next_arg.len())
+                {
+                    return Some(C::new(R3, crate::RiskReason::Unknown, next_arg));
+                }
+                i += skip;
+                continue;
+            }
+        }
+        // Prefiltro O(len) sin asignaciones (T-22c-2b-3b-3a §6): sin `secret_dir`, una palabra
+        // sin delimitadores (`.`, `/`, `:`, `=`, `@`, `<`) cuya primera letra no inicia ninguno
+        // de los nombres/prefijos de credenciales no-dotfile nunca puede disparar `R3 secrets`.
+        if !dir_state.secret_dir {
+            let b0 = arg
+                .as_bytes()
+                .first()
+                .copied()
+                .unwrap_or(0)
+                .to_ascii_lowercase();
+            if !matches!(b0, b'c' | b's' | b'g' | b'i' | b'p')
+                && !arg
+                    .as_bytes()
+                    .iter()
+                    .any(|&b| matches!(b, b'.' | b'/' | b':' | b'=' | b'@' | b'<'))
+            {
+                i += 1;
+                continue;
+            }
+        }
+        let allow_secret_dir = !arg.starts_with('-');
+        let cwd = ctx.cwd();
+        let mut hit: Option<C> = None;
+        for_each_argv_candidate(arg, |cand| {
+            if hit.is_none() {
+                hit = tools::classify_argv_secret(cand, cwd, dir_state, allow_secret_dir);
+            }
+        });
+        if hit.is_some() {
+            return hit;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Conveniencia para evaluar [`argv_secret_floor`] sobre las palabras ya desenvueltas de un
+/// comando (usado en el atajo `Container::Disposable` de `host_guard`).
+pub(crate) fn argv_secret_floor_words(words: &[String], ctx: &mut ClassifyCtx) -> Option<C> {
+    let mode = ctx.lex_mode();
+    if mode != LexMode::New || words.is_empty() {
+        return None;
+    }
+    let (u0, u1) = strip_wrappers_readings(words, true, mode);
+    for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
+        let Some(first) = u.words.first() else {
+            continue;
+        };
+        let program = first.rsplit('/').next().unwrap_or(first);
+        let args: Vec<&str> = u.words[1..].iter().map(String::as_str).collect();
+        if let Some(c) = argv_secret_floor(program, &args, ctx) {
+            return Some(c);
+        }
+    }
+    None
+}
+
 /// Destinos de redirecciones de escritura cuya clasificación léxica es `R3 DataDestruction`
 /// (usado por `approval::confirmation_target` para no perder `/dev/…` cuando otra parte del mismo
 /// comando simple tiene otro motivo R3 como `iam` o `secrets`, H8).
@@ -1510,7 +1896,7 @@ pub(crate) fn classify_parsed_ctx(
                             None => fail,
                         };
                     }
-                    let c = classify_base_unwrapped(words, redirects, u, &mut env_index, ctx);
+                    let (c, _) = classify_base_unwrapped(words, redirects, u, &mut env_index, ctx);
                     if ctx.is_redirect_scan_exhausted() {
                         return C::new(R0, ReadOnly, "");
                     }
@@ -1594,11 +1980,15 @@ pub(crate) fn classify_command_ctx_with_floor(
     if redirects.is_empty()
         && let Some(cached) = ctx.get_simple(words)
     {
-        return (cached, None);
+        let cached_floor = (cached.class == R3)
+            .then(|| argv_secret_floor_words(words, ctx))
+            .flatten();
+        return (cached, cached_floor);
     }
     let heredoc_floor = redirects
         .iter()
         .any(|r| matches!(r.op, RedirectOp::HereDoc | RedirectOp::HereDocStrip));
+    let mut argv_floor_best: Option<C> = None;
     let result = ctx.with_frame(
         || words.join(" "),
         |ctx| {
@@ -1638,7 +2028,13 @@ pub(crate) fn classify_command_ctx_with_floor(
                         None => fail,
                     };
                 }
-                let c = classify_base_unwrapped(w, redirects, u, &mut env_index, ctx);
+                let (c, af) = classify_base_unwrapped(w, redirects, u, &mut env_index, ctx);
+                if let Some(af) = af {
+                    argv_floor_best = Some(match argv_floor_best.take() {
+                        Some(prev) => prev.max(af),
+                        None => af,
+                    });
+                }
                 if ctx.is_redirect_scan_exhausted() {
                     return C::new(R0, ReadOnly, "");
                 }
@@ -1679,14 +2075,44 @@ pub(crate) fn classify_command_ctx_with_floor(
             }
         },
     );
-    let result = match &rfloor {
+    let combined_floor = match (rfloor, argv_floor_best) {
+        (Some(rf), Some(af)) => Some(rf.max(af)),
+        (Some(rf), None) => Some(rf),
+        (None, Some(af)) => Some(af),
+        (None, None) => None,
+    };
+    let result = match &combined_floor {
         Some(rf) => result.max(rf.clone()),
         None => result,
     };
     if redirects.is_empty() && !ctx.is_exhausted() && !ctx.is_redirect_scan_exhausted() {
         ctx.put_simple(words, &result);
     }
-    (result, rfloor)
+    (result, combined_floor)
+}
+
+/// Verdadero si `original_words` es una consulta `command -v`/`-V` (precedida opcionalmente por
+/// asignaciones de entorno), cuyo `argv` nunca abre archivos (T-22c-2b-3b-3a §2).
+fn is_command_lookup_prefix(words: &[String]) -> bool {
+    let mut i = 0;
+    while i < words.len() && parse_assignment(&words[i]).is_some() {
+        i += 1;
+    }
+    let Some(w) = words.get(i) else {
+        return false;
+    };
+    if w.rsplit('/').next().unwrap_or(w) != "command" {
+        return false;
+    }
+    for a in &words[i + 1..] {
+        if a == "--" || !a.starts_with('-') {
+            break;
+        }
+        if !a.starts_with("--") && a[1..].contains(['v', 'V']) {
+            return true;
+        }
+    }
+    false
 }
 
 fn classify_base_unwrapped(
@@ -1695,9 +2121,9 @@ fn classify_base_unwrapped(
     unwrapped: &Unwrapped<'_>,
     env_index: &mut EnvAssignIndex<'_>,
     ctx: &mut ClassifyCtx,
-) -> C {
+) -> (C, Option<C>) {
     if !ctx.charge_redirect_scan(redirects) {
-        return C::new(R0, ReadOnly, "");
+        return (C::new(R0, ReadOnly, ""), None);
     }
     let Some(first) = unwrapped.words.first() else {
         // B3: si se quitó algún envoltorio o palabra clave con piso y no quedó nada, nunca es R0.
@@ -1706,18 +2132,21 @@ fn classify_base_unwrapped(
         // `shell_c`; el resto queda como en `main`.
         // Solo palabras clave heredadas (`}`, `done`) o asignaciones puras: R0.
         let original = original_words.join(" ");
-        return if unwrapped.has_floor || unwrapped.stripped_wrapper {
+        let c = if unwrapped.has_floor || unwrapped.stripped_wrapper {
             let mut worst = C::unknown(original.clone());
             if unwrapped.spawns_shell_when_empty {
                 for r in redirects {
                     if ctx.is_redirect_scan_exhausted() {
-                        return C::new(R0, ReadOnly, "");
+                        return (C::new(R0, ReadOnly, ""), None);
                     }
                     if r.op == RedirectOp::HereString {
                         if r.synthetic
                             && !ctx.charge(r.target.len().saturating_add(SYNTHETIC_EVAL_BASE_COST))
                         {
-                            return worst.max(C::new(R3, crate::RiskReason::Unknown, original));
+                            return (
+                                worst.max(C::new(R3, crate::RiskReason::Unknown, original)),
+                                None,
+                            );
                         }
                         let inner = ctx.with_exact_only(r.exact_only, |ctx| {
                             nested(&r.target, &original, ctx).max(opaque(&r.target, &original, ctx))
@@ -1730,25 +2159,29 @@ fn classify_base_unwrapped(
         } else {
             C::new(R0, ReadOnly, original)
         };
+        return (c, None);
     };
     let subject: Cow<'_, str> = if unwrapped.words.len() == 1 {
         Cow::Borrowed(first.as_str())
     } else {
         Cow::Owned(unwrapped.words.join(" "))
     };
-    let result = classify_unwrapped(
+    let skip_argv_floor = is_command_lookup_prefix(original_words);
+    let (result, arg_floor) = classify_unwrapped(
         first,
         &unwrapped.words[1..],
         redirects,
         &subject,
         env_index,
+        skip_argv_floor,
         ctx,
     );
-    if unwrapped.has_floor {
+    let result = if unwrapped.has_floor {
         result.max(C::unknown(original_words.join(" ")))
     } else {
         result
-    }
+    };
+    (result, arg_floor)
 }
 
 fn classify_unwrapped(
@@ -1757,20 +2190,52 @@ fn classify_unwrapped(
     redirects: &[Redirect],
     subject: &str,
     env_index: &mut EnvAssignIndex<'_>,
+    skip_argv_floor: bool,
     ctx: &mut ClassifyCtx,
-) -> C {
+) -> (C, Option<C>) {
     if !ctx.charge_redirect_scan(redirects) {
-        return C::new(R0, ReadOnly, "");
+        return (C::new(R0, ReadOnly, ""), None);
     }
     if first == TRUNCATED_SENTINEL {
         ctx.exhaust();
-        return C::new(R3, crate::RiskReason::Unknown, subject);
+        return (C::new(R3, crate::RiskReason::Unknown, subject), None);
     }
     let program = first.rsplit('/').next().unwrap_or(first);
     let args: Vec<&str> = rest.iter().map(String::as_str).collect();
+    // T-22c-2b-3b-3a §1: piso por ruta de credenciales en `argv` aplicado antes de los retornos
+    // tempranos de `classify_unwrapped` (alimenta tanto `classify_parsed_ctx` como
+    // `classify_command_ctx`). `eval` reparsea todo su `argv` vía `nested_with_redirects`;
+    // `rtk` y `flock` aplican `argv_secret_floor` a sus propios argumentos cuando desenvuelven
+    // un comando interno que reentra a `classify_command_ctx`.
+    let arg_floor = if skip_argv_floor || matches!(program, "eval" | "rtk" | "flock") {
+        None
+    } else {
+        argv_secret_floor(program, &args, ctx)
+    };
+    let res = classify_unwrapped_body(program, rest, &args, redirects, subject, env_index, ctx);
+    let combined = match &arg_floor {
+        Some(af) => res.max(af.clone()),
+        None => res,
+    };
+    (combined, arg_floor)
+}
+
+fn classify_unwrapped_body(
+    program: &str,
+    rest: &[String],
+    args: &[&str],
+    redirects: &[Redirect],
+    subject: &str,
+    env_index: &mut EnvAssignIndex<'_>,
+    ctx: &mut ClassifyCtx,
+) -> C {
+    let apply_floor = |c: C, f: Option<C>| match f {
+        Some(af) => c.max(af),
+        None => c,
+    };
     let rule = match program {
         "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => {
-            return shell_c(&args, redirects, subject, ctx);
+            return shell_c(args, redirects, subject, ctx);
         }
         "eval" => {
             if args.len() >= MAX_CLASSIFY_DEPTH
@@ -1781,10 +2246,10 @@ fn classify_unwrapped(
             }
             return nested_with_redirects(&args.join(" "), redirects, subject, ctx);
         }
-        "alias" => return alias(&args, subject, ctx),
-        "ssh" => return ssh(&args, redirects, subject, ctx),
+        "alias" => return alias(args, subject, ctx),
+        "ssh" => return ssh(args, redirects, subject, ctx),
         "rtk" => {
-            let mut cur_args: &[&str] = &args;
+            let mut cur_args: &[&str] = args;
             let mut unknown_opt = false;
             let mut hops = 0usize;
             loop {
@@ -1799,7 +2264,8 @@ fn classify_unwrapped(
                 };
                 match cmd {
                     RtkCommand::ReadOnly => {
-                        return floor(C::new(R0, ReadOnly, subject));
+                        let af = argv_secret_floor("rtk", args, ctx);
+                        return apply_floor(floor(C::new(R0, ReadOnly, subject)), af);
                     }
                     RtkCommand::Exec(inner) => {
                         hops += 1;
@@ -1815,30 +2281,50 @@ fn classify_unwrapped(
                             continue;
                         }
                         let offset = args.len() - inner.len();
-                        return floor(classify_command_ctx(&rest[offset..], redirects, ctx));
+                        let af = argv_secret_floor("rtk", &args[..offset], ctx);
+                        return apply_floor(
+                            floor(classify_command_ctx(&rest[offset..], redirects, ctx)),
+                            af,
+                        );
                     }
                     RtkCommand::Shell(cmd) => {
-                        return floor(nested_with_redirects(cmd, redirects, subject, ctx));
+                        let af = argv_secret_floor("rtk", args, ctx);
+                        return apply_floor(
+                            floor(nested_with_redirects(cmd, redirects, subject, ctx)),
+                            af,
+                        );
                     }
-                    RtkCommand::Other => return C::unknown(subject),
+                    RtkCommand::Other => {
+                        let af = argv_secret_floor("rtk", args, ctx);
+                        return apply_floor(C::unknown(subject), af);
+                    }
                 }
             }
         }
-        "flock" => match unwrap_flock(&args) {
+        "flock" => match unwrap_flock(args) {
             FlockCommand::Exec(inner) => {
                 let offset = args.len() - inner.len();
-                return classify_command_ctx(&rest[offset..], redirects, ctx)
-                    .max(C::unknown(subject));
+                let af = argv_secret_floor("flock", &args[..offset], ctx);
+                return apply_floor(
+                    classify_command_ctx(&rest[offset..], redirects, ctx).max(C::unknown(subject)),
+                    af,
+                );
             }
             FlockCommand::Shell(cmd) => {
-                return nested_with_redirects(cmd, redirects, subject, ctx)
-                    .max(C::unknown(subject));
+                let af = argv_secret_floor("flock", args, ctx);
+                return apply_floor(
+                    nested_with_redirects(cmd, redirects, subject, ctx).max(C::unknown(subject)),
+                    af,
+                );
             }
-            FlockCommand::None => None,
+            FlockCommand::None => {
+                let af = argv_secret_floor("flock", args, ctx);
+                return apply_floor(C::unknown(subject), af);
+            }
         },
         "tar" => {
             let base = C::new(R1, Reversible, subject);
-            let worst = tar_exec_commands(&args)
+            let worst = tar_exec_commands(args)
                 .into_iter()
                 .map(|cmd| nested(cmd, "", ctx))
                 .reduce(C::max)
@@ -1850,7 +2336,7 @@ fn classify_unwrapped(
         }
         "rg" => {
             let base = C::new(R0, ReadOnly, subject);
-            let worst = rg_exec_commands(&args)
+            let worst = rg_exec_commands(args)
                 .into_iter()
                 .map(|cmd| nested(cmd, "", ctx).max(C::unknown("")))
                 .reduce(C::max)
@@ -1862,7 +2348,7 @@ fn classify_unwrapped(
         }
         "sort" => {
             let base = C::new(R0, ReadOnly, subject);
-            let worst = sort_exec_commands(&args)
+            let worst = sort_exec_commands(args)
                 .into_iter()
                 .map(|cmd| nested(cmd, "", ctx).max(C::unknown("")))
                 .reduce(C::max)
@@ -1873,8 +2359,8 @@ fn classify_unwrapped(
             };
         }
         "make" => {
-            let base = runner(&args, subject, ctx);
-            let worst = make_eval_texts(&args)
+            let base = runner(args, subject, ctx);
+            let worst = make_eval_texts(args)
                 .into_iter()
                 .map(|text| {
                     let normalized = strip_make_recipe_prefixes(text);
@@ -1887,8 +2373,8 @@ fn classify_unwrapped(
                 None => base,
             };
         }
-        p if INTERPRETERS.contains(&p) => return inline_code(p, &args, redirects, subject, ctx),
-        p if RUNNERS.contains(&p) => return runner(&args, subject, ctx),
+        p if INTERPRETERS.contains(&p) => return inline_code(p, args, redirects, subject, ctx),
+        p if RUNNERS.contains(&p) => return runner(args, subject, ctx),
         p if p.starts_with("mkfs") || DISK_DESTROYERS.contains(&p) => Some((R3, DataDestruction)),
         "dd" => Some(
             if args
@@ -1901,15 +2387,15 @@ fn classify_unwrapped(
             },
         ),
         "git" => {
-            let rule = git(&args);
-            return match git_exec_config(&args, env_index, subject, ctx) {
+            let rule = git(args);
+            return match git_exec_config(args, env_index, subject, ctx) {
                 Some(exec) => from_rule(rule, subject).max(exec),
                 None => from_rule(rule, subject),
             };
         }
         "kubectl" | "oc" => {
             // `kubectl exec|run|debug ... -- comando`: se clasifica el comando (C5).
-            let rule = from_rule(kubectl(&args), subject);
+            let rule = from_rule(kubectl(args), subject);
             return match args.iter().position(|a| *a == "--") {
                 Some(i) if i + 1 < args.len() => {
                     rule.max(classify_command_ctx(&rest[i + 1..], redirects, ctx))
@@ -1918,26 +2404,26 @@ fn classify_unwrapped(
             };
         }
         "docker" | "podman" | "nerdctl"
-            if matches!(docker_sub(&args), Some("run" | "exec" | "create")) =>
+            if matches!(docker_sub(args), Some("run" | "exec" | "create")) =>
         {
-            return container_command(&args, redirects, subject, ctx);
+            return container_command(args, redirects, subject, ctx);
         }
-        "awk" | "gawk" | "mawk" | "nawk" | "busybox-awk" => return awk(&args, subject, ctx),
-        "aws" => aws(&args),
-        "gcloud" => gcloud(&args),
-        "gsutil" => gsutil(&args),
-        "az" => az(&args),
-        "terraform" | "tofu" => terraform(&args),
-        "helm" => helm(&args),
-        "docker" | "podman" => docker(&args),
+        "awk" | "gawk" | "mawk" | "nawk" | "busybox-awk" => return awk(args, subject, ctx),
+        "aws" => aws(args),
+        "gcloud" => gcloud(args),
+        "gsutil" => gsutil(args),
+        "az" => az(args),
+        "terraform" | "tofu" => terraform(args),
+        "helm" => helm(args),
+        "docker" | "podman" => docker(args),
         "psql" | "mysql" | "mariadb" | "sqlite3" | "clickhouse-client" => {
-            sql_client(program, &args, redirects, ctx)
+            sql_client(program, args, redirects, ctx)
         }
-        "redis-cli" => redis(&args),
-        "curl" => curl(&args),
-        "rm" => rm(&args),
-        "find" => return find(&args, redirects, subject, ctx),
-        "sed" | "gsed" => return sed(&args, subject, ctx),
+        "redis-cli" => redis(args),
+        "curl" => curl(args),
+        "rm" => rm(args),
+        "find" => return find(args, redirects, subject, ctx),
+        "sed" | "gsed" => return sed(args, subject, ctx),
         p if READ_ONLY.contains(&p) => Some((R0, ReadOnly)),
         p if LOCAL_WRITE.contains(&p) => Some((R1, Reversible)),
         _ => None,

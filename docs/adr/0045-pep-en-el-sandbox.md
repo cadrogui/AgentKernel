@@ -167,4 +167,33 @@ Sobre T-22c-2b-3b-1 se cerraron las variantes de A1–A6, los hallazgos D1–D5 
   3. Divergencia entre `Write` y redirección en rutas `~…` con `.` o `..` (no se toca `tools::resolve`).
   4. Rutas como argumento posicional/bandera (`cat`, `cp`, `mv`, `install`, `sed -i`, `truncate`), `tee`, `dd of=`, `flock <archivo>`, `ln`, opciones de directorio de envoltorios (`env -C`, `sudo -D`/`-i`, `unshare -w`, `nsenter -w`), `/proc/sys/*` y `/sys/*`: entrega siguiente.
 
+### Rutas de credenciales nombradas en argumentos (T-22c-2b-3b-3a, 2026-12-26)
+
+En `LexMode::New` (lectura normal y tercera lectura; `LexMode::Legacy` sigue intacto como veto), cada comando simple ya desenvuelto pasa por el helper único `rules::argv_secret_floor` (invocado antes de los retornos tempranos de `classify_unwrapped` —alimentando tanto `classify_parsed_ctx` como `classify_command_ctx_with_floor`—, combinado en el piso `rfloor` que invalida `routine_cleanup`, y aplicado además en el atajo `Container::Disposable` de `host_guard.rs`). Para `eval`, `rtk` (`Exec`) y `flock` (`Exec`), los argumentos del comando interno se evalúan al reentrar con su propio nombre de programa para no perder sus excepciones de opciones (`rtk ssh -i …`, `eval ssh -i …`). Toda palabra de `argv` posterior al programa que nombre una ruta de credenciales sube el comando al menos a `R3 secrets` (máximo con lo que el comando daba, nunca baja) con la ruta extraída como `subject`.
+
+- **Predicado angosto para `argv` (`tools::classify_argv_secret` / `is_secret_path_argv`, sin tocar `classify_read` ni `classify_write`):**
+  - `gcloud`: solo la ventana `.config/gcloud` o el componente `gcloud` seguido de `credentials.db`, `access_tokens.db`, `application_default_credentials.json`, `legacy_credentials` o `configurations`.
+  - `credentials`, `shadow`, `gshadow` y `sudoers`: solo si el candidato original contiene `/` o el nivel tiene `left_cwd`.
+  - Plantillas `.env.example`, `.env.sample`, `.env.template` y `.env.dist`: exentas en `argv` (`cat .env.example` → `R0`; `cp .env.example .env` → `R3` por `.env`).
+  - URLs: cualquier esquema `^[A-Za-z][A-Za-z0-9+.-]*://` se ignora antes de partir por `:`, salvo `file://` (y `file://localhost/`), que se pela y evalúa como ruta local.
+  - Prosa: una palabra con espacios en blanco que no empiece por `/`, `~`, `./` o `../` se ignora.
+  - Programas exentos (nunca abren archivos por `argv`): `echo`, `printf`, `basename`, `dirname`, `which`, `type`, `command -v|-V`.
+  - Asignaciones de entorno delante del comando (`KUBECONFIG=…`, `SSL_CERT_FILE=…`): no cuentan.
+  - Con `dir_state.secret_dir` activo, un argumento relativo que no sea opción (`-…`) también sube a `R3 secrets`.
+- **Extractor lineal `O(len)` sin asignaciones (`rules::for_each_argv_candidate`, cobrado al presupuesto):** además de la palabra entera, evalúa el lado derecho de `=` (y pares `clave=valor` separados por `,`), quita `@` o `<` inicial cortando en `;` (incluidas opciones cortas con `@` pegado como `-d@.env`), y parte `origen:destino` por `:` cuando algún segmento empieza por `/`, `~` o `.`.
+- **Lista cerrada de consumidores exentos (solo el valor de esa opción en formas `--opt RUTA`, `--opt=RUTA` y corta pegada, antes de `--`):**
+  1. `ssh`, `scp`, `sftp`, `ssh-copy-id`: `-i`, `-F`, y `-o` con clave `IdentityFile`, `CertificateFile`, `UserKnownHostsFile` o `GlobalKnownHostsFile`.
+  2. `kubectl`, `oc`: `--kubeconfig`, `--certificate-authority`, `--client-certificate`, `--client-key`.
+  3. `helm`: `--kubeconfig`, `--ca-file`, `--cert-file`, `--key-file`, `--registry-config`, `--repository-config` (`helm --kubeconfig ~/.kube/config list` sin `=` conserva `R3 data_destruction` de `main`).
+  4. `aws`: `--ca-bundle`.
+  5. `curl`: `-E`, `--cert`, `--key`, `--cacert`, `--capath`, `--netrc-file`, `--proxy-cert`, `--proxy-key`, `--proxy-cacert` (nunca `-K`, `-d`, `--data*`, `-F`, `-T`).
+  6. `wget`: `--ca-certificate`, `--ca-directory`, `--certificate`, `--private-key`.
+  7. `git`: `-c` con clave `core.sshCommand` (su valor se analiza igual como comando anidado), `http.sslCAInfo`, `http.sslCert`, `http.sslKey` o `user.signingKey`.
+  8. `gpg`, `gpg2`, `gpgv`: `--homedir`.
+  9. `docker`, `podman`, `nerdctl`: `--config`, `--tlscacert`, `--tlscert`, `--tlskey` (nunca `-v`, `--mount`, `--env-file`).
+  10. `openssl`: `-key`, `-cert`, `-CAfile`, `-CApath`; y `-in` solo con subcomando `x509` o `crl`.
+- **Decisiones fijadas:** `ls ~/.ssh` y `chmod 600 ~/.ssh/config` → `R3 secrets`; `source .env` y `docker compose --env-file .env …` → `R3 secrets`; `cat server.key` y `*.pem` dentro de `cwd` → `R3 secrets`; `ssh-keygen -f ~/.ssh/id_x` → `R3 secrets`.
+- **Camino rápido y prefiltro de costo:** `resolve_lexical` omite `collapsed_one`/`collapsed_run` si no hay `..` y expansión; `scan_post_dotdot_cuts` se omite sin `..` ni `eval_full_as_abs_when_floating`; los sumideros exactos y nombres relativos simples en `cwd` normal vuelven antes de `resolve_lexical`; `classify_argv_secret` aplica un prefiltro sin asignaciones (`might_be_secret_argv_candidate`) cuando `!dir_state.secret_dir`.
+- **Límites deliberadamente fuera (T-22c-2b-3b-3b):** escritores por argumento sobre destinos no-credenciales (`tee`, `cp`, `mv`, `dd of=`, `sed -i`, `sort -o`, `touch`, `curl -o`, `flock`), `cwd` en `ak-host-guard` y ajustes de `is_home_like_abs`/profundidad, opciones de directorio de envoltorios (`env -C`, `sudo -D`) en `DirState`, `xargs -a` y here-strings bajo `xargs`, copia de raíz de home (`cp -r ~`), pisos `R2` de `find -exec`/`awk`/`sed r` y piso `R2` para `X=~/.ssh/id_rsa; cat "$X"`.
+
 

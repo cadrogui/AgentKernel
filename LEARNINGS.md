@@ -2954,3 +2954,24 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: para afirmar "exactamente N filas" en SQL usar `fetch_all` + `assert_eq!(rows.len(), N)` (o `COUNT(*)`), nunca `fetch_one`; y todo test de corte por plazo afirma tanto `runs.driver_outcome = 'cancelled'` (distinto de `'timeout'`) como el tiempo acotado desde el hito del flujo (nunca solo `timed_out == true`).
 - Trigger: `fetch_one` usado para verificar ausencia de corridas/filas extra; un test de vencimiento con `hang` que no afirma `driver_outcome` ni duración acotada desde el hito.
 - Aplicaciones: 1 (T-27 ronda 2: `crates/ak-worker/tests/idle_timeout.rs`, `crates/evals/tests/harness.rs`)
+
+### L-1118 · `routine_cleanup` en `ak-host-guard` puede tapar un piso `R3 secrets` si el comando ya era `R3 data_destruction` (T-22c-2b-3b-3a, 2026-12-26)
+- Síntoma: el test de propiedad sobre el corpus detectó que `docker compose -p ak-dec -f infra/docker-compose.yml down -v ~/.ssh/id_rsa` devolvía `Allow` en `ak-host-guard` pese a dar `R3` en el clasificador.
+- Causa raíz: `Classification::max` conserva el primer `R3` (`DataDestruction` de `down -v`) sobre el segundo (`Secrets` de `argv_secret_floor`); al no propagar `argv_secret_floor` dentro del piso `rfloor` devuelto por `classify_command_ctx_with_floor`, `host_guard` vio `routine_cleanup == true`, `rfloor == None` y `reason == DataDestruction` y dejó pasar el comando.
+- Regla: `classify_command_ctx_with_floor` propaga en su piso `rfloor` tanto `redirect_floor` como `argv_secret_floor` (también en el acierto de `simple_cache` cuando `cached.class == R3`), para que `routine_cleanup` nunca anule un piso `R3` por credenciales en `argv` ni por redirecciones.
+- Trigger: un comando permitido por `routine_cleanup` (`docker compose -p … down -v`, `rm -rf …/target`) al que se le añade un argumento de credenciales.
+- Aplicaciones: 1 (T-22c-2b-3b-3a: `crates/policy/src/rules.rs`, `crates/policy/src/host_guard.rs`, `crates/policy/tests/argv_secrets.rs`)
+
+### L-1119 · En un extractor de `argv`, filtrar esquemas URI (`scheme://`) antes de partir `origen:destino` por `:` (T-22c-2b-3b-3a, 2026-12-26)
+- Síntoma: al partir por `:` cualquier palabra donde algún segmento empieza por `/`, `~` o `.`, una URL remota como `https://curl.se/ca/cacert.pem` tiene `//curl.se/ca/cacert.pem` a la derecha de `:`, que empieza por `/` y termina en `.pem`.
+- Causa raíz: `:` es el separador tanto del esquema URI como de `origen:destino` en montajes/scp; si el corte por `:` corre antes del filtro de URLs, el sufijo `//…` se evalúa como ruta absoluta local.
+- Regla: en `for_each_argv_candidate`, detectar `scheme://` (pelando `file://[localhost]` e ignorando cualquier otro esquema) siempre antes de dividir por `:`.
+- Trigger: cualquier extractor léxico que combine extracción de `origen:destino` con exclusión de URLs remotas.
+- Aplicaciones: 1 (T-22c-2b-3b-3a: `crates/policy/src/rules.rs`)
+
+### L-1120 · Envoltorios internos de `classify_unwrapped` (`rtk Exec`, `flock Exec`, `eval`) deben delegar `argv_secret_floor` al comando desenvuelto (T-22c-2b-3b-3a, 2026-12-26)
+- Síntoma: aplicar `argv_secret_floor("rtk", args)` sobre todos los argumentos de `rtk ssh -i ~/.ssh/id_ed25519 host uptime` (o `eval ssh -i …`) no reconoce `-i` como opción exenta de `ssh` y dispara un falso positivo `R3 secrets`.
+- Causa raíz: `rtk Exec`, `flock Exec` y `eval` son envoltorios que reentran al clasificador con el programa real; evaluar los argumentos internos con el nombre del envoltorio saltea la tabla de consumidores exentos del programa interno.
+- Regla: `eval` delega todo su `argv` a `nested_with_redirects`, y `rtk Exec` / `flock Exec` aplican `argv_secret_floor` únicamente a su propio prefijo (`&args[..offset]`) dejando `&rest[offset..]` al reingreso en `classify_command_ctx`.
+- Trigger: reglas por programa sobre `argv` que corren antes de desenvolver `rtk`, `flock` o `eval`.
+- Aplicaciones: 1 (T-22c-2b-3b-3a: `crates/policy/src/rules.rs`)
