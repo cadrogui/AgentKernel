@@ -192,7 +192,7 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 
 ### Antes del gate
 
-- **RH-14 · Evals: cortar el proceso al vencer el caso y limpiar bases huérfanas.** Toca `crates/evals/src/runner.rs` y `crates/evals/src/main.rs`, `evals/baseline/prices.toml` (quitar la marca de borrador) y un `LICENSE` en `evals/issues/`. Aceptación: un caso que vence su `timeout_secs` no deja ningún proceso ni contenedor de la corrida vivo (test con el escenario `hang` del `claude` falso); al arrancar, `ak-evals` borra las bases `ak_evals_*` cuyo proceso dueño ya no existe. Tamaño S. **Hecha el 2026-12-25 (T-27, merge `e6175d8`).**
+- **RH-14 · Evals: cortar el proceso al vencer el caso y limpiar bases huérfanas.** Toca `crates/evals/src/runner.rs` y `crates/evals/src/main.rs`, `evals/baseline/prices.toml` (quitar la marca de borrador) y un `LICENSE` en `evals/issues/`. Aceptación: un caso que vence su `timeout_secs` no deja ningún proceso ni contenedor de la corrida vivo (test con el escenario `hang` del `claude` falso); al arrancar, `ak-evals` borra las bases `ak_evals_*` cuyo proceso dueño ya no existe. Tamaño S. **Hecha el 2026-12-26 (T-27, merge `e6175d8`).**
 - **RH-15 · Kit del baseline E0-S5.** Toca `evals/issues/`, `evals/baseline/`, `docs/evals/` y `crates/evals`. Lo que prepara el agente: plantilla y validador de los casos (con `verify_cmd` y `[provenance]`), guía de sanitización, guía para montar Paperclip con sus flags de ahorro y RTK, el formato de `evals/baseline/baseline.toml` y el script que recalcula las cifras desde los datos crudos. Aceptación: con datos crudos de ejemplo, el script produce `baseline.toml` y `docs/evals/baseline.md`, y `just evals fake-host` muestra la diferencia contra ese baseline. Tamaño M.
 
 ### Después
@@ -500,7 +500,7 @@ La primera corrida real tiene dos pasos. **Paso 1, humo:** un issue trivial con 
 - **Resolución:** la tabla congelada se aprueba (es copia de la tabla ya aprobada); CC0-1.0 para el set sintético, a ratificar; el workflow nocturno se queda; "entregado" sigue siendo `done` por verificadores hasta que exista el vínculo con el PR; el primer perfil real lo lanza Mikel, después de los dos arreglos.
 - **Firme desde el 2026-12-19:** ratificada por delegación de Mikel (sección 2).
 - **Tarea:** RH-14.
-- **Avance (T-27, merge `e6175d8`, 2026-12-25):** hechos los dos arreglos que esperaba el primer perfil real (corte al vencer el caso y limpieza de bases huérfanas). La tabla congelada quedó marcada como aprobada y el set sintético con `evals/issues/LICENSE` (CC0-1.0); para verlo: `git diff 317dff5 e6175d8 -- evals/`. Cambia la versión de precios de los evals a `evals-c76b99f28244`. Para revertir: `git revert -m 1 e6175d8`. Lo que sigue siendo tuyo: lanzar el primer perfil con la CLI real.
+- **Avance (T-27, merge `e6175d8`, 2026-12-26):** hechos los dos arreglos que esperaba el primer perfil real (corte al vencer el caso y limpieza de bases huérfanas). La tabla congelada quedó marcada como aprobada y el set sintético con `evals/issues/LICENSE` (CC0-1.0); para verlo: `git diff 317dff5 e6175d8 -- evals/`. Cambia la versión de precios de los evals a `evals-c76b99f28244`. Para revertir: `git revert -m 1 e6175d8`. Lo que sigue siendo tuyo: lanzar el primer perfil con la CLI real.
 
 #### H28 · Tools diferidas — DECIDIDO
 
