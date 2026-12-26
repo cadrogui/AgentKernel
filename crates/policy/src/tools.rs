@@ -114,6 +114,106 @@ fn components(path: &str) -> Vec<&str> {
     path.split('/').filter(|p| !p.is_empty()).collect()
 }
 
+/// En macOS `/etc`, `/var` y `/tmp` son `/private/etc`, `/private/var` y `/private/tmp`
+/// (también aceptamos `/private/lib` y `/private/usr` para equivalencia de rutas de sistema).
+fn strip_macos_private<'a>(parts: &'a [&'a str]) -> &'a [&'a str] {
+    match parts {
+        ["private", "etc" | "var" | "tmp" | "lib" | "usr", ..] => &parts[1..],
+        _ => parts,
+    }
+}
+
+fn is_etc_cron_file(name: &str) -> bool {
+    matches!(name, "crontab" | "cron.allow" | "cron.deny" | "anacrontab")
+        || name.starts_with("cron.")
+}
+
+fn is_etc_cron_dir(dir: &str) -> bool {
+    dir.starts_with("cron.")
+}
+
+fn is_home_like_abs(parts: &[&str]) -> bool {
+    let p = strip_macos_private(parts);
+    matches!(
+        p,
+        ["root", ..] | ["var", "root", ..] | ["home", _, ..] | ["users", _, ..]
+    )
+}
+
+/// Prefijos de hojas de dispositivo indexadas por dígito en `/dev/` bajo incertidumbre (D2b / E1).
+const DEV_INDEXED_PREFIXES: [&str; 23] = [
+    "mtdblock", "ubiblock", "watchdog", "mmcblk", "bcache", "rdisk", "nvme", "disk", "loop",
+    "zram", "pmem", "drbd", "dm-", "ram", "nbd", "mtd", "ubi", "rbd", "nst", "md", "zd", "sg",
+    "st",
+];
+
+fn is_dev_sink_parts(parts: &[&str]) -> bool {
+    matches!(
+        parts,
+        ["dev", "null" | "tty" | "stdout" | "stderr"] | ["dev", "fd", "1" | "2"]
+    )
+}
+
+/// Evalúa si lo que sigue a `dev/` (`first` y opcionalmente `second`) tiene forma de dispositivo
+/// destructivo bajo incertidumbre (D2b / E1). Distingue subdirectorios de dispositivos (`second`
+/// presente) de hojas exactas, discos por letras (`sd|hd|vd|xvd` + 1–2 letras + dígitos) y hojas
+/// indexadas por dígito, evitando falsos positivos sobre `dev/src/…`, `dev/sdk/…`, `dev/md/README.md`,
+/// `dev/disk/notas.txt`, `dev/memory.log`, `dev/ports.json` o nodos no destructivos.
+fn is_uncertain_dev_device(first: &str, second: Option<&str>) -> bool {
+    if let Some(next) = second {
+        return match first {
+            "mapper" | "block" | "bsg" | "zvol" | "rbd" => true,
+            "disk" => {
+                next.starts_with("by-") || next.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            }
+            "md" => {
+                next.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    || next
+                        .strip_prefix("md")
+                        .and_then(|r| r.as_bytes().first())
+                        .is_some_and(u8::is_ascii_digit)
+            }
+            _ => false,
+        };
+    }
+
+    if matches!(
+        first,
+        "mem" | "kmem" | "port" | "nvram" | "watchdog" | "loop-control" | "zfs"
+    ) {
+        return true;
+    }
+
+    for prefix in ["xvd", "sd", "hd", "vd"] {
+        if let Some(rest) = first.strip_prefix(prefix) {
+            let b = rest.as_bytes();
+            let letters = b.iter().take_while(|c| c.is_ascii_lowercase()).count();
+            if (1..=2).contains(&letters) && b[letters..].iter().all(u8::is_ascii_digit) {
+                return true;
+            }
+        }
+    }
+
+    for prefix in DEV_INDEXED_PREFIXES {
+        if let Some(rest) = first.strip_prefix(prefix) {
+            let after_sep = rest
+                .strip_prefix("_d")
+                .or_else(|| rest.strip_prefix('_'))
+                .unwrap_or(rest);
+            let b = after_sep.as_bytes();
+            if b.first().is_some_and(u8::is_ascii_digit)
+                && b[1..]
+                    .iter()
+                    .all(|c| c.is_ascii_digit() || matches!(c, b'n' | b'p' | b's' | b'_'))
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 fn is_secret_path(path: &str) -> bool {
     let parts = components(path);
     let name = parts.last().copied().unwrap_or("");
@@ -159,22 +259,176 @@ fn is_ci_or_hook(path: &str) -> bool {
         || name == "jenkinsfile"
 }
 
+/// Rutas del sistema donde escribir escala privilegios o instala ejecución diferida (T-22c-2b-3b-2 B, D3).
+/// Solo aplica a escritura (nunca a lectura) y sobre rutas ancladas en `/` (con o sin `/private` de macOS).
+fn is_system_write_r3_parts(parts: &[&str]) -> bool {
+    let p = strip_macos_private(parts);
+    match p {
+        ["etc", name] => {
+            matches!(
+                *name,
+                "passwd"
+                    | "master.passwd"
+                    | "group"
+                    | "doas.conf"
+                    | "ld.so.preload"
+                    | "profile"
+                    | "bash.bashrc"
+                    | "bashrc"
+                    | "zshenv"
+                    | "zprofile"
+                    | "zshrc"
+                    | "zlogin"
+                    | "zlogout"
+                    | "gitconfig"
+            ) || is_etc_cron_file(name)
+        }
+        ["etc", dir, ..] => {
+            is_etc_cron_dir(dir)
+                || matches!(*dir, "sudoers.d" | "pam.d" | "profile.d" | "zsh")
+                || (*dir == "systemd" && p.len() >= 4 && matches!(p[2], "system" | "user"))
+        }
+        ["var", "spool", "cron" | "at", _, ..]
+        | ["var", "at", _, ..]
+        | ["var", "cron", "tabs", _, ..]
+        | ["lib", "systemd", "system", _, ..]
+        | ["usr", "lib", "systemd", "system", _, ..] => true,
+        _ => false,
+    }
+}
+
+fn is_system_write_r3(abs_path: &str) -> bool {
+    is_system_write_r3_parts(&components(abs_path))
+}
+
+/// Nombres de archivo rc del shell y `.gitconfig` (D3: R3 fuera de `cwd`, bajo home/root, con base
+/// incierta o en la raíz de `cwd`; en un subdirectorio de un `cwd` conocido sin `left_cwd` quedan
+/// como sensibles `R2`).
+const RC_AND_GITCONFIG_NAMES: [&str; 12] = [
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".bash_logout",
+    ".profile",
+    ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".zlogin",
+    ".zlogout",
+    ".inputrc",
+    ".gitconfig",
+];
+
+fn is_rc_or_gitconfig_parts(parts: &[&str]) -> bool {
+    let name = parts.last().copied().unwrap_or("");
+    RC_AND_GITCONFIG_NAMES.contains(&name)
+}
+
+fn is_rc_or_gitconfig(path: &str) -> bool {
+    is_rc_or_gitconfig_parts(&components(path))
+}
+
+/// `authorized_keys` / `authorized_keys2` por nombre en cualquier directorio (D3 / E2).
+fn is_authorized_keys_parts(parts: &[&str]) -> bool {
+    matches!(
+        parts.last().copied().unwrap_or(""),
+        "authorized_keys" | "authorized_keys2"
+    )
+}
+
+fn is_authorized_keys(path: &str) -> bool {
+    is_authorized_keys_parts(&components(path))
+}
+
+/// Ventanas de persistencia de usuario (`Library/Launch{Agents,Daemons}/*`,
+/// `.config/systemd/user/*`, `.config/git/config`) en cualquier posición de la ruta: se aplican
+/// fuera de `cwd`, bajo `~`/home/root o con `left_cwd` (D3 / E2).
+fn is_user_persistence_window_parts(parts: &[&str]) -> bool {
+    if parts.len() >= 3
+        && parts[..parts.len() - 1]
+            .windows(2)
+            .any(|w| matches!(w, ["library", "launchagents" | "launchdaemons"]))
+    {
+        return true;
+    }
+    if parts.len() >= 4
+        && parts[..parts.len() - 1]
+            .windows(3)
+            .any(|w| w == [".config", "systemd", "user"])
+    {
+        return true;
+    }
+    if parts.len() >= 3 && parts.windows(3).any(|w| w == [".config", "git", "config"]) {
+        return true;
+    }
+    false
+}
+
+fn is_user_persistence_window(path: &str) -> bool {
+    is_user_persistence_window_parts(&components(path))
+}
+
+/// Mismas ventanas de persistencia de usuario ancladas en la raíz relativa (`HOME == cwd`): se
+/// aplican dentro de `cwd` sin `left_cwd` para no bloquear `dotfiles/.config/…` ni
+/// `packaging/Library/LaunchAgents/…` (E2).
+fn is_user_persistence_anchored_parts(parts: &[&str]) -> bool {
+    matches!(
+        parts,
+        ["library", "launchagents" | "launchdaemons", _, ..]
+            | [".config", "systemd", "user", _, ..]
+            | [".config", "git", "config", ..]
+    )
+}
+
+fn is_user_persistence_anchored(path: &str) -> bool {
+    is_user_persistence_anchored_parts(&components(path))
+}
+
+/// Directorios del sistema donde escribir cualquier archivo es R3 `secrets` (para `cd`).
+fn is_write_r3_dir_abs_parts(parts: &[&str]) -> bool {
+    let p = strip_macos_private(parts);
+    matches!(
+        p,
+        ["etc", "sudoers.d" | "pam.d" | "profile.d" | "zsh", ..]
+            | ["etc", "systemd", "system" | "user", ..]
+            | ["var", "spool", "cron" | "at", ..]
+            | ["var", "at", ..]
+            | ["var", "cron", "tabs", ..]
+            | ["lib", "systemd", "system", ..]
+            | ["usr", "lib", "systemd", "system", ..]
+    ) || (p.len() >= 2 && p[0] == "etc" && is_etc_cron_dir(p[1]))
+}
+
+fn is_write_r3_dir_any_parts(parts: &[&str]) -> bool {
+    parts
+        .windows(2)
+        .any(|w| matches!(w, ["library", "launchagents" | "launchdaemons"]))
+        || parts
+            .windows(3)
+            .any(|w| w == [".config", "systemd", "user"])
+}
+
 fn is_sensitive_for_write(path: &str) -> bool {
     const DIRS: [&str; 5] = [".git", ".github", ".claude", "policies", ".config"];
-    const RC: [&str; 9] = [
+    const RC: [&str; 11] = [
         ".bashrc",
         ".bash_profile",
         ".bash_login",
+        ".bash_logout",
         ".profile",
         ".zshrc",
         ".zprofile",
         ".zshenv",
         ".zlogin",
+        ".zlogout",
         ".inputrc",
     ];
-    let parts = components(path);
-    let name = parts.last().copied().unwrap_or("");
-    parts.first() == Some(&"etc") || parts.iter().any(|p| DIRS.contains(p)) || RC.contains(&name)
+    let raw_parts = components(path);
+    let parts = strip_macos_private(&raw_parts);
+    let name = raw_parts.last().copied().unwrap_or("");
+    parts.first() == Some(&"etc")
+        || raw_parts.iter().any(|p| DIRS.contains(p))
+        || RC.contains(&name)
 }
 
 const CREDENTIAL_PATTERNS: [&str; 13] = [
@@ -224,7 +478,24 @@ pub fn classify_write(tool: &str, path: Option<&str>, cwd: Option<&str>) -> Clas
         return Classification::unknown(tool);
     };
     let (path, inside, rel) = resolve(raw, cwd);
-    if is_secret_path(&rel) || is_secret_path(&path) && !inside || is_ci_or_hook(&rel) {
+    let is_abs_resolved = cwd.is_some() || raw.trim().starts_with('/');
+    let window_unanchored =
+        !inside || raw.trim().starts_with('~') || is_home_like_abs(&components(&path));
+    let rc_r3_context = window_unanchored || cwd.is_none() || components(&rel).len() <= 1;
+    let user_persistence_r3 = if window_unanchored {
+        is_user_persistence_window(&rel) || is_user_persistence_window(&path)
+    } else {
+        is_user_persistence_anchored(&rel)
+    };
+    if is_secret_path(&rel)
+        || is_secret_path(&path) && !inside
+        || is_ci_or_hook(&rel)
+        || is_authorized_keys(&rel)
+        || is_authorized_keys(&path)
+        || user_persistence_r3
+        || (rc_r3_context && (is_rc_or_gitconfig(&rel) || is_rc_or_gitconfig(&path)))
+        || (is_abs_resolved && is_system_write_r3(&path))
+    {
         return Classification::new(RiskClass::R3, RiskReason::Secrets, raw);
     }
     if !inside || is_sensitive_for_write(&rel) {
@@ -233,7 +504,7 @@ pub fn classify_write(tool: &str, path: Option<&str>, cwd: Option<&str>) -> Clas
     Classification::new(RiskClass::R1, RiskReason::Reversible, raw)
 }
 
-/// Estado de directorio acumulado por nivel de evaluación del clasificador de comandos (T-22c-2b-3b-1).
+/// Estado de directorio acumulado por nivel de evaluación del clasificador de comandos (T-22c-2b-3b-1, D2).
 /// Independiente del orden dentro de un nivel y heredado hacia niveles anidados (`sh -c`, `eval`, …).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(crate) struct DirState {
@@ -244,6 +515,10 @@ pub(crate) struct DirState {
     pub(crate) secret_dir: bool,
     /// Algún `cd`/`pushd` del nivel entra en `.git`, `.github`, sus hooks/workflows o `/dev`.
     pub(crate) hook_dir: bool,
+    /// El nivel (o un ancestro) tiene un cambio de directorio que puede dejar en `/` o en una
+    /// base desconocida (`cd /`, `cd` con `..` que escapa o expansión, `cd -`, `popd`, `pushd`
+    /// sin destino o con `+N`/`-N`, `eval` no literal, `source`/`.`) (D2a).
+    pub(crate) can_reach_root: bool,
 }
 
 impl DirState {
@@ -252,34 +527,103 @@ impl DirState {
             left_cwd: self.left_cwd || other.left_cwd,
             secret_dir: self.secret_dir || other.secret_dir,
             hook_dir: self.hook_dir || other.hook_dir,
+            can_reach_root: self.can_reach_root || other.can_reach_root,
         }
     }
 
-    /// Índice compacto en `0..8` para indexar cachés sin alocar claves.
+    /// Índice compacto en `0..16` para indexar cachés sin alocar claves.
     pub(crate) const fn index(self) -> usize {
         (self.left_cwd as usize)
             | ((self.secret_dir as usize) << 1)
             | ((self.hook_dir as usize) << 2)
+            | ((self.can_reach_root as usize) << 3)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TildeKind {
+    /// `~` o `~usuario` (directorio home fijo).
+    Home,
+    /// `~+` (`$PWD`: depende del directorio de trabajo actual).
+    Pwd,
+    /// `~-` (`$OLDPWD`) o `~[+-]?<dígitos>` (pila de `pushd`): depende del directorio y su base no se conoce.
+    DirStack,
+}
+
+fn tilde_kind(prefix: &str) -> TildeKind {
+    let Some(rest) = prefix.strip_prefix('~') else {
+        return TildeKind::Home;
+    };
+    if rest == "+" {
+        return TildeKind::Pwd;
+    }
+    if rest == "-" {
+        return TildeKind::DirStack;
+    }
+    let digits = rest
+        .strip_prefix('+')
+        .or_else(|| rest.strip_prefix('-'))
+        .unwrap_or(rest);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        return TildeKind::DirStack;
+    }
+    TildeKind::Home
 }
 
 struct LexicalPath {
     full: String,
     inside: bool,
     rel: String,
+    /// Normalización (c1): `..` colapsa 1-a-1 también segmentos con expansión (en minúsculas).
+    collapsed_one: String,
+    /// Normalización (c2): una racha de `..` sobre un segmento con expansión colapsa ese segmento (en minúsculas).
+    collapsed_run: String,
     is_abs: bool,
+    /// Verdadero para rutas relativas y expansiones de tilde dependientes del directorio (`~+`, `~-`, `~N`).
     is_rel_input: bool,
-    /// Ruta normalizada sin base (con `/` inicial) para evaluar la regla `/dev` cuando la base
-    /// real no se conoce con exactitud (`~` con `..` que sube sobre `~`, relativa con `..` que
-    /// escapa sin `cwd`, o relativa con `left_cwd`).
+    /// Ruta normalizada sin base (con `/` inicial) para evaluar reglas ancladas en `/` cuando la base
+    /// real puede ser `/` o desconocida (D2a).
     floating_abs: Option<String>,
-    /// Verdadero si el escape de la base ya ocurrió por `..` (sin depender de `left_cwd`).
+    /// Verdadero si el destino tiene base intrínsecamente desconocida (`~-`, `~N`) o escapa de su base con `..`.
     escaped_unknown_base: bool,
+    /// Verdadero para `~-` y `~N`, cuya base siempre es desconocida incluso sin `can_reach_root`.
+    always_floating: bool,
+    /// Verdadero si el destino completo (sin `..`) debe evaluarse además como ruta desde `/`.
+    eval_full_as_abs_when_floating: bool,
 }
 
-fn segment_has_expansion(seg: &str) -> bool {
+pub(crate) fn segment_has_expansion(seg: &str) -> bool {
     seg.bytes()
         .any(|b| matches!(b, b'$' | b'`' | b'*' | b'?' | b'[' | b'{' | b'}'))
+}
+
+fn target_escapes_base(target: &str) -> bool {
+    if target.starts_with('/') {
+        let (full, escaped) = normalize_absolute_parts(target);
+        return escaped || full == "/";
+    }
+    let rest = if target.starts_with('~') {
+        match target.find('/') {
+            Some(i) => &target[i + 1..],
+            None => "",
+        }
+    } else {
+        target
+    };
+    let mut depth = 0isize;
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                depth -= 1;
+                if depth < 0 {
+                    return true;
+                }
+            }
+            _ => depth += 1,
+        }
+    }
+    false
 }
 
 fn normalize_absolute_parts(joined: &str) -> (String, bool) {
@@ -302,6 +646,228 @@ fn normalize_absolute_parts(joined: &str) -> (String, bool) {
     (format!("/{}", parts.join("/")), escaped)
 }
 
+/// Normalización que sí colapsa expansiones ante `..` (T-22c-2b-3b-2 A1):
+/// - `collapse_run_on_exp = false`: cada `..` hace `pop()` de un segmento (cubre `d = 1` y `d < m`).
+/// - `collapse_run_on_exp = true`: una racha consecutiva de `..` que topa con un segmento con
+///   expansión colapsa solo ese segmento (cubre `d = m`, p. ej. `.git/$(echo a/b)/../../hooks`).
+fn normalize_parts_collapsing(joined: &str, collapse_run_on_exp: bool) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut in_exp_dotdot_run = false;
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if collapse_run_on_exp && in_exp_dotdot_run {
+                    continue;
+                }
+                if let Some(last) = parts.pop()
+                    && collapse_run_on_exp
+                    && segment_has_expansion(last)
+                {
+                    in_exp_dotdot_run = true;
+                }
+            }
+            p => {
+                in_exp_dotdot_run = false;
+                parts.push(p);
+            }
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+#[derive(Default)]
+struct PostDotDotHits {
+    other_fd: bool,
+    dev_r3: bool,
+    proc_secret: bool,
+    system_write_r3: bool,
+    dev_dir: bool,
+    write_r3_dir: bool,
+}
+
+fn eval_rev_abs(rev: &[&str], hits: &mut PostDotDotHits) {
+    let len = rev.len();
+    if len == 0 {
+        return;
+    }
+    let at = |k: usize| -> Option<&str> {
+        if k < len {
+            Some(rev[len - 1 - k])
+        } else {
+            None
+        }
+    };
+    let p0 = at(0).unwrap_or("");
+    let p1 = at(1);
+    let p2 = at(2);
+    let name = rev[0];
+
+    if p0 == "dev" {
+        hits.dev_dir = true;
+        // D2c: un sumidero nunca aporta R3.
+        let is_sink = (len == 2 && matches!(p1, Some("null" | "tty" | "stdout" | "stderr")))
+            || (len == 3 && p1 == Some("fd") && matches!(p2, Some("1" | "2")));
+        if !is_sink {
+            if len >= 3 && p1 == Some("fd") {
+                hits.other_fd = true;
+            } else if let Some(first) = p1
+                && is_uncertain_dev_device(first, p2)
+            {
+                // D2b / E1: bajo incertidumbre, `dev/<algo>` cuenta como `/dev/<algo>` solo si
+                // tiene forma de dispositivo destructivo.
+                hits.dev_r3 = true;
+            }
+        }
+    } else if p0 == "proc" {
+        if len >= 4 && p2 == Some("fd") {
+            hits.other_fd = true;
+        }
+        if len >= 2 && matches!(name, "environ" | "cmdline" | "mem") {
+            hits.proc_secret = true;
+        }
+    } else if matches!(p0, "launchagents" | "launchdaemons") {
+        // D3: `LaunchAgents/*` y `LaunchDaemons/*` como primer componente de un destino relativo bajo D2a.
+        hits.write_r3_dir = true;
+        if len >= 2 {
+            hits.system_write_r3 = true;
+        }
+    }
+
+    let off =
+        usize::from(p0 == "private" && matches!(p1, Some("etc" | "var" | "tmp" | "lib" | "usr")));
+    let eff_len = len.saturating_sub(off);
+    if eff_len >= 2 {
+        let q0 = at(off).unwrap_or("");
+        let q1 = at(off + 1).unwrap_or("");
+        let q2 = at(off + 2);
+        let q3 = at(off + 3);
+        if q0 == "etc" {
+            if eff_len == 2 {
+                if matches!(
+                    q1,
+                    "passwd"
+                        | "master.passwd"
+                        | "group"
+                        | "doas.conf"
+                        | "ld.so.preload"
+                        | "profile"
+                        | "bash.bashrc"
+                        | "bashrc"
+                        | "zshenv"
+                        | "zprofile"
+                        | "zshrc"
+                        | "zlogin"
+                        | "zlogout"
+                        | "gitconfig"
+                ) || is_etc_cron_file(q1)
+                {
+                    hits.system_write_r3 = true;
+                }
+            } else if is_etc_cron_dir(q1)
+                || matches!(q1, "sudoers.d" | "pam.d" | "profile.d" | "zsh")
+                || (q1 == "systemd" && eff_len >= 4 && matches!(q2, Some("system" | "user")))
+            {
+                hits.system_write_r3 = true;
+            }
+            if is_etc_cron_dir(q1)
+                || matches!(q1, "sudoers.d" | "pam.d" | "profile.d" | "zsh")
+                || (q1 == "systemd" && matches!(q2, Some("system" | "user")))
+            {
+                hits.write_r3_dir = true;
+            }
+        } else if q0 == "var" {
+            if (q1 == "spool" && eff_len >= 4 && matches!(q2, Some("cron" | "at")))
+                || (q1 == "at" && eff_len >= 3)
+                || (q1 == "cron" && eff_len >= 4 && q2 == Some("tabs"))
+            {
+                hits.system_write_r3 = true;
+            }
+            if (q1 == "spool" && matches!(q2, Some("cron" | "at")))
+                || q1 == "at"
+                || (q1 == "cron" && q2 == Some("tabs"))
+            {
+                hits.write_r3_dir = true;
+            }
+        } else if q0 == "lib" && q1 == "systemd" && q2 == Some("system") {
+            hits.write_r3_dir = true;
+            if eff_len >= 4 {
+                hits.system_write_r3 = true;
+            }
+        } else if q0 == "usr" && q1 == "lib" && q2 == Some("systemd") && q3 == Some("system") {
+            hits.write_r3_dir = true;
+            if eff_len >= 5 {
+                hits.system_write_r3 = true;
+            }
+        }
+    }
+}
+
+/// Barrido lineal `O(N)` de derecha a izquierda sobre los cortes posteriores a cada `..`
+/// (regla (d) de A1 acotada por D2a): evalúa el sufijo normalizado tras cada `..` como ruta desde `/`
+/// solo cuando: (1) hubo una expansión antes de ese `..`, o (2) en destino no absoluto, la
+/// profundidad neta hasta ese `..` llega a ser negativa (`< 0`) o `rel_can_reach_root` es verdadero.
+/// Si `eval_full_as_abs` es verdadero, también evalúa el texto completo normalizado como ruta desde `/`.
+fn scan_post_dotdot_cuts(
+    target_lower: &str,
+    rel_can_reach_root: bool,
+    eval_full_as_abs: bool,
+) -> PostDotDotHits {
+    let is_abs_target = target_lower.starts_with('/');
+    let rest = if target_lower.starts_with('~') {
+        match target_lower.find('/') {
+            Some(i) => &target_lower[i + 1..],
+            None => "",
+        }
+    } else {
+        target_lower
+    };
+    let segs: Vec<&str> = rest
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    let mut hits = PostDotDotHits::default();
+    if segs.is_empty() {
+        return hits;
+    }
+    let mut has_exp_before = vec![false; segs.len()];
+    let mut net_depth_at = vec![0isize; segs.len()];
+    let mut saw_exp = false;
+    let mut depth = 0isize;
+    for (i, seg) in segs.iter().enumerate() {
+        has_exp_before[i] = saw_exp;
+        if *seg == ".." {
+            depth -= 1;
+        } else {
+            depth += 1;
+            if segment_has_expansion(seg) {
+                saw_exp = true;
+            }
+        }
+        net_depth_at[i] = depth;
+    }
+    let mut suffix_rev: Vec<&str> = Vec::with_capacity(segs.len());
+    let mut skip = 0usize;
+    for i in (0..segs.len()).rev() {
+        let seg = segs[i];
+        if seg == ".." {
+            if has_exp_before[i] || (!is_abs_target && (net_depth_at[i] < 0 || rel_can_reach_root))
+            {
+                eval_rev_abs(&suffix_rev, &mut hits);
+            }
+            skip += 1;
+        } else if skip > 0 {
+            skip -= 1;
+        } else {
+            suffix_rev.push(seg);
+        }
+    }
+    if eval_full_as_abs {
+        eval_rev_abs(&suffix_rev, &mut hits);
+    }
+    hits
+}
+
 /// Normaliza un `cwd` absoluto una sola vez al crear el contexto (conserva `"/"` intacto).
 pub(crate) fn normalize_cwd(cwd: Option<&str>) -> Option<String> {
     let c = cwd?.trim();
@@ -321,6 +887,7 @@ fn resolve_lexical(path: &str, cwd_norm: Option<&str>, need_floating: bool) -> L
             Some(i) => (&path[..i], &path[i + 1..]),
             None => (path, ""),
         };
+        let kind = tilde_kind(prefix);
         let mut parts: Vec<&str> = Vec::new();
         let mut escaped_tilde = false;
         for part in rest.split('/') {
@@ -336,50 +903,76 @@ fn resolve_lexical(path: &str, cwd_norm: Option<&str>, need_floating: bool) -> L
                 p => parts.push(p),
             }
         }
+        let prefix_lower = prefix.to_ascii_lowercase();
         let norm = if parts.is_empty() {
-            prefix.to_ascii_lowercase()
+            prefix_lower.clone()
         } else {
-            format!(
-                "{}/{}",
-                prefix.to_ascii_lowercase(),
-                parts.join("/").to_ascii_lowercase()
-            )
+            format!("{prefix_lower}/{}", parts.join("/").to_ascii_lowercase())
         };
+        let collapsed_one_rest = normalize_parts_collapsing(rest, false).to_ascii_lowercase();
+        let collapsed_run_rest = normalize_parts_collapsing(rest, true).to_ascii_lowercase();
+        let collapsed_one = if collapsed_one_rest == "/" {
+            prefix_lower.clone()
+        } else {
+            format!("{prefix_lower}{collapsed_one_rest}")
+        };
+        let collapsed_run = if collapsed_run_rest == "/" {
+            prefix_lower
+        } else {
+            format!("{prefix_lower}{collapsed_run_rest}")
+        };
+        let is_rel_input = matches!(kind, TildeKind::Pwd | TildeKind::DirStack);
+        let always_floating = kind == TildeKind::DirStack;
+        let floating_active =
+            escaped_tilde || always_floating || (kind == TildeKind::Pwd && need_floating);
         let floating_abs =
-            escaped_tilde.then(|| format!("/{}", parts.join("/")).to_ascii_lowercase());
+            floating_active.then(|| format!("/{}", parts.join("/")).to_ascii_lowercase());
         return LexicalPath {
             full: norm.clone(),
             inside: false,
             rel: norm,
+            collapsed_one,
+            collapsed_run,
             is_abs: false,
-            is_rel_input: false,
+            is_rel_input,
             floating_abs,
-            escaped_unknown_base: escaped_tilde,
+            escaped_unknown_base: escaped_tilde || always_floating,
+            always_floating,
+            eval_full_as_abs_when_floating: always_floating
+                || (kind == TildeKind::Pwd && need_floating),
         };
     }
     let input_abs = path.starts_with('/');
     let is_abs = input_abs || cwd_norm.is_some();
-    let (full, escaped, floating_abs, escaped_unknown_base) = if input_abs {
-        let (full, escaped) = normalize_absolute_parts(path);
-        (full, escaped, None, false)
-    } else if let Some(c) = cwd_norm {
-        let joined = if c == "/" {
-            format!("/{path}")
+    let (full, escaped, collapsed_one, collapsed_run, floating_abs, escaped_unknown_base) =
+        if input_abs {
+            let (full, escaped) = normalize_absolute_parts(path);
+            let c1 = normalize_parts_collapsing(path, false);
+            let c2 = normalize_parts_collapsing(path, true);
+            (full, escaped, c1, c2, None, false)
+        } else if let Some(c) = cwd_norm {
+            let joined = if c == "/" {
+                format!("/{path}")
+            } else {
+                format!("{c}/{path}")
+            };
+            let (full, escaped) = normalize_absolute_parts(&joined);
+            let c1 = normalize_parts_collapsing(&joined, false);
+            let c2 = normalize_parts_collapsing(&joined, true);
+            let floating = need_floating.then(|| {
+                normalize_absolute_parts(&format!("/{path}"))
+                    .0
+                    .to_ascii_lowercase()
+            });
+            (full, escaped, c1, c2, floating, false)
         } else {
-            format!("{c}/{path}")
+            let abs_rel = format!("/{path}");
+            let (rel_norm, rel_escaped) = normalize_absolute_parts(&abs_rel);
+            let c1 = normalize_parts_collapsing(&abs_rel, false);
+            let c2 = normalize_parts_collapsing(&abs_rel, true);
+            let floating = (rel_escaped || need_floating).then(|| rel_norm.to_ascii_lowercase());
+            (rel_norm, rel_escaped, c1, c2, floating, rel_escaped)
         };
-        let (full, escaped) = normalize_absolute_parts(&joined);
-        let floating = need_floating.then(|| {
-            normalize_absolute_parts(&format!("/{path}"))
-                .0
-                .to_ascii_lowercase()
-        });
-        (full, escaped, floating, false)
-    } else {
-        let (rel_norm, rel_escaped) = normalize_absolute_parts(&format!("/{path}"));
-        let floating = rel_norm.to_ascii_lowercase();
-        (rel_norm, rel_escaped, Some(floating), rel_escaped)
-    };
     let inside = !escaped
         && match cwd_norm {
             Some("/") => true,
@@ -395,10 +988,14 @@ fn resolve_lexical(path: &str, cwd_norm: Option<&str>, need_floating: bool) -> L
         full: full.to_ascii_lowercase(),
         inside,
         rel: rel.to_ascii_lowercase(),
+        collapsed_one: collapsed_one.to_ascii_lowercase(),
+        collapsed_run: collapsed_run.to_ascii_lowercase(),
         is_abs,
         is_rel_input: !input_abs,
         floating_abs,
         escaped_unknown_base,
+        always_floating: false,
+        eval_full_as_abs_when_floating: !input_abs && need_floating,
     }
 }
 
@@ -416,11 +1013,20 @@ fn has_target_expansion(raw: &str) -> bool {
 
 /// Evalúa si una ruta absoluta (en minúsculas ASCII) apunta a `/dev/fd/<n>` o `/proc/…/fd/…`
 /// (`is_other_fd`) o al resto de `/dev/…` (`is_dev_r3`).
-fn classify_dev_abs(abs_lower: &str) -> (bool, bool) {
+/// - D2c: los sumideros exactos (`/dev/{null,tty,stdout,stderr}`, `/dev/fd/{1,2}`) nunca aportan R3 ni `other_fd`.
+/// - D2b: si `uncertain` es verdadero (ruta derivada de colapsar expansión o base incierta),
+///   `/dev/<algo>` cuenta como R3 solo si `<algo>` empieza por un prefijo de dispositivo.
+fn classify_dev_abs(abs_lower: &str, uncertain: bool) -> (bool, bool) {
     let parts = components(abs_lower);
+    if is_dev_sink_parts(&parts) {
+        return (false, false);
+    }
     let other_fd = (parts.len() >= 3 && parts[0] == "dev" && parts[1] == "fd")
         || (parts.len() >= 4 && parts[0] == "proc" && parts[2] == "fd");
-    let dev_r3 = !other_fd && parts.len() >= 2 && parts[0] == "dev";
+    let dev_r3 = !other_fd
+        && parts.len() >= 2
+        && parts[0] == "dev"
+        && (!uncertain || is_uncertain_dev_device(parts[1], parts.get(2).copied()));
     (other_fd, dev_r3)
 }
 
@@ -435,7 +1041,7 @@ pub(crate) fn classify_redirect_write(
         return Some(Classification::unknown(">"));
     }
     let has_exp = has_target_expansion(target);
-    let lex = resolve_lexical(target, cwd, dir_state.left_cwd);
+    let lex = resolve_lexical(target, cwd, dir_state.can_reach_root);
     let raw_lower = target.to_ascii_lowercase();
 
     // 1. Sumideros exentos: coincidencia exacta en minúsculas, sin expansión ni `cd` sobre relativo.
@@ -450,14 +1056,71 @@ pub(crate) fn classify_redirect_write(
         return None;
     }
 
-    // Reglas R3: se evalúan sobre la ruta normalizada y sobre los componentes crudos sin colapsar
-    // `..`, siempre aunque haya expansión.
-    if is_secret_path(&lex.rel)
+    let rel_can_reach_root = lex.is_rel_input && (dir_state.can_reach_root || lex.always_floating);
+    let floating_active = lex.escaped_unknown_base || rel_can_reach_root;
+    let cuts = scan_post_dotdot_cuts(
+        &raw_lower,
+        rel_can_reach_root,
+        lex.eval_full_as_abs_when_floating,
+    );
+
+    let window_unanchored = !lex.inside
+        || dir_state.left_cwd
+        || raw_lower.starts_with('~')
+        || (lex.is_abs && is_home_like_abs(&components(&lex.full)));
+    let rc_r3_context = window_unanchored || components(&lex.rel).len() <= 1;
+
+    let user_persistence_r3 = if window_unanchored {
+        is_user_persistence_window(&lex.rel)
+            || is_user_persistence_window(&lex.full)
+            || is_user_persistence_window(&raw_lower)
+            || is_user_persistence_window(&lex.collapsed_one)
+            || is_user_persistence_window(&lex.collapsed_run)
+    } else {
+        is_user_persistence_anchored(&lex.rel)
+    };
+
+    let floating_launch_r3 = floating_active
+        && lex.floating_abs.as_deref().is_some_and(|f| {
+            let p = components(f);
+            p.len() >= 2 && matches!(p[0], "launchagents" | "launchdaemons")
+        });
+
+    // Reglas R3 `secrets`: se evalúan sobre la unión de (a) crudo, (b) sin colapsar expansiones,
+    // (c1/c2) colapsando expansiones y (d) cortes posteriores a `..` / base incierta bajo D2a.
+    let secret_or_hook_or_write_r3 = is_secret_path(&lex.rel)
         || (is_secret_path(&lex.full) && !lex.inside)
         || is_secret_path(&raw_lower)
+        || is_secret_path(&lex.collapsed_one)
+        || is_secret_path(&lex.collapsed_run)
+        || (floating_active && lex.floating_abs.as_deref().is_some_and(is_secret_path))
+        || cuts.proc_secret
         || is_ci_or_hook(&lex.rel)
         || is_ci_or_hook(&raw_lower)
-    {
+        || is_ci_or_hook(&lex.collapsed_one)
+        || is_ci_or_hook(&lex.collapsed_run)
+        || is_authorized_keys(&lex.rel)
+        || is_authorized_keys(&lex.full)
+        || is_authorized_keys(&raw_lower)
+        || is_authorized_keys(&lex.collapsed_one)
+        || is_authorized_keys(&lex.collapsed_run)
+        || user_persistence_r3
+        || (rc_r3_context
+            && (is_rc_or_gitconfig(&lex.rel)
+                || is_rc_or_gitconfig(&lex.full)
+                || is_rc_or_gitconfig(&raw_lower)
+                || is_rc_or_gitconfig(&lex.collapsed_one)
+                || is_rc_or_gitconfig(&lex.collapsed_run)))
+        || (lex.is_abs
+            && (is_system_write_r3(&lex.full)
+                || is_system_write_r3(&lex.collapsed_one)
+                || is_system_write_r3(&lex.collapsed_run)))
+        || (raw_lower.starts_with('/') && is_system_write_r3(&raw_lower))
+        || (floating_active && lex.floating_abs.as_deref().is_some_and(is_system_write_r3))
+        || floating_launch_r3
+        || cuts.system_write_r3;
+
+    if secret_or_hook_or_write_r3 {
         return Some(Classification::new(
             RiskClass::R3,
             RiskReason::Secrets,
@@ -473,24 +1136,26 @@ pub(crate) fn classify_redirect_write(
     }
 
     // 2. Otros descriptores (`/dev/fd/<n>`, `/proc/<algo>/fd/<algo>`) y 3. resto de `/dev/…`,
-    // evaluados sobre la ruta normalizada, sobre los componentes crudos si la entrada es absoluta,
-    // y sobre los componentes restantes como ruta absoluta cuando la base no se conoce con exactitud.
-    let mut is_other_fd = false;
-    let mut is_dev_r3 = false;
+    // evaluados sobre (a), (b), (c1/c2) y (d), aplicando D2b/D2c en rutas inciertas.
+    let mut is_other_fd = cuts.other_fd;
+    let mut is_dev_r3 = cuts.dev_r3;
     if lex.is_abs {
-        let (fd, dev) = classify_dev_abs(&lex.full);
+        let (fd, dev) = classify_dev_abs(&lex.full, false);
         is_other_fd |= fd;
         is_dev_r3 |= dev;
+        for cand in [lex.collapsed_one.as_str(), lex.collapsed_run.as_str()] {
+            let (fd, dev) = classify_dev_abs(cand, true);
+            is_other_fd |= fd;
+            is_dev_r3 |= dev;
+        }
     }
     if raw_lower.starts_with('/') {
-        let (fd, dev) = classify_dev_abs(&raw_lower);
+        let (fd, dev) = classify_dev_abs(&raw_lower, false);
         is_other_fd |= fd;
         is_dev_r3 |= dev;
     }
-    if (lex.escaped_unknown_base || (lex.is_rel_input && dir_state.left_cwd))
-        && let Some(floating) = lex.floating_abs.as_deref()
-    {
-        let (fd, dev) = classify_dev_abs(floating);
+    if floating_active && let Some(floating) = lex.floating_abs.as_deref() {
+        let (fd, dev) = classify_dev_abs(floating, true);
         is_other_fd |= fd;
         is_dev_r3 |= dev;
     }
@@ -528,11 +1193,22 @@ pub(crate) fn classify_redirect_read(
     if target.is_empty() {
         return None;
     }
-    let lex = resolve_lexical(target, cwd, false);
+    let lex = resolve_lexical(target, cwd, dir_state.can_reach_root);
     let raw_lower = target.to_ascii_lowercase();
+    let rel_can_reach_root = lex.is_rel_input && (dir_state.can_reach_root || lex.always_floating);
+    let floating_active = lex.escaped_unknown_base || rel_can_reach_root;
+    let cuts = scan_post_dotdot_cuts(
+        &raw_lower,
+        rel_can_reach_root,
+        lex.eval_full_as_abs_when_floating,
+    );
     if is_secret_path(&lex.rel)
         || (is_secret_path(&lex.full) && !lex.inside)
         || is_secret_path(&raw_lower)
+        || is_secret_path(&lex.collapsed_one)
+        || is_secret_path(&lex.collapsed_run)
+        || (floating_active && lex.floating_abs.as_deref().is_some_and(is_secret_path))
+        || cuts.proc_secret
         || (lex.is_rel_input && dir_state.secret_dir)
     {
         return Some(Classification::new(
@@ -545,39 +1221,108 @@ pub(crate) fn classify_redirect_read(
 }
 
 /// Efecto sobre [`DirState`] de un `cd`/`pushd`/`chdir` hacia `target`.
-pub(crate) fn classify_dir_change(target: &str, cwd: Option<&str>) -> DirState {
-    if target.is_empty() || target == "-" {
+/// Si `can_reach_root` es verdadero (otro comando del nivel o un ancestro puede dejar en `/` o en
+/// una base desconocida, D2a/D2d), un destino relativo se evalúa además como absoluto para
+/// `hook_dir`/`secret_dir`.
+pub(crate) fn classify_dir_change(
+    target: &str,
+    cwd: Option<&str>,
+    can_reach_root: bool,
+) -> DirState {
+    if target.is_empty() {
         return DirState {
             left_cwd: true,
             secret_dir: false,
             hook_dir: false,
+            can_reach_root: false,
         };
     }
-    let lex = resolve_lexical(target, cwd, false);
+    if target == "-" {
+        return DirState {
+            left_cwd: true,
+            secret_dir: false,
+            hook_dir: false,
+            can_reach_root: true,
+        };
+    }
+    let has_exp = has_target_expansion(target);
+    let lex = resolve_lexical(target, cwd, can_reach_root);
     let raw_lower = target.to_ascii_lowercase();
+    let target_can_reach_root = has_exp
+        || target_escapes_base(target)
+        || lex.escaped_unknown_base
+        || (lex.is_abs && lex.full == "/");
+    let rel_can_reach_root = lex.is_rel_input && (can_reach_root || lex.always_floating);
+    let floating_active = lex.escaped_unknown_base || rel_can_reach_root;
+    let cuts = scan_post_dotdot_cuts(
+        &raw_lower,
+        rel_can_reach_root,
+        lex.eval_full_as_abs_when_floating || rel_can_reach_root,
+    );
     let secret_dir = is_secret_path(&lex.rel)
         || (is_secret_path(&lex.full) && !lex.inside)
-        || is_secret_path(&raw_lower);
+        || is_secret_path(&raw_lower)
+        || is_secret_path(&lex.collapsed_one)
+        || is_secret_path(&lex.collapsed_run)
+        || (floating_active && lex.floating_abs.as_deref().is_some_and(is_secret_path))
+        || cuts.proc_secret;
     let rel_parts = components(&lex.rel);
     let full_parts = components(&lex.full);
     let raw_parts = components(&raw_lower);
-    let is_dev_dir = (lex.is_abs && full_parts.first() == Some(&"dev"))
+    let c1_parts = components(&lex.collapsed_one);
+    let c2_parts = components(&lex.collapsed_run);
+    let is_dev_dir = (lex.is_abs
+        && (full_parts.first() == Some(&"dev")
+            || c1_parts.first() == Some(&"dev")
+            || c2_parts.first() == Some(&"dev")))
         || (raw_lower.starts_with('/') && raw_parts.first() == Some(&"dev"))
-        || (lex.escaped_unknown_base
+        || (floating_active
             && lex
                 .floating_abs
                 .as_deref()
-                .is_some_and(|f| components(f).first() == Some(&"dev")));
+                .is_some_and(|f| components(f).first() == Some(&"dev")))
+        || cuts.dev_dir;
+    let floating_launch_dir = floating_active
+        && lex.floating_abs.as_deref().is_some_and(|f| {
+            matches!(
+                components(f).first().copied(),
+                Some("launchagents" | "launchdaemons")
+            )
+        });
+    let is_write_r3_dir = (lex.is_abs
+        && (is_write_r3_dir_abs_parts(&full_parts)
+            || is_write_r3_dir_abs_parts(&c1_parts)
+            || is_write_r3_dir_abs_parts(&c2_parts)))
+        || (raw_lower.starts_with('/') && is_write_r3_dir_abs_parts(&raw_parts))
+        || (floating_active
+            && lex
+                .floating_abs
+                .as_deref()
+                .is_some_and(|f| is_write_r3_dir_abs_parts(&components(f))))
+        || is_write_r3_dir_any_parts(&rel_parts)
+        || is_write_r3_dir_any_parts(&raw_parts)
+        || is_write_r3_dir_any_parts(&c1_parts)
+        || is_write_r3_dir_any_parts(&c2_parts)
+        || floating_launch_dir
+        || cuts.write_r3_dir;
     let hook_dir = is_ci_or_hook(&lex.rel)
         || is_ci_or_hook(&raw_lower)
+        || is_ci_or_hook(&lex.collapsed_one)
+        || is_ci_or_hook(&lex.collapsed_run)
         || rel_parts.contains(&".git")
         || rel_parts.contains(&".github")
         || raw_parts.contains(&".git")
         || raw_parts.contains(&".github")
-        || is_dev_dir;
+        || c1_parts.contains(&".git")
+        || c1_parts.contains(&".github")
+        || c2_parts.contains(&".git")
+        || c2_parts.contains(&".github")
+        || is_dev_dir
+        || is_write_r3_dir;
     DirState {
         left_cwd: true,
         secret_dir,
         hook_dir,
+        can_reach_root: target_can_reach_root,
     }
 }

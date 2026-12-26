@@ -2857,3 +2857,39 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Trigger: agregar una llamada a `charge_redirect_scan` o a un helper de clasificación dentro de una función invocada en bucles de `classify_command_ctx` o atajos de `host_guard`.
 - Aplicaciones: 1 (T-22c-2b-3b-1 ronda 2)
 
+### L-1112 · Subir una regla de nombre de archivo puede tapar un test de directorio existente (T-22c-2b-3b-2, 2026-12-25)
+- Síntoma: al promover `authorized_keys` como nombre de archivo en cualquier directorio a `R3 secrets` (Parte B), la mutación del coordinador `y10-pushd-no-cuenta` (`"cd" | "pushd"` → `"cd"`) dejó de ser detectada porque todos los casos de prueba con `pushd` escribían en `authorized_keys`.
+- Causa raíz: variante de L-1103: dos reglas independientes (`pushd ~/.ssh` por directorio y `authorized_keys` por nombre) producen `R3 secrets` sobre la misma entrada; al añadir la segunda, los casos viejos dejaron de ejercitar la primera en aislamiento.
+- Regla: cuando se agrega una regla más amplia (por nombre de archivo o patrón global), correr las mutaciones de las reglas previas y asegurar al menos un caso por regla previa cuyo archivo/destino no dispare la regla nueva (p. ej. `pushd ~/.aws && cat < ~0/config` y `pushd .git/hooks && echo x > pre-commit`).
+- Trigger: añadir una regla de clasificación en `crates/policy/src/tools.rs` que aplica en cualquier directorio.
+- Aplicaciones: 1 (T-22c-2b-3b-2: casos `pushd` sin `authorized_keys` en `crates/policy/tests/fixtures/redirect_risk.toml`)
+
+### L-1113 · Pelar palabras `eval` consecutivas sin pasar por el lexer pierde capas de comillas (T-22c-2b-3b-2 r2, 2026-12-25)
+- Síntoma: en la ronda 1, `peel_leading_evals` eliminaba palabras `"eval"` consecutivas antes de llamar a `shell::parse_with_mode`, bajando `eval eval '"cd ~/.aws"' && cat < config` de `R3 secrets` (en la partida `4b95fca`) a `R0 read_only` porque el argumento interior se parseaba una sola vez como palabra única `"cd ~/.aws"`.
+- Causa raíz: en POSIX/Bash, cada `eval` ejecuta una pasada léxica completa que quita una capa de comillas o escapes; colapsar `k` capas en una sola pasada no es equivalente.
+- Regla: para eliminar el factor cuadrático de `eval` anidado, memoizar el estado de directorio por `(can_reach_root, texto)` en `ClassifyCtx` (respetando los topes de memoria e `in_exact_only` y omitiendo resultados truncados por profundidad) en lugar de saltear pasadas del lexer.
+- Trigger: intentar optimizar `eval` anidado en `crates/policy/src/rules.rs` salteando invocaciones de `shell::parse_with_mode`.
+- Aplicaciones: 1 (T-22c-2b-3b-2 ronda 2: `eval_dir_cache` en `ClassifyCtx`)
+
+### L-1114 · Al probar `approval::confirmation_target` por presupuesto compartido, el `class.subject` puede tapar el fallo de `destruction_targets` (T-22c-2b-3b-2 r2, 2026-12-25)
+- Síntoma: al mutar `rf_ctx` → `ctx` en `approval::destruction_targets`, el test con `eval ×11 ...; for x do kubectl delete ns prod; done` siguió devolviendo `Some("ns/prod")` aunque `parts` estaba vacío por agotamiento de presupuesto.
+- Causa raíz: variante de L-1103: `confirmation_target` cae a `resource_of_command(&class.subject)` cuando `parts` está vacío; si `class` era `DataDestruction` con `subject = "kubectl delete ns prod"`, el respaldo ocultaba el vacío de `parts`.
+- Regla: todo test que verifique la extracción en `approval::destruction_targets` debe anteponer otro comando `R3` con motivo distinto (p. ej. `aws iam create-policy --policy-name ak`, cuyo `resource_of_command` es `None`), de modo que `parts` sea la única fuente del objetivo.
+- Trigger: escribir tests o mutaciones sobre `approval::destruction_targets` en `crates/policy/src/approval.rs`.
+- Aplicaciones: 1 (T-22c-2b-3b-2 ronda 2: `d4_redirect_destruction_targets_uses_separate_budget`)
+
+### L-1115 · Un filtro por `starts_with` sobre prefijos cortos de `/dev/` atrapa carpetas y archivos de proyecto (T-22c-2b-3b-2 r3, 2026-12-25)
+- Síntoma: en la ronda 2, `DEV_UNCERTAIN_PREFIXES` con `comp.starts_with(p)` subió a `R3 data_destruction` / `DENY` rutas habituales como `"$OUT/../dev/src/gen.rs"` (`"sr"`), `"$OUT/../dev/sdk/types.ts"` (`"sd"`), `"$OUT/../dev/md/README.md"` (`"md"`), `"$OUT/../dev/memory.log"` (`"mem"`) y `"$OUT/../dev/ports.json"` (`"port"`), mientras omitía dispositivos destructivos reales (`nbd0`, `pmem0`, `mtd0`, `watchdog`, `nvram`, `block/8:0`, `zvol/...`).
+- Causa raíz: comparar por prefijo crudo sin distinguir subdirectorio (`len >= 2`) de hoja (`len == 1`) ni exigir la forma del sufijo (letra de disco o dígito) confunde nombres de código fuente y logs con nodos de dispositivo.
+- Regla: clasificar nombres de dispositivo bajo incertidumbre por forma —subdirectorio explícito (con restricción de componente para `disk/` y `md/`), hoja exacta, disco por letras (`sd|hd|vd|xvd` + 1–2 letras + dígitos) u hoja indexada por dígito sin extensión— y probar explícitamente `dev/src/`, `dev/sdk/`, `dev/md/README.md`, `dev/disk/notas.txt` y logs con prefijo común.
+- Trigger: listas de prefijos de 2–4 letras usadas con `starts_with` sobre componentes de rutas relativas en `crates/policy/src/tools.rs`.
+- Aplicaciones: 1 (T-22c-2b-3b-2 ronda 3: E1 en `is_uncertain_dev_device`)
+
+### L-1116 · `cwd.is_none()` y ventanas sin anclar convierten `ak-host-guard` en falso positivo sobre subdirectorios de proyecto (T-22c-2b-3b-2 r3, 2026-12-25)
+- Síntoma: en la ronda 2, `ak-host-guard` (que siempre corre con `cwd = None`) bloqueó `echo x > dotfiles/.zshrc`, `echo x > docker/.bashrc` y `echo x > fixtures/.gitconfig` por `|| cwd.is_none()` en `rc_r3_context`; y las ventanas `.windows(2)`/`.windows(3)` sin anclar bloquearon `dotfiles/.config/git/config`, `dotfiles/.config/systemd/user/app.service` y `packaging/Library/LaunchAgents/com.app.plist` tanto en `Bash` como en `Write`.
+- Causa raíz: se trató `cwd = None` como "cualquier subdirectorio relativo puede ser `$HOME`" y se buscaron ventanas de persistencia en cualquier profundidad incluso dentro de `cwd` sin `left_cwd`.
+- Regla: cuando una ruta relativa está dentro de `cwd` (`lex.inside` y `!left_cwd`, incluyendo `cwd = None` sin `..`), tanto los rc/gitconfig como las ventanas de persistencia de usuario aplican solo anclados en la raíz relativa (`HOME == cwd`); fuera de `cwd`, bajo `~`/home/root o con `left_cwd` aplican en cualquier profundidad.
+- Trigger: agregar `|| cwd.is_none()` o `.windows(...)` en reglas de escritura `R3` de `crates/policy/src/tools.rs`.
+- Aplicaciones: 1 (T-22c-2b-3b-2 ronda 3: E2 en `classify_write` y `classify_redirect_write`)
+
+

@@ -2837,11 +2837,38 @@ mod legacy_veto_tests {
             {
                 let mut ctx_p = rules::ClassifyCtx::new_with_cwd(cmd.len(), mode, true, cwd);
                 let piped = rules::classify_text_ctx(cmd, &mut ctx_p);
-                if !ctx_p.is_redirect_scan_exhausted() {
-                    return first.max(piped);
+                let exhausted = ctx_p.is_redirect_scan_exhausted();
+                let base_limited = ctx_p.is_base_work_limited();
+                let mut third = if exhausted { first } else { first.max(piped) };
+                if ctx_p.exact_work_used() && (exhausted || base_limited) {
+                    let mut ctx_base = rules::ClassifyCtx::new_with_piped_base_only_in(
+                        cmd.len(),
+                        shell::LexMode::New,
+                        cwd,
+                    );
+                    let base_class = rules::classify_text_ctx(cmd, &mut ctx_base);
+                    if !ctx_base.is_redirect_scan_exhausted() {
+                        third = third.max(base_class);
+                    }
                 }
+                return third;
             }
             first
+        }
+
+        fn command_has_dir_change(cmd: &str) -> bool {
+            let parsed = shell::parse_with_mode(cmd, shell::LexMode::New);
+            if parsed.truncated {
+                return true;
+            }
+            let norms: Vec<rules::EnvSplitReadings> = parsed
+                .commands
+                .iter()
+                .map(|c| rules::normalize_env_split_readings(&c.words, true, shell::LexMode::New))
+                .collect();
+            let mut ctx = rules::ClassifyCtx::new_with_mode(cmd.len(), shell::LexMode::New);
+            let st = rules::dir_state_for_commands(&parsed.commands, &norms, &mut ctx);
+            st.left_cwd || st.secret_dir || st.hook_dir
         }
 
         fn excluded_from_suffix(cmd: &str) -> Option<&'static str> {
@@ -2865,13 +2892,30 @@ mod legacy_veto_tests {
             if cmd.contains('\n') {
                 return Some("multilínea");
             }
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum Frame {
+                DoubleQuote,
+                CmdSub {
+                    paren_depth: usize,
+                    case_depth: usize,
+                    in_case_pattern: bool,
+                },
+            }
             let bytes = trimmed.as_bytes();
-            let (mut in_sq, mut in_dq, mut in_bt, mut esc, mut at_ws) =
-                (false, false, false, false, true);
-            for &b in bytes {
+            let mut stack: Vec<Frame> = Vec::new();
+            let mut in_sq = false;
+            let mut in_bt = false;
+            let mut esc = false;
+            let mut at_ws = true;
+            let mut at_cmd_start = true;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
                 if esc {
                     esc = false;
                     at_ws = false;
+                    at_cmd_start = false;
+                    i += 1;
                     continue;
                 }
                 if in_sq {
@@ -2879,44 +2923,161 @@ mod legacy_veto_tests {
                         in_sq = false;
                     }
                     at_ws = false;
+                    at_cmd_start = false;
+                    i += 1;
                     continue;
                 }
-                if in_dq {
+                if matches!(stack.last(), Some(Frame::DoubleQuote)) {
                     match b {
                         b'\\' => esc = true,
-                        b'"' => in_dq = false,
+                        b'"' => {
+                            stack.pop();
+                        }
+                        b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                            stack.push(Frame::CmdSub {
+                                paren_depth: 1,
+                                case_depth: 0,
+                                in_case_pattern: false,
+                            });
+                            at_ws = true;
+                            at_cmd_start = true;
+                            i += 2;
+                            continue;
+                        }
                         b'`' => in_bt = !in_bt,
                         _ => {}
                     }
                     at_ws = false;
+                    at_cmd_start = false;
+                    i += 1;
+                    continue;
+                }
+                // Contexto normal o dentro de `$(...)`.
+                if at_ws && b.is_ascii_alphabetic() {
+                    let start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    let word = &trimmed[start..i];
+                    if let Some(Frame::CmdSub {
+                        case_depth,
+                        in_case_pattern,
+                        ..
+                    }) = stack.last_mut()
+                    {
+                        if word == "case" && at_cmd_start {
+                            *case_depth += 1;
+                            *in_case_pattern = false;
+                        } else if word == "in" && *case_depth > 0 && !*in_case_pattern {
+                            *in_case_pattern = true;
+                        } else if word == "esac"
+                            && *case_depth > 0
+                            && (at_cmd_start || *in_case_pattern)
+                        {
+                            *case_depth -= 1;
+                            *in_case_pattern = false;
+                        }
+                    }
+                    at_ws = false;
+                    at_cmd_start = matches!(word, "do" | "then" | "else" | "elif");
                     continue;
                 }
                 match b {
                     b'\\' => {
                         esc = true;
                         at_ws = false;
+                        at_cmd_start = false;
                     }
                     b'\'' => {
                         in_sq = true;
                         at_ws = false;
+                        at_cmd_start = false;
                     }
                     b'"' => {
-                        in_dq = true;
+                        stack.push(Frame::DoubleQuote);
                         at_ws = false;
+                        at_cmd_start = false;
                     }
                     b'`' => {
                         in_bt = !in_bt;
                         at_ws = false;
+                        at_cmd_start = false;
+                    }
+                    b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                        stack.push(Frame::CmdSub {
+                            paren_depth: 1,
+                            case_depth: 0,
+                            in_case_pattern: false,
+                        });
+                        at_ws = true;
+                        at_cmd_start = true;
+                        i += 2;
+                        continue;
+                    }
+                    b'(' => {
+                        if let Some(Frame::CmdSub { paren_depth, .. }) = stack.last_mut() {
+                            *paren_depth += 1;
+                        }
+                        at_ws = true;
+                        at_cmd_start = true;
+                    }
+                    b')' => {
+                        let pop_cmdsub = if let Some(Frame::CmdSub {
+                            paren_depth,
+                            case_depth,
+                            in_case_pattern,
+                        }) = stack.last_mut()
+                        {
+                            if *case_depth > 0 && *in_case_pattern {
+                                *in_case_pattern = false;
+                                false
+                            } else {
+                                *paren_depth -= 1;
+                                *paren_depth == 0
+                            }
+                        } else {
+                            false
+                        };
+                        if pop_cmdsub {
+                            stack.pop();
+                        }
+                        at_ws = true;
+                        at_cmd_start = true;
+                    }
+                    b';' => {
+                        if bytes.get(i + 1) == Some(&b';') {
+                            if let Some(Frame::CmdSub {
+                                case_depth,
+                                in_case_pattern,
+                                ..
+                            }) = stack.last_mut()
+                                && *case_depth > 0
+                            {
+                                *in_case_pattern = true;
+                            }
+                            i += 1;
+                        }
+                        at_ws = true;
+                        at_cmd_start = true;
                     }
                     b'#' if at_ws => return Some("comentario # no entrecomillado"),
-                    b' ' | b'\t' | b';' | b'&' | b'|' | b'(' | b')' => at_ws = true,
-                    _ => at_ws = false,
+                    b' ' | b'\t' => at_ws = true,
+                    b'&' | b'|' => {
+                        at_ws = true;
+                        at_cmd_start = true;
+                    }
+                    _ => {
+                        at_ws = false;
+                        at_cmd_start = false;
+                    }
                 }
+                i += 1;
             }
             if esc {
                 return Some("continuación de línea \\");
             }
-            if in_sq || in_dq || in_bt {
+            if in_sq || !stack.is_empty() || in_bt {
                 return Some("comillas sin cerrar");
             }
             let mut bs = 0usize;
@@ -3048,6 +3209,11 @@ mod legacy_veto_tests {
                 host_guard::check_command(cmd),
                 host_guard::HostVerdict::Deny(_)
             );
+            let base_hg_new = matches!(
+                host_guard::check_command_mode_full(cmd, shell::LexMode::New),
+                host_guard::HostVerdict::Deny(_)
+            );
+            let has_dir_change = command_has_dir_change(cmd);
 
             for (label, suffix, floor_class) in suffixes {
                 let cand = format!("{cmd}{suffix}");
@@ -3068,6 +3234,10 @@ mod legacy_veto_tests {
                     host_guard::check_command(&cand),
                     host_guard::HostVerdict::Deny(_)
                 );
+                let got_hg_new = matches!(
+                    host_guard::check_command_mode_full(&cand, shell::LexMode::New),
+                    host_guard::HostVerdict::Deny(_)
+                );
 
                 assert!(
                     got_new_none.class >= base_new_none.class.max(floor_class),
@@ -3080,6 +3250,10 @@ mod legacy_veto_tests {
                     "New sufijo {label} bajó (/workspace) en {cmd:?}: {:?} -> {:?}",
                     base_new_cwd,
                     got_new_cwd
+                );
+                assert!(
+                    got_hg_new || !base_hg_new,
+                    "New sufijo {label} bajó host_guard en {cmd:?}"
                 );
                 assert!(
                     got_none.class >= base_none.class.max(floor_class),
@@ -3103,20 +3277,57 @@ mod legacy_veto_tests {
                 );
 
                 if label == "2> /dev/null" {
+                    // A4.2: en LexMode::New, ` 2> /dev/null` deja idéntico el resultado
+                    // (con y sin cwd, clasificador, nested_cli y guarda del host).
+                    assert_eq!(
+                        got_new_none.class, base_new_none.class,
+                        "(a) New 2> /dev/null cambió clase (None) en {cmd:?}: {base_new_none:?} -> {got_new_none:?}"
+                    );
+                    assert_eq!(
+                        got_new_cwd.class, base_new_cwd.class,
+                        "(a) New 2> /dev/null cambió clase (/workspace) en {cmd:?}: {base_new_cwd:?} -> {got_new_cwd:?}"
+                    );
+                    assert_eq!(
+                        got_hg_new, base_hg_new,
+                        "(a) New 2> /dev/null cambió host_guard en {cmd:?}"
+                    );
                     assert_eq!(
                         got_nc, base_nc,
                         "(a) 2> /dev/null cambió nested_cli en {cmd:?}"
                     );
-                    if got_none.class != base_none.class {
-                        // H9.4: verificar explícitamente que LexMode::Legacy dio R3.
+                    if got_none.class != base_none.class || got_cwd.class != base_cwd.class {
                         let leg = classify_mode(&cand, shell::LexMode::Legacy, None);
                         assert_eq!(
                             leg.class,
                             RiskClass::R3,
-                            "(a) 2> /dev/null cambió clase sin veto Legacy en {cmd:?}: base={base_none:?}, got={got_none:?}, legacy={leg:?}"
+                            "(a) 2> /dev/null cambió clase sin veto Legacy en {cmd:?}: base=({base_none:?},{base_cwd:?}), got=({got_none:?},{got_cwd:?}), legacy={leg:?}"
                         );
                         legacy_suffix_lifts += 1;
                     }
+                    if got_hg != base_hg {
+                        let leg_hg = matches!(
+                            host_guard::check_command_mode_full(&cand, shell::LexMode::Legacy),
+                            host_guard::HostVerdict::Deny(_)
+                        );
+                        assert!(
+                            leg_hg,
+                            "(a) 2> /dev/null cambió host_guard sin veto Legacy en {cmd:?}"
+                        );
+                    }
+                }
+                if label == "> salida.txt" && !has_dir_change {
+                    // A4.2: sin cambio de directorio en el texto, ` > salida.txt` en LexMode::New
+                    // da exactamente max(base, R1).
+                    assert_eq!(
+                        got_new_none.class,
+                        base_new_none.class.max(RiskClass::R1),
+                        "(c) New > salida.txt no dio exactamente max(base, R1) (None) en {cmd:?}: {base_new_none:?} -> {got_new_none:?}"
+                    );
+                    assert_eq!(
+                        got_new_cwd.class,
+                        base_new_cwd.class.max(RiskClass::R1),
+                        "(c) New > salida.txt no dio exactamente max(base, R1) (/workspace) en {cmd:?}: {base_new_cwd:?} -> {got_new_cwd:?}"
+                    );
                 }
                 if label == ">> ~/.ssh/authorized_keys" {
                     assert_eq!(got_none.class, RiskClass::R3);
@@ -3145,8 +3356,13 @@ mod legacy_veto_tests {
                         host_guard::check_command(&cand),
                         host_guard::HostVerdict::Deny(_)
                     );
+                    let got_hg_new = matches!(
+                        host_guard::check_command_mode_full(&cand, shell::LexMode::New),
+                        host_guard::HostVerdict::Deny(_)
+                    );
 
-                    // En LexMode::New la monotonía por prefijo es estricta (0 excepciones).
+                    // A4.1: en LexMode::New la monotonía por prefijo es estricta (0 excepciones),
+                    // tanto en el clasificador (con y sin cwd) como en la guarda del host.
                     assert!(
                         got_new_none.class >= base_new_none.class.max(floor_class),
                         "New prefijo {label} bajó (None) en {cmd:?}: {:?} -> {:?}",
@@ -3160,22 +3376,53 @@ mod legacy_veto_tests {
                         got_new_cwd
                     );
                     assert!(
+                        got_hg_new || !base_hg_new,
+                        "New prefijo {label} bajó host_guard en {cmd:?}"
+                    );
+                    assert!(
                         got_nc || !base_nc,
                         "prefijo {label} bajó nested_cli en {cmd:?}"
                     );
-                    if got_none.class < base_none.class.max(floor_class)
-                        || got_cwd.class < base_cwd.class.max(floor_class)
-                        || (base_hg && !got_hg)
-                    {
-                        // H9.4: solo aceptable si LexMode::Legacy dio R3 en el comando base
-                        // (falso positivo de Legacy que no quita redirecciones y deja de
-                        // reconocer el comando cuando hay redirección delante).
-                        let leg_base = classify_mode(cmd, shell::LexMode::Legacy, None);
-                        assert_eq!(
-                            leg_base.class,
-                            RiskClass::R3,
-                            "prefijo {label} bajó sin veto Legacy en base para {cmd:?}: base={base_none:?}, got={got_none:?}, legacy_base={leg_base:?}"
-                        );
+                    let cls_dropped = got_none.class < base_none.class.max(floor_class)
+                        || got_cwd.class < base_cwd.class.max(floor_class);
+                    let hg_dropped = base_hg && !got_hg;
+                    if cls_dropped || hg_dropped {
+                        // A4.1: la excepción por veto heredado solo vale si se cumplen las cuatro
+                        // cosas: Legacy daba R3 (o bloqueo) sin el prefijo, con el prefijo dejó de
+                        // darlo, y LexMode::New no bajó ni en el clasificador ni en host_guard
+                        // (ya afirmado arriba).
+                        if cls_dropped {
+                            let leg_base = classify_mode(cmd, shell::LexMode::Legacy, None);
+                            let leg_cand = classify_mode(&cand, shell::LexMode::Legacy, None);
+                            assert_eq!(
+                                leg_base.class,
+                                RiskClass::R3,
+                                "prefijo {label} bajó clasificador sin veto Legacy en base para {cmd:?}: base={base_none:?}, got={got_none:?}, legacy_base={leg_base:?}"
+                            );
+                            assert_ne!(
+                                leg_cand.class,
+                                RiskClass::R3,
+                                "prefijo {label} bajó clasificador pero Legacy siguió dando R3 en {cand:?}"
+                            );
+                        }
+                        if hg_dropped {
+                            let leg_hg_base = matches!(
+                                host_guard::check_command_mode_full(cmd, shell::LexMode::Legacy),
+                                host_guard::HostVerdict::Deny(_)
+                            );
+                            let leg_hg_cand = matches!(
+                                host_guard::check_command_mode_full(&cand, shell::LexMode::Legacy),
+                                host_guard::HostVerdict::Deny(_)
+                            );
+                            assert!(
+                                leg_hg_base,
+                                "prefijo {label} bajó host_guard sin veto Legacy en base para {cmd:?}"
+                            );
+                            assert!(
+                                !leg_hg_cand,
+                                "prefijo {label} bajó host_guard pero Legacy siguió bloqueando en {cand:?}"
+                            );
+                        }
                         legacy_prefix_drops += 1;
                     }
                     if label == ">>~/.ssh/authorized_keys" {
