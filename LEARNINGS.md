@@ -2941,3 +2941,16 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: antes de nombrar una tarea nueva, `grep -n "T-<n>" docs/status/plan-2026-12-17.md docs/status/sprint-0.md`; y si no se puede commitear, igual se escribe la línea de la tarea en el plan (queda en el árbol para el próximo commit de cierre) antes de delegar.
 - Trigger: escribir un encargo cuyo título empieza con un id de tarea que no está todavía en el plan.
 - Aplicaciones: 1 (T-31)
+### L-1123 · Cerrar una corrida cortada por timeout devuelve el issue a `queued` y el worker del caso siguiente lo vuelve a tomar (T-27, 2026-12-25)
+- Síntoma: al probar `docker_case_timeout_removes_container_closes_run_and_continues_set`, el caso `hang` cortó bien con `InfraFailure` y cerró su corrida, pero el worker del caso siguiente (con `eval_write` / `ok.txt`) tomó de nuevo el issue vencido, le creó una segunda corrida y escribió `ok.txt` dentro de su directorio.
+- Causa raíz: `JobOutcome::InfraFailure` reencola el issue en `queued` (comportamiento normal del worker); como `ak-evals` comparte la misma base entre todos los casos del set con un worker nuevo por caso, un issue vencido dejado en `queued` queda elegible para el worker siguiente.
+- Regla: cuando `ak-evals` corta un caso por `timeout_secs`, antes de pasar al caso siguiente pausa el issue vencido (`issues::pause(..., PauseReason::NoProgress)`, que no se reanuda solo) para que ningún worker posterior del set vuelva a tomarlo; los tests de vencimiento en serie comprueban con `fetch_one` que el issue vencido conservó exactamente una corrida tras correr el caso siguiente.
+- Trigger: un harness que comparte base entre casos en serie y cierra una corrida interrumpida por un camino que reencola el issue (`InfraFailure`, `PlatformHalted`).
+- Aplicaciones: 1 (T-27: `crates/evals/src/runner.rs`, `crates/evals/tests/harness.rs`)
+
+### L-1124 · `sqlx::query_as::fetch_one` ignora filas extra y un test de timeout sin `driver_outcome` ni cota desde el hito no prueba qué cortó la corrida (T-27 ronda 2, 2026-12-25)
+- Síntoma: en la ronda 1 de T-27, las mutaciones del coordinador `k1` (el temporizador del plazo no cancela) y `k6` (no pausar el issue vencido) pasaron todos los tests en verde.
+- Causa raíz: (1) `sqlx::query_as(...).fetch_one` devuelve la primera fila y descarta el resto, así que no detecta si el issue vencido recibió una segunda corrida durante el caso siguiente; (2) los tests de vencimiento comprobaban `timed_out = true` y `ended_at.is_some()`, pero no que `runs.driver_outcome = 'cancelled'` ni que el tiempo desde el hito del `claude` falso fuera menor que el plazo más un margen chico (dejando pasar un corte por `hang` o `run_timeout_secs`).
+- Regla: para afirmar "exactamente N filas" en SQL usar `fetch_all` + `assert_eq!(rows.len(), N)` (o `COUNT(*)`), nunca `fetch_one`; y todo test de corte por plazo afirma tanto `runs.driver_outcome = 'cancelled'` (distinto de `'timeout'`) como el tiempo acotado desde el hito del flujo (nunca solo `timed_out == true`).
+- Trigger: `fetch_one` usado para verificar ausencia de corridas/filas extra; un test de vencimiento con `hang` que no afirma `driver_outcome` ni duración acotada desde el hito.
+- Aplicaciones: 1 (T-27 ronda 2: `crates/ak-worker/tests/idle_timeout.rs`, `crates/evals/tests/harness.rs`)

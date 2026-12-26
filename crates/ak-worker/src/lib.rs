@@ -300,6 +300,15 @@ pub enum WorkerError {
     Enrich(#[from] ak_enricher::EnrichError),
 }
 
+/// Resultado de [`Worker::run_until_idle_with_timeout`]: corridas cerradas, si venció el
+/// plazo y cualquier sandbox o contenedor que siguiera vivo tras cortar y recuperar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdleUntilReport {
+    pub runs: Vec<RunReport>,
+    pub timed_out: bool,
+    pub surviving_sandboxes: Vec<String>,
+}
+
 /// Qué pasó con una corrida tomada por el worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunReport {
@@ -485,6 +494,9 @@ pub struct Worker {
     /// Espera inicial entre reintentos transitorios de `git push` y de PR (por defecto
     /// `repo_publish::INITIAL_RETRY_BACKOFF`; sobreescribible en tests).
     publish_retry_backoff: Duration,
+    /// Plazo límite opcional para [`Worker::run_until_idle_with_timeout`]. Cuando vence, se
+    /// cancela la corrida o verificación en curso por su camino normal en vez de soltar el futuro.
+    deadline: Option<Instant>,
     #[cfg(feature = "mutation-testing")]
     unmetered: bool,
 }
@@ -910,6 +922,7 @@ impl Worker {
             publish_git_bin: std::path::PathBuf::from("git"),
             publish_forge,
             publish_retry_backoff: repo_publish::INITIAL_RETRY_BACKOFF,
+            deadline: None,
             #[cfg(feature = "mutation-testing")]
             unmetered: false,
         };
@@ -1104,6 +1117,9 @@ impl Worker {
         // Roles pausados y presupuestos agotados los excluye el SQL del checkout.
         let roles: Vec<String> = self.roles.keys().cloned().collect();
         loop {
+            if self.deadline_reached() {
+                break;
+            }
             let lease = match self
                 .scheduler
                 .checkout_capped(&self.worker_id, &roles, self.config.max_runs_per_day)
@@ -1496,6 +1512,143 @@ impl Worker {
             if quiet {
                 tokio::time::sleep(self.config.poll_interval).await;
             }
+        }
+    }
+
+    /// Igual que [`Self::run_until_idle`], pero con un plazo total acotado: al vencer `timeout`,
+    /// cancela la corrida o verificación en curso por su camino normal (`CancelFlag` + muerte
+    /// confirmada del sandbox y cierre en la base) en vez de soltar el futuro. Tras el corte,
+    /// pasa por [`Self::recover`] para confirmar que no quedó vivo ningún proceso ni contenedor
+    /// propio y que el uso quedó asentado en el ledger.
+    pub async fn run_until_idle_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<IdleUntilReport, WorkerError> {
+        const TOOL_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+        let deadline = Instant::now() + timeout;
+        self.deadline = Some(deadline);
+        let mut all = Vec::new();
+        let mut timed_out = false;
+        let loop_res: Result<(), WorkerError> = loop {
+            if self.deadline_reached() {
+                timed_out = true;
+                break Ok(());
+            }
+            let report = match self.tick().await {
+                Ok(report) => report,
+                Err(err) => break Err(err),
+            };
+            let quiet =
+                report.runs.is_empty() && report.scheduled == 0 && report.pr_watches_settled == 0;
+            all.extend(report.runs);
+            if quiet && report.tools_live == 0 {
+                break Ok(());
+            }
+            if self.deadline_reached() {
+                timed_out = true;
+                break Ok(());
+            }
+            if quiet {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    timed_out = true;
+                    break Ok(());
+                }
+                tokio::time::sleep(self.config.poll_interval.min(remaining)).await;
+            }
+        };
+        self.deadline = None;
+        loop_res?;
+        if !timed_out {
+            return Ok(IdleUntilReport {
+                runs: all,
+                timed_out: false,
+                surviving_sandboxes: Vec::new(),
+            });
+        }
+        self.tools.cancel_all_and_wait(TOOL_SHUTDOWN_GRACE).await;
+        let _ = self
+            .scheduler
+            .lose_worker_tool_jobs(
+                self.worker_id.as_str(),
+                "venció el plazo de run_until_idle_with_timeout",
+            )
+            .await?;
+        let surviving_sandboxes = self.confirm_sandboxes_dead().await?;
+        Ok(IdleUntilReport {
+            runs: all,
+            timed_out: true,
+            surviving_sandboxes,
+        })
+    }
+
+    fn deadline_reached(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+
+    fn spawn_deadline_cancel(&self, cancel: CancelFlag) -> Option<AbortOnDrop> {
+        let deadline = self.deadline?;
+        Some(AbortOnDrop(tokio::spawn(async move {
+            let now = Instant::now();
+            if deadline > now {
+                tokio::time::sleep(deadline - now).await;
+            }
+            cancel.cancel();
+        })))
+    }
+
+    /// Confirma mediante [`Self::recover`] que no quedó vivo ningún proceso ni contenedor propio
+    /// tras un corte por plazo. Reintenta dentro de un plazo acotado y devuelve los
+    /// identificadores de lo que siga vivo sin colgarse.
+    async fn confirm_sandboxes_dead(&mut self) -> Result<Vec<String>, WorkerError> {
+        const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+        const RETRY_SLEEP: Duration = Duration::from_millis(100);
+        let confirm_deadline = Instant::now() + CONFIRM_TIMEOUT;
+        loop {
+            let _ = self.recover(true).await?;
+            let mut survivors = Vec::new();
+            {
+                let mut conn = self.pool.acquire().await?;
+                let candidates =
+                    runs::recovery_candidates(&mut conn, &self.spool_ref, RECOVERY_BATCH).await?;
+                for c in candidates {
+                    if let Some(sandbox) = c.sandbox.as_ref().filter(|_| !c.sandbox_released) {
+                        let id = match sandbox {
+                            SandboxRef::Host { pgid } => {
+                                format!("run {}: pgid={pgid}", c.run_id)
+                            }
+                            SandboxRef::Docker { container } => {
+                                format!("run {}: container={container}", c.run_id)
+                            }
+                        };
+                        survivors.push(id);
+                    }
+                }
+            }
+            if let Some(owner) = self.docker_owner.clone() {
+                let docker = self.docker.clone();
+                match tokio::task::spawn_blocking(move || docker.owned(&owner)).await {
+                    Ok(Ok(owned)) => {
+                        for container in owned {
+                            if !survivors.iter().any(|s| s.contains(&container.name)) {
+                                survivors.push(format!("container={}", container.name));
+                            }
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        tracing::error!(error = %err, "no se pudieron verificar contenedores propios tras el corte");
+                        survivors.push(format!("docker_inspect_error={err}"));
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "tarea de verificación de contenedores terminó mal");
+                        survivors.push(format!("docker_inspect_join_error={err}"));
+                    }
+                }
+            }
+            if survivors.is_empty() || Instant::now() >= confirm_deadline {
+                return Ok(survivors);
+            }
+            tokio::time::sleep(RETRY_SLEEP).await;
         }
     }
 
@@ -2348,6 +2501,7 @@ impl Worker {
         };
         let lease_cancel = CancelFlag::new();
         let halt_cancel = lease_cancel.child();
+        let run_cancel = halt_cancel.child();
         // El heartbeat sostiene el lease durante la corrida, los reintentos del asiento y el
         // cierre limpio previo al guardado de la rama (ADR-0075 §5).
         let heartbeat = AbortOnDrop(tokio::spawn(heartbeat_loop(
@@ -2507,7 +2661,7 @@ impl Worker {
                         &lease,
                         &prompt,
                         &paths,
-                        halt_cancel.clone(),
+                        run_cancel.clone(),
                         Grants {
                             credentials,
                             approved: &approved,
@@ -2628,6 +2782,11 @@ impl Worker {
                 halt_cancel.clone(),
             )))
         });
+        let deadline_watch = if prepared_ok {
+            self.spawn_deadline_cancel(run_cancel.clone())
+        } else {
+            None
+        };
         let runner = Arc::clone(&role);
         let driver = self.driver;
         let metering_removed = self.metering_removed();
@@ -2658,6 +2817,7 @@ impl Worker {
             }
         })
         .await;
+        drop(deadline_watch);
         drop(halt_watch);
         // El pedido (y con él el aviso) se soltó al terminar el driver.
         let sandbox = recorder.await.ok().flatten();
@@ -2688,8 +2848,10 @@ impl Worker {
                 result.outcome,
                 RunOutcome::Failed(FailureKind::DriverPanic { .. })
             );
-            // Tras un pánico el proceso puede seguir vivo; si no, el arnés ya lo destruyó.
-            if !panicked
+            // Tras un pánico o con plazo acotado (T-27), confirmamos la muerte del sandbox antes
+            // de liberarlo; sin plazo y sin pánico el camino es idéntico al de producción.
+            let must_confirm_dead = panicked || self.deadline.is_some();
+            if !must_confirm_dead
                 || self.ensure_sandbox_dead(&sandbox_ref(handle)).await
                     != spool::GroupState::StillAlive
             {
@@ -3425,6 +3587,7 @@ impl Worker {
             // corta el verificador sin escribir veredicto ni contar intento.
             let lost = CancelFlag::new();
             let halt_cancel = lost.child();
+            let verify_cancel = halt_cancel.child();
             let heartbeat = AbortOnDrop(tokio::spawn(verification_heartbeat_loop(
                 self.scheduler.clone(),
                 lease.clone(),
@@ -3437,6 +3600,7 @@ impl Worker {
                 self.config.halt_poll_interval,
                 halt_cancel.clone(),
             )));
+            let verify_deadline = self.spawn_deadline_cancel(verify_cancel.clone());
             let suite = self.build_suite(&lease, &issue, verify_command).await?;
             let suite = if let Some(repo_name) = workspace_repo.as_deref()
                 && suite.has_root_diff()
@@ -3446,7 +3610,7 @@ impl Worker {
                         &lease,
                         repo_name,
                         report.saved_commit.as_deref(),
-                        &halt_cancel,
+                        &verify_cancel,
                     )
                     .await;
                 suite.with_expected_worktree_tree(expected)
@@ -3455,7 +3619,7 @@ impl Worker {
             };
             let exec = self
                 .verifier_exec(&lease, &paths, &redactor)
-                .with_cancel(halt_cancel.clone());
+                .with_cancel(verify_cancel.clone());
             let head_ref = AgentPushRef {
                 pool: self.pool.clone(),
                 run_id: lease.run_id,
@@ -3476,14 +3640,18 @@ impl Worker {
             let mut push_block: Option<PushFailure> = None;
             let mut publish_lease_lost = false;
             let mut publish_halted = false;
-            if verdict.passed && !lost.is_cancelled() && !halt_cancel.is_cancelled() {
+            if verdict.passed
+                && !lost.is_cancelled()
+                && !halt_cancel.is_cancelled()
+                && !verify_cancel.is_cancelled()
+            {
                 match self
                     .pre_publish_secret_scan(
                         &lease,
                         workspace_repo.as_deref(),
                         report.saved_commit.as_deref(),
                         &secret_values,
-                        &halt_cancel,
+                        &verify_cancel,
                     )
                     .await
                 {
@@ -3511,7 +3679,10 @@ impl Worker {
                             base_commit: clean.base_commit.clone(),
                         });
                         verdict = verdict.with_check(secret_scan_clean_check(&clean));
-                        if !lost.is_cancelled() && !halt_cancel.is_cancelled() {
+                        if !lost.is_cancelled()
+                            && !halt_cancel.is_cancelled()
+                            && !verify_cancel.is_cancelled()
+                        {
                             // Segunda consulta de cierre de PR (T-18c-4, ADR-0077 §4.2.4): justo
                             // antes de publicar, para no empujar ni abrir un segundo PR si el PR
                             // ya se cerró durante la corrida o la verificación local.
@@ -3550,7 +3721,7 @@ impl Worker {
                                     &clean,
                                     report.saved_commit.as_deref(),
                                     &lost,
-                                    &halt_cancel,
+                                    &verify_cancel,
                                 )
                                 .await?
                             {
@@ -3563,7 +3734,12 @@ impl Worker {
                                     if let Some(sha) = published_commit {
                                         report.published_commit = Some(sha);
                                     }
-                                    publish_halted = true;
+                                    // Solo es parada de emergencia si `halt_cancel` está activa o
+                                    // si el corte no vino del plazo (p. ej. broker `platform_halted`
+                                    // antes de que polleara `halt_watch`).
+                                    if halt_cancel.is_cancelled() || !verify_cancel.is_cancelled() {
+                                        publish_halted = true;
+                                    }
                                 }
                                 PrePublishPush::LeaseLost { published_commit } => {
                                     if let Some(sha) = published_commit {
@@ -3615,9 +3791,11 @@ impl Worker {
                 && !publish_halted
                 && !lost.is_cancelled()
                 && !halt_cancel.is_cancelled()
+                && !verify_cancel.is_cancelled()
             {
                 verdict = suite.run_remote(verdict, &ctx).await;
             }
+            drop(verify_deadline);
             drop(halt_watch);
             drop(heartbeat);
             if publish_lease_lost || lost.is_cancelled() {
@@ -3640,6 +3818,17 @@ impl Worker {
             }
             if !lost.is_cancelled() && (halt_cancel.is_cancelled() || publish_halted) {
                 return self.finish_verification_halted(&lease, report).await;
+            }
+            if verify_cancel.is_cancelled()
+                && verdict.passed
+                && (report.published_pr.is_none() || suite.has_remote())
+            {
+                verdict = verdict.with_check(ak_verifiers::CheckResult::fail(
+                    "verification",
+                    "verification",
+                    ak_verifiers::FailReason::Timeout,
+                    serde_json::json!({ "error": "deadline_exceeded" }),
+                ));
             }
             if let Some(scan_report) = secret_block {
                 let classes: Vec<String> = scan_report

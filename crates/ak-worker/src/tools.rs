@@ -77,7 +77,7 @@ pub(crate) struct ToolContext {
 /// Herramientas de este worker en curso.
 #[derive(Default)]
 pub(crate) struct ToolRunner {
-    running: HashMap<Uuid, tokio::task::JoinHandle<()>>,
+    running: HashMap<Uuid, (tokio::task::JoinHandle<()>, CancelFlag)>,
     /// Comando sin redactar (la base guarda el redactado) y redactor de la corrida que pidió
     /// cada herramienta (entorno del agente + credenciales, L-471): el comando pudo imprimir una
     /// credencial que el agente dejó en el workspace. Solo en memoria hasta que arranca.
@@ -91,8 +91,34 @@ impl ToolRunner {
 
     /// Cuántas siguen corriendo (las terminadas se olvidan).
     pub fn live(&mut self) -> usize {
-        self.running.retain(|_, task| !task.is_finished());
+        self.running.retain(|_, (task, _)| !task.is_finished());
         self.running.len()
+    }
+
+    /// Cancela todas las herramientas vivas y espera su cierre hasta un plazo acotado.
+    pub async fn cancel_all_and_wait(&mut self, timeout: Duration) {
+        let entries: Vec<_> = self.running.drain().collect();
+        if entries.is_empty() {
+            return;
+        }
+        for (_, (_, cancel)) in &entries {
+            cancel.cancel();
+        }
+        let deadline = Instant::now() + timeout;
+        for (id, (mut task, _)) in entries {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                if !task.is_finished() {
+                    tracing::warn!(tool_job = %id, "herramienta larga no terminó dentro del plazo de cierre; se aborta la tarea");
+                    task.abort();
+                }
+                continue;
+            }
+            if tokio::time::timeout(remaining, &mut task).await.is_err() {
+                tracing::warn!(tool_job = %id, "herramienta larga no terminó dentro del plazo de cierre; se aborta la tarea");
+                task.abort();
+            }
+        }
     }
 
     /// Arranca lo que esté en cola, hasta el tope de simultáneas. Devuelve cuántas arrancó.
@@ -194,8 +220,15 @@ impl ToolRunner {
             tracing::info!(tool_job = %job.id, run_id = %job.run_id, name = %job.name, "herramienta larga en curso");
             let id = job.id;
             let ctx = ctx.clone();
-            self.running
-                .insert(id, tokio::spawn(run(ctx, job, redactor)));
+            let halt_cancel = CancelFlag::new();
+            let tool_cancel = halt_cancel.child();
+            self.running.insert(
+                id,
+                (
+                    tokio::spawn(run(ctx, job, redactor, halt_cancel, tool_cancel.clone())),
+                    tool_cancel,
+                ),
+            );
             started += 1;
         }
         started
@@ -205,7 +238,13 @@ impl ToolRunner {
 /// Corre la herramienta, guarda la rama del issue si corresponde (T-09d, ADR-0074 §4) y la
 /// cierra. Nunca entra en pánico hacia afuera: lo que falla queda como `failed` y, si ni eso se
 /// puede informar, la base la vence (`expire_tool_jobs`).
-async fn run(ctx: ToolContext, job: ToolJobRecord, redactor: SandboxEnv) {
+async fn run(
+    ctx: ToolContext,
+    job: ToolJobRecord,
+    redactor: SandboxEnv,
+    halt_cancel: CancelFlag,
+    tool_cancel: CancelFlag,
+) {
     let owner_run = match ctx.pool.acquire().await {
         Ok(mut conn) => runs::workspace_owner(&mut conn, job.run_id)
             .await
@@ -215,7 +254,6 @@ async fn run(ctx: ToolContext, job: ToolJobRecord, redactor: SandboxEnv) {
     }
     .unwrap_or(job.run_id);
     let handle_slot: Arc<Mutex<Option<SandboxHandle>>> = Arc::new(Mutex::new(None));
-    let halt_cancel = CancelFlag::new();
     let halt_watch = crate::AbortOnDrop(tokio::spawn(crate::halt_watch_loop(
         ctx.pool.clone(),
         job.tenant_id,
@@ -226,7 +264,8 @@ async fn run(ctx: ToolContext, job: ToolJobRecord, redactor: SandboxEnv) {
     let exec_job = job.clone();
     let exec_redactor = redactor.clone();
     let exec_handle = Arc::clone(&handle_slot);
-    let exec_cancel = halt_cancel.clone();
+    let exec_halt = halt_cancel.clone();
+    let exec_cancel = tool_cancel.clone();
     let (executed, panicked) = match tokio::task::spawn_blocking(move || {
         execute(
             &exec_ctx,
@@ -234,6 +273,7 @@ async fn run(ctx: ToolContext, job: ToolJobRecord, redactor: SandboxEnv) {
             owner_run,
             &exec_redactor,
             &exec_handle,
+            &exec_halt,
             &exec_cancel,
         )
     })
@@ -557,6 +597,7 @@ fn execute(
     redactor: &SandboxEnv,
     handle_slot: &Mutex<Option<SandboxHandle>>,
     halt_cancel: &CancelFlag,
+    tool_cancel: &CancelFlag,
 ) -> Executed {
     let run_paths = RunPaths::new(&ctx.workspaces, job.run_id);
     let owner_paths = RunPaths::new(&ctx.workspaces, workdir);
@@ -649,11 +690,15 @@ fn execute(
         Exited(std::process::ExitStatus),
         TimedOut,
         Halted,
+        Cancelled,
     }
     let deadline = Instant::now() + timeout;
     let stop = loop {
         if halt_cancel.is_cancelled() {
             break ToolStop::Halted;
+        }
+        if tool_cancel.is_cancelled() {
+            break ToolStop::Cancelled;
         }
         match child.try_wait() {
             Ok(Some(status)) => break ToolStop::Exited(status),
@@ -700,6 +745,11 @@ fn execute(
             ToolJobState::Lost,
             None,
             Some("interrumpida por parada de emergencia".to_owned()),
+        ),
+        ToolStop::Cancelled => (
+            ToolJobState::Lost,
+            None,
+            Some("interrumpida por cierre del worker".to_owned()),
         ),
         ToolStop::TimedOut => (
             ToolJobState::TimedOut,

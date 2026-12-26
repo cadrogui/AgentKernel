@@ -9,18 +9,19 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use ak_evals::orphans::{self, DbOwnerTag, OrphanMode, OrphanOutcome};
 use ak_evals::{CaseSet, FrozenPrices, HarnessEnv, LoadedBaseline, Profile, baseline, report};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection};
 
-const USAGE: &str =
-    "uso: ak-evals <perfil|ruta.toml> [--out <dir>] [--baseline <archivo>] [--keep-db]";
+const USAGE: &str = "uso: ak-evals <perfil|ruta.toml> [--out <dir>] [--baseline <archivo>] [--keep-db] [--orphans clean|dry-run|skip]";
 
 struct Args {
     profile: String,
     out: PathBuf,
     baseline: Option<PathBuf>,
     keep_db: bool,
+    orphans: OrphanMode,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -29,11 +30,16 @@ fn parse_args() -> Result<Args, String> {
     let mut out = PathBuf::from("docs/evals/reports");
     let mut baseline = None;
     let mut keep_db = false;
+    let mut orphans = OrphanMode::Clean;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--out" => out = args.next().map(PathBuf::from).ok_or(USAGE)?,
             "--baseline" => baseline = Some(args.next().map(PathBuf::from).ok_or(USAGE)?),
             "--keep-db" => keep_db = true,
+            "--orphans" => {
+                let raw = args.next().ok_or(USAGE)?;
+                orphans = OrphanMode::parse(&raw)?;
+            }
             "-h" | "--help" => return Err(USAGE.to_owned()),
             other if other.starts_with('-') => {
                 return Err(format!("opción desconocida {other:?}; {USAGE}"));
@@ -47,6 +53,7 @@ fn parse_args() -> Result<Args, String> {
         out,
         baseline,
         keep_db,
+        orphans,
     })
 }
 
@@ -92,16 +99,73 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
         std::process::id()
     );
     let mut admin = PgConnection::connect_with(&owner).await?;
-    sqlx::query(&format!("CREATE DATABASE {database}"))
-        .execute(&mut admin)
-        .await?;
+    let host = orphans::current_host();
+    match orphans::sweep_orphans(&mut admin, args.orphans, &host, None).await {
+        Ok(report) => {
+            for entry in &report.entries {
+                match &entry.outcome {
+                    OrphanOutcome::Dropped { pid } => {
+                        eprintln!(
+                            "ak-evals: base huérfana borrada: {} (pid dueño muerto: {pid})",
+                            entry.database
+                        );
+                    }
+                    OrphanOutcome::WouldDrop { pid } => {
+                        eprintln!(
+                            "ak-evals: [dry-run] borraría base huérfana: {} (pid dueño muerto: {pid})",
+                            entry.database
+                        );
+                    }
+                    OrphanOutcome::SkippedAlive { pid } => {
+                        eprintln!(
+                            "ak-evals: aviso: base {} conservada (proceso dueño vivo, pid {pid})",
+                            entry.database
+                        );
+                    }
+                    OrphanOutcome::SkippedKept => {
+                        eprintln!(
+                            "ak-evals: aviso: base {} conservada (--keep-db)",
+                            entry.database
+                        );
+                    }
+                    OrphanOutcome::SkippedOtherHost { host } => {
+                        eprintln!(
+                            "ak-evals: aviso: base {} conservada (creada en otro host: {host})",
+                            entry.database
+                        );
+                    }
+                    OrphanOutcome::SkippedUntagged => {
+                        eprintln!(
+                            "ak-evals: aviso: base {} conservada (sin marca de dueño)",
+                            entry.database
+                        );
+                    }
+                    OrphanOutcome::SkippedUnknown { pid, reason } => {
+                        eprintln!(
+                            "ak-evals: aviso: base {} conservada (no se pudo comprobar pid {pid}: {reason})",
+                            entry.database
+                        );
+                    }
+                    OrphanOutcome::DropFailed { pid, error } => {
+                        eprintln!(
+                            "ak-evals: aviso: no se pudo borrar la base huérfana {} (pid {pid}): {error}",
+                            entry.database
+                        );
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("ak-evals: aviso: no se pudieron limpiar bases huérfanas: {err}");
+        }
+    }
+    let owner_tag = DbOwnerTag::for_current_process(args.keep_db)?;
+    orphans::create_eval_database(&mut admin, &database, &owner_tag).await?;
     let result = evaluate(&profile, &set, &prices, &loaded, &env, &owner, &database).await;
     if args.keep_db {
         eprintln!("ak-evals: base {database} conservada (--keep-db)");
     } else {
-        sqlx::query(&format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)"))
-            .execute(&mut admin)
-            .await?;
+        orphans::drop_own_eval_database(&mut admin, &database).await?;
     }
     admin.close().await?;
     let report = result?;
