@@ -12,15 +12,27 @@ fn destruction_targets(command: &str, mode: shell::LexMode) -> Option<Vec<String
         return None;
     }
     let mut ctx = rules::ClassifyCtx::new_with_mode(command.len(), mode);
-    Some(
-        parsed
-            .commands
-            .iter()
-            .map(|cmd| rules::classify_command_ctx(&cmd.words, &cmd.redirects, &mut ctx))
-            .filter(|c| c.reason == RiskReason::DataDestruction)
-            .map(|c| resource_of_command(&c.subject).unwrap_or_else(|| c.subject.clone()))
-            .collect(),
-    )
+    let norms: Vec<rules::EnvSplitReadings> = parsed
+        .commands
+        .iter()
+        .map(|cmd| rules::normalize_env_split_readings(&cmd.words, true, mode))
+        .collect();
+    let level_dir_state = rules::dir_state_for_commands(&parsed.commands, &norms, &mut ctx);
+    Some(ctx.with_dir_state(level_dir_state, |ctx| {
+        let mut targets = Vec::new();
+        for cmd in &parsed.commands {
+            let c = rules::classify_command_ctx(&cmd.words, &cmd.redirects, ctx);
+            if c.reason == RiskReason::DataDestruction {
+                targets.push(resource_of_command(&c.subject).unwrap_or_else(|| c.subject.clone()));
+            }
+            for rf_target in rules::redirect_destruction_targets(&cmd.redirects, ctx) {
+                if !targets.iter().any(|t| t == &rf_target) {
+                    targets.push(rf_target);
+                }
+            }
+        }
+        targets
+    }))
 }
 
 /// El texto que hay que tipear para aprobar, solo si la acción destruye datos: el recurso

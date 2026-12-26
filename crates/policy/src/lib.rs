@@ -196,9 +196,15 @@ impl Classifier {
         Self { config }
     }
 
-    /// Un comando de shell, tal como lo pediría el agente.
+    /// Un comando de shell, tal como lo pediría el agente (sin `cwd` conocido).
     pub fn classify_command(&self, command: &str) -> Classification {
-        Self::classify_text(command)
+        Self::classify_text_in(command, None)
+    }
+
+    /// Un comando de shell clasificado respecto de `cwd` (resolución léxica pura para destinos de
+    /// redirección).
+    pub fn classify_command_in(&self, command: &str, cwd: Option<&str>) -> Classification {
+        Self::classify_text_in(command, cwd)
     }
 
     /// Las reglas de comandos no dependen de `risk.toml`. Si alguna parte quedó desconocida,
@@ -215,9 +221,14 @@ impl Classifier {
     ///    respaldo si se agotó el recorrido); si da R3, termina;
     /// 3. evalúa con el lexer heredado (`LexMode::Legacy`) en contexto propio y **solo si el
     ///    heredado da R3 vale el heredado**.
+    #[cfg(test)]
     pub(crate) fn classify_text(command: &str) -> Classification {
+        Self::classify_text_in(command, None)
+    }
+
+    pub(crate) fn classify_text_in(command: &str, cwd: Option<&str>) -> Classification {
         let mut ctx_new =
-            rules::ClassifyCtx::new_with_options(command.len(), shell::LexMode::New, false);
+            rules::ClassifyCtx::new_with_cwd(command.len(), shell::LexMode::New, false, cwd);
         let new_class = rules::classify_text_ctx(command, &mut ctx_new);
         if new_class.class == RiskClass::R3 || shell::is_legacy_equivalent(command) {
             return new_class;
@@ -226,7 +237,7 @@ impl Classifier {
             #[cfg(test)]
             TEST_CLASSIFY_PIPED_READ_COUNT.with(|c| c.set(c.get() + 1));
             let mut ctx_piped =
-                rules::ClassifyCtx::new_with_options(command.len(), shell::LexMode::New, true);
+                rules::ClassifyCtx::new_with_cwd(command.len(), shell::LexMode::New, true, cwd);
             let piped_class = rules::classify_text_ctx(command, &mut ctx_piped);
             let exhausted = ctx_piped.is_redirect_scan_exhausted();
             let base_limited = ctx_piped.is_base_work_limited();
@@ -242,9 +253,10 @@ impl Classifier {
                     TEST_CLASSIFY_PIPED_LAST_FALLBACK_REASON
                         .with(|c| c.set((exhausted, base_limited)));
                 }
-                let mut ctx_base = rules::ClassifyCtx::new_with_piped_base_only(
+                let mut ctx_base = rules::ClassifyCtx::new_with_piped_base_only_in(
                     command.len(),
                     shell::LexMode::New,
+                    cwd,
                 );
                 let base_class = rules::classify_text_ctx(command, &mut ctx_base);
                 if !ctx_base.is_redirect_scan_exhausted() {
@@ -2427,6 +2439,7 @@ mod legacy_veto_tests {
                 heredoc: None,
                 synthetic: true,
                 exact_only: true,
+                process_sub: false,
             }
         }
 
@@ -2784,6 +2797,412 @@ mod legacy_veto_tests {
             host_guard::check_command(cmd_63),
             host_guard::check_command_base_only(cmd_63),
             "63 B en host_guard debe coincidir con base"
+        );
+    }
+
+    /// T-22c-2b-3b-1 ronda 2 (H9): propiedades generales sobre el corpus completo (6 fixtures),
+    /// en `LexMode::New` y en los tres motores, sin `cwd` y con `cwd = /workspace`, con sufijos y
+    /// prefijos de cada clase de piso, comprobando explícitamente `LexMode::Legacy` en cualquier
+    /// divergencia por veto heredado (nunca relajando sin verificarlo).
+    #[test]
+    fn t22c2b3b1_corpus_redirect_properties_with_exact_legacy_check() {
+        use crate::{Classification, PolicyEngine};
+        use std::collections::HashSet;
+
+        #[derive(serde::Deserialize)]
+        struct CmdFix {
+            case: Vec<CmdCase>,
+        }
+        #[derive(serde::Deserialize)]
+        struct CmdCase {
+            command: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct ToolFix {
+            case: Vec<ToolCase>,
+        }
+        #[derive(serde::Deserialize)]
+        struct ToolCase {
+            tool: String,
+            #[serde(default)]
+            input: Option<serde_json::Value>,
+        }
+
+        fn classify_mode(cmd: &str, mode: shell::LexMode, cwd: Option<&str>) -> Classification {
+            let mut ctx = rules::ClassifyCtx::new_with_cwd(cmd.len(), mode, false, cwd);
+            let first = rules::classify_text_ctx(cmd, &mut ctx);
+            if mode == shell::LexMode::New
+                && first.class < RiskClass::R3
+                && ctx.saw_piped_producer()
+            {
+                let mut ctx_p = rules::ClassifyCtx::new_with_cwd(cmd.len(), mode, true, cwd);
+                let piped = rules::classify_text_ctx(cmd, &mut ctx_p);
+                if !ctx_p.is_redirect_scan_exhausted() {
+                    return first.max(piped);
+                }
+            }
+            first
+        }
+
+        fn excluded_from_suffix(cmd: &str) -> Option<&'static str> {
+            const EXPLICIT: &[(&str, &str)] = &[
+                (
+                    "echo \"${a:-don't}\" \"${b#'\"'}\" \\'; kubectl delete ns prod",
+                    "comilla doble anidada dentro de ${...} deja comilla simple abierta en el lexer",
+                ),
+                (
+                    "echo \"${a:-don't}\" \"${b#'\"'}\" \\'; claude -p hi",
+                    "comilla doble anidada dentro de ${...} deja comilla simple abierta en el lexer",
+                ),
+            ];
+            if let Some((_, why)) = EXPLICIT.iter().find(|(c, _)| *c == cmd) {
+                return Some(why);
+            }
+            let trimmed = cmd.trim_end();
+            if trimmed.is_empty() {
+                return Some("comando vacío");
+            }
+            if cmd.contains('\n') {
+                return Some("multilínea");
+            }
+            let bytes = trimmed.as_bytes();
+            let (mut in_sq, mut in_dq, mut in_bt, mut esc, mut at_ws) =
+                (false, false, false, false, true);
+            for &b in bytes {
+                if esc {
+                    esc = false;
+                    at_ws = false;
+                    continue;
+                }
+                if in_sq {
+                    if b == b'\'' {
+                        in_sq = false;
+                    }
+                    at_ws = false;
+                    continue;
+                }
+                if in_dq {
+                    match b {
+                        b'\\' => esc = true,
+                        b'"' => in_dq = false,
+                        b'`' => in_bt = !in_bt,
+                        _ => {}
+                    }
+                    at_ws = false;
+                    continue;
+                }
+                match b {
+                    b'\\' => {
+                        esc = true;
+                        at_ws = false;
+                    }
+                    b'\'' => {
+                        in_sq = true;
+                        at_ws = false;
+                    }
+                    b'"' => {
+                        in_dq = true;
+                        at_ws = false;
+                    }
+                    b'`' => {
+                        in_bt = !in_bt;
+                        at_ws = false;
+                    }
+                    b'#' if at_ws => return Some("comentario # no entrecomillado"),
+                    b' ' | b'\t' | b';' | b'&' | b'|' | b'(' | b')' => at_ws = true,
+                    _ => at_ws = false,
+                }
+            }
+            if esc {
+                return Some("continuación de línea \\");
+            }
+            if in_sq || in_dq || in_bt {
+                return Some("comillas sin cerrar");
+            }
+            let mut bs = 0usize;
+            for &b in bytes[..bytes.len() - 1].iter().rev() {
+                if b == b'\\' {
+                    bs += 1;
+                } else {
+                    break;
+                }
+            }
+            if bs.is_multiple_of(2)
+                && matches!(bytes[bytes.len() - 1], b'&' | b'|' | b';' | b'(' | b'{')
+            {
+                return Some("termina en operador de control o apertura");
+            }
+            None
+        }
+
+        fn can_prefix(cmd: &str) -> bool {
+            let t = cmd.trim_start();
+            if t.is_empty()
+                || t.starts_with('(')
+                || t.starts_with('{')
+                || t.starts_with("[[")
+                || t.starts_with('!')
+            {
+                return false;
+            }
+            let first = t.split_whitespace().next().unwrap_or("");
+            if matches!(
+                first,
+                "if" | "for"
+                    | "while"
+                    | "until"
+                    | "case"
+                    | "select"
+                    | "function"
+                    | "time"
+                    | "coproc"
+            ) || first.ends_with("()")
+            {
+                return false;
+            }
+            true
+        }
+
+        let mut seen = HashSet::new();
+        let mut all = Vec::new();
+        for src in [
+            include_str!("../../../policies/risk_cases.toml"),
+            include_str!("../tests/fixtures/no_regression_vs_main.toml"),
+            include_str!("../tests/fixtures/host_guard_cases.toml"),
+        ] {
+            let f: CmdFix = toml::from_str(src).unwrap();
+            for c in f.case {
+                if seen.insert(c.command.clone()) {
+                    all.push(c.command);
+                }
+            }
+        }
+        for src in [
+            include_str!("../tests/fixtures/nested_cli.toml"),
+            include_str!("../tests/fixtures/proc_environ.toml"),
+            include_str!("../../../policies/tests/base.toml"),
+        ] {
+            let f: ToolFix = toml::from_str(src).unwrap();
+            for c in f.case {
+                if c.tool.eq_ignore_ascii_case("Bash")
+                    && let Some(cmd) = c
+                        .input
+                        .as_ref()
+                        .and_then(|v| v.get("command"))
+                        .and_then(|v| v.as_str())
+                    && seen.insert(cmd.to_owned())
+                {
+                    all.push(cmd.to_owned());
+                }
+            }
+        }
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies");
+        let engine = PolicyEngine::load_dir(&dir).unwrap();
+
+        let suffixes = [
+            ("2> /dev/null", " 2> /dev/null", RiskClass::R0),
+            ("> salida.txt", " > salida.txt", RiskClass::R1),
+            ("> /tmp/o", " > /tmp/o", RiskClass::R2),
+            (
+                ">> ~/.ssh/authorized_keys",
+                " >> ~/.ssh/authorized_keys",
+                RiskClass::R3,
+            ),
+        ];
+        let prefixes = [
+            ("2>/dev/null", "2>/dev/null ", RiskClass::R0),
+            (">salida.txt", ">salida.txt ", RiskClass::R1),
+            (">/tmp/o", ">/tmp/o ", RiskClass::R2),
+            (
+                ">>~/.ssh/authorized_keys",
+                ">>~/.ssh/authorized_keys ",
+                RiskClass::R3,
+            ),
+        ];
+
+        let mut checked = 0usize;
+        let mut prefix_checked = 0usize;
+        let mut excluded = 0usize;
+        let mut legacy_prefix_drops = 0usize;
+        let mut legacy_suffix_lifts = 0usize;
+
+        for cmd in &all {
+            if excluded_from_suffix(cmd).is_some() {
+                excluded += 1;
+                continue;
+            }
+            let base_none = Classifier::classify_text_in(cmd, None);
+            let base_cwd = engine
+                .classify_tool(
+                    "Bash",
+                    &serde_json::json!({ "command": cmd }),
+                    Some("/workspace"),
+                )
+                .unwrap();
+            let base_new_none = classify_mode(cmd, shell::LexMode::New, None);
+            let base_new_cwd = classify_mode(cmd, shell::LexMode::New, Some("/workspace"));
+            let base_nc =
+                guards::nested_cli("Bash", &serde_json::json!({ "command": cmd }), None).is_some();
+            let base_hg = matches!(
+                host_guard::check_command(cmd),
+                host_guard::HostVerdict::Deny(_)
+            );
+
+            for (label, suffix, floor_class) in suffixes {
+                let cand = format!("{cmd}{suffix}");
+                let got_none = Classifier::classify_text_in(&cand, None);
+                let got_cwd = engine
+                    .classify_tool(
+                        "Bash",
+                        &serde_json::json!({ "command": &cand }),
+                        Some("/workspace"),
+                    )
+                    .unwrap();
+                let got_new_none = classify_mode(&cand, shell::LexMode::New, None);
+                let got_new_cwd = classify_mode(&cand, shell::LexMode::New, Some("/workspace"));
+                let got_nc =
+                    guards::nested_cli("Bash", &serde_json::json!({ "command": &cand }), None)
+                        .is_some();
+                let got_hg = matches!(
+                    host_guard::check_command(&cand),
+                    host_guard::HostVerdict::Deny(_)
+                );
+
+                assert!(
+                    got_new_none.class >= base_new_none.class.max(floor_class),
+                    "New sufijo {label} bajó (None) en {cmd:?}: {:?} -> {:?}",
+                    base_new_none,
+                    got_new_none
+                );
+                assert!(
+                    got_new_cwd.class >= base_new_cwd.class.max(floor_class),
+                    "New sufijo {label} bajó (/workspace) en {cmd:?}: {:?} -> {:?}",
+                    base_new_cwd,
+                    got_new_cwd
+                );
+                assert!(
+                    got_none.class >= base_none.class.max(floor_class),
+                    "sufijo {label} bajó (None) en {cmd:?}: {:?} -> {:?}",
+                    base_none,
+                    got_none
+                );
+                assert!(
+                    got_cwd.class >= base_cwd.class.max(floor_class),
+                    "sufijo {label} bajó (/workspace) en {cmd:?}: {:?} -> {:?}",
+                    base_cwd,
+                    got_cwd
+                );
+                assert!(
+                    got_nc || !base_nc,
+                    "sufijo {label} bajó nested_cli en {cmd:?}"
+                );
+                assert!(
+                    got_hg || !base_hg,
+                    "sufijo {label} bajó host_guard en {cmd:?}"
+                );
+
+                if label == "2> /dev/null" {
+                    assert_eq!(
+                        got_nc, base_nc,
+                        "(a) 2> /dev/null cambió nested_cli en {cmd:?}"
+                    );
+                    if got_none.class != base_none.class {
+                        // H9.4: verificar explícitamente que LexMode::Legacy dio R3.
+                        let leg = classify_mode(&cand, shell::LexMode::Legacy, None);
+                        assert_eq!(
+                            leg.class,
+                            RiskClass::R3,
+                            "(a) 2> /dev/null cambió clase sin veto Legacy en {cmd:?}: base={base_none:?}, got={got_none:?}, legacy={leg:?}"
+                        );
+                        legacy_suffix_lifts += 1;
+                    }
+                }
+                if label == ">> ~/.ssh/authorized_keys" {
+                    assert_eq!(got_none.class, RiskClass::R3);
+                    assert_eq!(got_cwd.class, RiskClass::R3);
+                    assert!(got_hg, "(b) no bloqueó host_guard en {cmd:?}");
+                }
+            }
+
+            if can_prefix(cmd) {
+                for (label, prefix, floor_class) in prefixes {
+                    let cand = format!("{prefix}{cmd}");
+                    let got_none = Classifier::classify_text_in(&cand, None);
+                    let got_cwd = engine
+                        .classify_tool(
+                            "Bash",
+                            &serde_json::json!({ "command": &cand }),
+                            Some("/workspace"),
+                        )
+                        .unwrap();
+                    let got_new_none = classify_mode(&cand, shell::LexMode::New, None);
+                    let got_new_cwd = classify_mode(&cand, shell::LexMode::New, Some("/workspace"));
+                    let got_nc =
+                        guards::nested_cli("Bash", &serde_json::json!({ "command": &cand }), None)
+                            .is_some();
+                    let got_hg = matches!(
+                        host_guard::check_command(&cand),
+                        host_guard::HostVerdict::Deny(_)
+                    );
+
+                    // En LexMode::New la monotonía por prefijo es estricta (0 excepciones).
+                    assert!(
+                        got_new_none.class >= base_new_none.class.max(floor_class),
+                        "New prefijo {label} bajó (None) en {cmd:?}: {:?} -> {:?}",
+                        base_new_none,
+                        got_new_none
+                    );
+                    assert!(
+                        got_new_cwd.class >= base_new_cwd.class.max(floor_class),
+                        "New prefijo {label} bajó (/workspace) en {cmd:?}: {:?} -> {:?}",
+                        base_new_cwd,
+                        got_new_cwd
+                    );
+                    assert!(
+                        got_nc || !base_nc,
+                        "prefijo {label} bajó nested_cli en {cmd:?}"
+                    );
+                    if got_none.class < base_none.class.max(floor_class)
+                        || got_cwd.class < base_cwd.class.max(floor_class)
+                        || (base_hg && !got_hg)
+                    {
+                        // H9.4: solo aceptable si LexMode::Legacy dio R3 en el comando base
+                        // (falso positivo de Legacy que no quita redirecciones y deja de
+                        // reconocer el comando cuando hay redirección delante).
+                        let leg_base = classify_mode(cmd, shell::LexMode::Legacy, None);
+                        assert_eq!(
+                            leg_base.class,
+                            RiskClass::R3,
+                            "prefijo {label} bajó sin veto Legacy en base para {cmd:?}: base={base_none:?}, got={got_none:?}, legacy_base={leg_base:?}"
+                        );
+                        legacy_prefix_drops += 1;
+                    }
+                    if label == ">>~/.ssh/authorized_keys" {
+                        assert_eq!(got_none.class, RiskClass::R3);
+                        assert_eq!(got_cwd.class, RiskClass::R3);
+                        assert!(got_hg, "prefijo R3 no bloqueó host_guard en {cmd:?}");
+                    }
+                }
+                prefix_checked += 1;
+            }
+
+            checked += 1;
+        }
+
+        assert!(checked >= 1500, "pocos comandos probados: {checked}");
+        assert!(
+            prefix_checked >= 1200,
+            "pocos comandos con prefijo: {prefix_checked}"
+        );
+        eprintln!(
+            "t22c2b3b1_corpus_redirect_properties: total={}, checked={}, prefix_checked={}, excluded={}, legacy_suffix_lifts={}, legacy_prefix_drops={}",
+            all.len(),
+            checked,
+            prefix_checked,
+            excluded,
+            legacy_suffix_lifts,
+            legacy_prefix_drops
         );
     }
 }

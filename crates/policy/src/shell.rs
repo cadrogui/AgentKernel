@@ -163,6 +163,9 @@ pub(crate) struct Redirect {
     /// Verdadero únicamente si este sintético fue agregado por la pasada exacta sobre el grafo
     /// (`false` en redirecciones reales y en sintéticos de la pasada base de `main`).
     pub(crate) exact_only: bool,
+    /// Verdadero si el destino de la redirección es exclusivamente una sustitución de proceso
+    /// (`>(…)` o `<(…)`) y no una ruta de archivo.
+    pub(crate) process_sub: bool,
 }
 
 impl Redirect {
@@ -1448,6 +1451,7 @@ fn with_piped_stdin_base_in_place(
                     heredoc: None,
                     synthetic: true,
                     exact_only: false,
+                    process_sub: false,
                 });
             }
         }
@@ -1697,6 +1701,7 @@ fn with_piped_stdin_exact_in_place(
                             heredoc: None,
                             synthetic: true,
                             exact_only: true,
+                            process_sub: false,
                         });
                     }
                 }
@@ -1784,6 +1789,7 @@ fn with_piped_stdin_exact_in_place(
                         heredoc: None,
                         synthetic: true,
                         exact_only: true,
+                        process_sub: false,
                     });
                 }
             }
@@ -4145,6 +4151,7 @@ impl<'a> Lexer<'a> {
                 heredoc: None,
                 synthetic: false,
                 exact_only: false,
+                process_sub: false,
             });
             pending_heredocs.push(PendingHereDoc {
                 cmd_idx: None,
@@ -4154,7 +4161,7 @@ impl<'a> Lexer<'a> {
                 quoted,
             });
         } else {
-            let target = self.read_single_word(deferred_cmds);
+            let (target, process_sub) = self.read_single_word(deferred_cmds);
             redirects.push(Redirect {
                 fd,
                 op,
@@ -4162,14 +4169,18 @@ impl<'a> Lexer<'a> {
                 heredoc: None,
                 synthetic: false,
                 exact_only: false,
+                process_sub,
             });
         }
     }
 
     /// Lee una única palabra (destino de una redirección) con todas las reglas de palabras.
-    fn read_single_word(&mut self, deferred_cmds: &mut Vec<SimpleCommand>) -> String {
+    /// Devuelve `(palabra, es_solo_sustitución_de_proceso)`.
+    fn read_single_word(&mut self, deferred_cmds: &mut Vec<SimpleCommand>) -> (String, bool) {
         let mut word = String::new();
         let mut word_quoted = false;
+        let mut only_process_sub = false;
+        let mut saw_other = false;
         while !*self.truncated {
             self.skip_continuations();
             if *self.truncated || self.pos >= self.bytes.len() {
@@ -4184,6 +4195,12 @@ impl<'a> Lexer<'a> {
                 b'<' | b'>' => {
                     let next = self.skip_continuations_at(self.pos + 1);
                     if self.bytes.get(next) == Some(&b'(') {
+                        if word.is_empty() && !saw_other && !only_process_sub {
+                            only_process_sub = true;
+                        } else {
+                            only_process_sub = false;
+                            saw_other = true;
+                        }
                         let sub_start = self.pos;
                         if let Some(end_pos) = self.lookup_seen_sub(sub_start, false) {
                             self.pos = end_pos;
@@ -4198,14 +4215,20 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 b'\'' => {
+                    saw_other = true;
+                    only_process_sub = false;
                     word_quoted = true;
                     self.read_single_quoted(&mut word);
                 }
                 b'"' => {
+                    saw_other = true;
+                    only_process_sub = false;
                     word_quoted = true;
                     self.read_double_quoted(&mut word, deferred_cmds);
                 }
                 b'\\' => {
+                    saw_other = true;
+                    only_process_sub = false;
                     word_quoted = true;
                     self.pos += 1;
                     if let Some(ch) = self.bump_char() {
@@ -4213,19 +4236,25 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 b'$' => {
+                    saw_other = true;
+                    only_process_sub = false;
                     self.read_dollar(false, &mut word, &mut word_quoted, deferred_cmds);
                 }
                 b'`' => {
+                    saw_other = true;
+                    only_process_sub = false;
                     self.read_backticks(false, &mut word, deferred_cmds);
                 }
                 _ => {
+                    saw_other = true;
+                    only_process_sub = false;
                     if let Some(ch) = self.bump_char() {
                         word.push(ch);
                     }
                 }
             }
         }
-        word
+        (word, only_process_sub && !saw_other)
     }
 
     /// Lee el delimitador de un here-doc y devuelve `(delimitador_sin_comillas, estaba_entre_comillas)`.
@@ -7380,6 +7409,7 @@ pub(crate) mod tests {
             heredoc: None,
             synthetic: false,
             exact_only: false,
+            process_sub: false,
         };
         let mut acc = 0usize;
         assert!(
@@ -7395,6 +7425,7 @@ pub(crate) mod tests {
             heredoc: None,
             synthetic: false,
             exact_only: false,
+            process_sub: false,
         };
         // input_bytes = 10_000 => cap = 640_000 + 1_048_576 = 1_688_576.
         // Cada llamada con 200 comandos cuesta 200 * 4032 = 806_400 (< cap).
@@ -8812,6 +8843,7 @@ pub(crate) mod tests {
             heredoc: None,
             synthetic: false,
             exact_only: false,
+            process_sub: false,
         }];
 
         // Secuencia vacía + redirects no vacío.

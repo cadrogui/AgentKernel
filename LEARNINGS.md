@@ -2828,3 +2828,32 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: antes de correr una mutación de "esta prueba detecta la regla X", leer la entrada que manda la prueba y seguirla por el código mutado hasta el resultado; si otra regla la rechaza igual, la mutación no dice nada sobre la prueba. Entonces, o se elige una entrada que solo X rechaza, o se anota qué suite cubre X de verdad. Una mutación que no se detecta se informa siempre, con la explicación, nunca se omite del resumen.
 - Trigger: una mutación del tipo `if <condición> {` → `if false {` en un validador con varias comprobaciones en cadena; una suite de caja negra (script contra un contenedor) usada para validar una regla que también tiene test unitario.
 - Aplicaciones: 1 (T-26b-2b; queda como mejora menor sumar a `egress-verify` un pedido `GET <host permitido>:443`)
+
+### L-1104 · Un piso que marca `unknown = true` no puede entrar en tanteos internos que deciden sobre `!result.unknown` (T-22c-2b-3b-1, 2026-12-25)
+- Síntoma: en la ronda 1, `>/tmp/o docker run amazon/aws-cli iam create-user --user-name pwn` bajó de `R3 iam` en `main` a `R2 unknown` (permitido en `dev` y en `host_guard`).
+- Causa raíz: `container_command` tantea el entrypoint inferido del nombre de imagen llamando a `words_of(&words, redirects, ctx)` con las redirecciones del `docker run` externo y solo toma `guessed` si `!guessed.unknown`. Como `classify_command_ctx` combinaba `result.max(redirect_floor)` y `> /tmp/o` dejaba `unknown = true`, `container_command` descartaba el `R3 iam` (o `R2 prod_change`) del entrypoint.
+- Regla: todo piso ortogonal al programa (como `redirect_floor`) se aplica en el comando externo y nunca entra en subevaluaciones internas cuyo campo `.unknown` (o `.reason`) se usa para tomar decisiones. Al agregar un piso en `crates/policy`, auditar todos los `.unknown` y `.reason` del crate y probar la propiedad de monotonía con prefijos (`>/tmp/o <cmd>`) y sufijos sobre el corpus completo.
+- Trigger: agregar un `.max(...)` con un resultado `unknown = true` dentro de `classify_command_ctx` o de un helper llamado por tanteos internos.
+- Aplicaciones: 1 (T-22c-2b-3b-1 ronda 2: `container_command` filtra `redirects` a entrada estándar al tantear `guess`)
+
+### L-1105 · No hacer `.trim()` sobre tokens ya separados por el lexer de shell (T-22c-2b-3b-1, 2026-12-25)
+- Síntoma: en la ronda 1, `cd ~/.ssh && echo k >> " /../authorized_keys"` dio `R2` en vez de `R3` y `echo x > "/dev/null "` dio `R0` en vez de `R3 data_destruction`.
+- Causa raíz: el lexer ya consumió los espacios no entrecomillados del shell; cualquier espacio que llega en `Redirect.target` vino entrecomillado o escapado y forma parte literal del nombre en el sistema de archivos. `.trim()` convirtió una ruta relativa que empieza con espacio en absoluta (desactivando `DirState`) e igualó `"/dev/null "` al sumidero `/dev/null`.
+- Regla: nunca llamar `.trim()` sobre palabras o destinos ya tokenizados por `shell::parse`; el vacío real es `.is_empty()`.
+- Trigger: escribir una función léxica sobre `Redirect.target` o `SimpleCommand.words`.
+- Aplicaciones: 1 (T-22c-2b-3b-1 ronda 2: eliminado `.trim()` de todas las funciones léxicas de redirección en `tools.rs` y `rules.rs`)
+
+### L-1106 · En resolución léxica, `..` no puede colapsar expansiones ni borrar componentes R3 crudos o escapes hacia `/dev` (T-22c-2b-3b-1, 2026-12-25)
+- Síntoma: en la ronda 1, `echo x > /dev/$(echo disk/by-id)/../../sda` dio `R2`, `cat < .ssh/../README.md` dio `R0` y `echo x > ~/../../dev/sda` o `echo x > ../../../../dev/sda` (sin `cwd`) quedaron en `R2`.
+- Causa raíz: (1) un segmento con expansión (`$(…)`, `$VAR`, comodín) puede expandirse a varios niveles, así que `..` no puede hacer `pop()` sobre él; (2) evaluar listas R3 solo sobre la ruta normalizada diverge de `classify_read` y pierde componentes literales previos a `..`; (3) cuando la base no es exacta (`~` con `..` que escapa, relativa con `..` que escapa sin `cwd`, o relativa con `left_cwd`), los componentes restantes pueden aterrizar en `/dev/…`.
+- Regla: impedir que `..` haga `pop()` sobre segmentos con expansión, evaluar las listas R3 y `/dev` sobre la ruta normalizada y también sobre los componentes crudos sin colapsar `..`, y evaluar los componentes restantes como ruta absoluta para `/dev` cuando la base no se conoce con exactitud.
+- Trigger: normalización léxica de rutas de shell en `crates/policy/src/tools.rs`.
+- Aplicaciones: 1 (T-22c-2b-3b-1 ronda 2)
+
+### L-1107 · No recobrar un presupuesto ya cobrado por el llamador ni invocar dos veces el mismo piso en atajos (T-22c-2b-3b-1, 2026-12-25)
+- Síntoma: en la ronda 1, una entrada de 7 saltos `flock a env --u env` con here-doc de ~8,5–10 KiB y `echo 'docker volume prune' | sh` bajó de `R3` en `main` a `R2` y pasó en `host_guard`.
+- Causa raíz: `redirect_floor` llamaba a `ctx.charge_redirect_scan(redirects)`, que sus llamadores (`classify_parsed_ctx` y `classify_command_ctx`) ya habían cobrado, aumentando en +33 % el gasto de `redirect_scan_left` y descartando antes la tercera lectura. Además `host_guard` llamaba a `redirect_floor` dos veces en `Container::Disposable` y `routine_cleanup`.
+- Regla: un helper llamado desde funciones que ya cobran `charge_redirect_scan` no vuelve a cobrarlo (cobra solo su trabajo propio contra `ctx.budget`), y los atajos de `host_guard` reutilizan el resultado del piso en una sola pasada (`classify_command_ctx_with_floor`).
+- Trigger: agregar una llamada a `charge_redirect_scan` o a un helper de clasificación dentro de una función invocada en bucles de `classify_command_ctx` o atajos de `host_guard`.
+- Aplicaciones: 1 (T-22c-2b-3b-1 ronda 2)
+
