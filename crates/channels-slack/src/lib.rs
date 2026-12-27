@@ -22,6 +22,7 @@ pub mod comments;
 pub mod config;
 pub mod interactions;
 pub mod notify;
+pub mod rate_limit;
 pub mod socket;
 pub mod web;
 
@@ -138,10 +139,17 @@ pub async fn run(
         let approvers = config.approvers.clone();
         tokio::spawn(async move {
             let mut threads = comments::Threads::default();
+            let mut unauthorized = rate_limit::UnauthorizedLimiter::default();
             while let Some(envelope) = rx.recv().await {
                 match envelope.kind.as_str() {
-                    "interactive" => interactions::handle(&envelope, &approvers, &api, &web).await,
-                    "slash_commands" => commands::handle(&envelope, &approvers, &api, &web).await,
+                    "interactive" => {
+                        interactions::handle(&envelope, &approvers, &api, &web, &mut unauthorized)
+                            .await;
+                    }
+                    "slash_commands" => {
+                        commands::handle(&envelope, &approvers, &api, &web, &mut unauthorized)
+                            .await;
+                    }
                     "events_api" => {
                         comments::handle(&envelope, &approvers, &api, &mut threads).await;
                     }

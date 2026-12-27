@@ -9,9 +9,9 @@
 use std::io::{Read, Write};
 use std::process::ExitCode;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use ak_policy::pep::{DEADLINE, EXIT_BLOCK, HookResponse, PepConfig, decide_hook};
+use ak_policy::pep::{DEADLINE, EXIT_BLOCK, PepConfig, decide_and_record};
 
 const MAX_EVENT_BYTES: u64 = 1 << 20;
 const STDIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -64,26 +64,11 @@ fn main() -> ExitCode {
         Ok(Err(e)) => return block(&format!("no se pudo leer el evento ({e})")),
         Err(_) => return block("el evento no llegó a tiempo"),
     };
-    let start = Instant::now();
-    let mut response = decide_hook(&config, &event);
-    response.record.elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-    if let Err(e) = append(&config.log_file, &response) {
-        return block(&format!("no se pudo registrar la decisión ({e})"));
-    }
+    let response = decide_and_record(&config, &event);
     print!("{}", response.stdout);
     eprint!("{}", response.stderr);
     if std::io::stdout().flush().is_err() {
         return ExitCode::from(EXIT_BLOCK as u8);
     }
     ExitCode::from(response.exit_code as u8)
-}
-
-fn append(path: &str, response: &HookResponse) -> std::io::Result<()> {
-    let mut line = serde_json::to_string(&response.record)?;
-    line.push('\n');
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?
-        .write_all(line.as_bytes())
 }

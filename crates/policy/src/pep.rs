@@ -17,8 +17,11 @@
 //! la aprobación a una sola corrida (`claim_approval_for_run`).
 
 use std::collections::BTreeSet;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ak_domain::RiskClass;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -50,7 +53,16 @@ pub struct PepConfig {
     /// corre en el turno; el PEP la convierte en un pedido y termina la corrida.
     #[serde(default)]
     pub long_tools: Vec<crate::long_tools::LongTool>,
+    /// La corrida lleva al menos una credencial R3 en el entorno (RH-18, ADR-0062): el PEP
+    /// niega todo `R2` `unknown` (fallo cerrado) para que un comando no reconocido no pueda
+    /// usar esa credencial con otro fin.
+    #[serde(default)]
+    pub r3_credential: bool,
 }
+
+/// Encabezado JSONL que el host escribe al inicializar el log de una corrida nueva (RH-18).
+/// Permite distinguir un log recién creado de uno truncado a 0 bytes o borrado.
+pub const LOG_HEADER: &str = "{\"pep_log\":\"v1\"}\n";
 
 /// Una aprobación entregada a esta corrida: el id, el hash del artefacto que vio el humano y el
 /// fin de su ventana de uso (segundos Unix, redondeado hacia abajo: vence antes, nunca después).
@@ -167,15 +179,171 @@ impl HookResponse {
     }
 }
 
+fn now_epoch_secs() -> i64 {
+    // Un reloj anterior a 1970 deja todo vencido.
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(i64::MAX, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Inicializa el log del PEP de una corrida nueva (RH-18): crea un archivo regular nuevo (no
+/// sigue enlaces simbólicos ni pisa uno existente), escribe [`LOG_HEADER`] y sincroniza a disco.
+pub fn init_log(path: &Path) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)?;
+    file.write_all(LOG_HEADER.as_bytes())?;
+    file.sync_all()
+}
+
+#[cfg(unix)]
+fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn file_identity(_meta: &std::fs::Metadata) -> (u64, u64) {
+    (0, 0)
+}
+
+/// Abre el log verificando antes y después que es un archivo regular (sin enlaces simbólicos,
+/// FIFOs, sockets, directorios ni dispositivos) y que el inodo no cambió entre `lstat` y `open`.
+fn open_verified_log(
+    path: &Path,
+    writable: bool,
+) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
+    let lmeta = std::fs::symlink_metadata(path)?;
+    if !lmeta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "el log del PEP no es un archivo regular",
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    if writable {
+        opts.append(true);
+    }
+    let file = opts.open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file() || file_identity(&fmeta) != file_identity(&lmeta) {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "el log del PEP cambió al abrirlo",
+        ));
+    }
+    Ok((file, fmeta))
+}
+
+fn parse_used_approvals(text: &str) -> Option<BTreeSet<String>> {
+    let rest = text.strip_prefix(LOG_HEADER)?;
+    if !text.ends_with('\n') {
+        return None;
+    }
+    let mut used = BTreeSet::new();
+    for line in rest.lines() {
+        let value: serde_json::Value = serde_json::from_str(line).ok()?;
+        if !value.is_object() {
+            return None;
+        }
+        if value["decision"] == Verdict::Allow.as_str()
+            && let Some(id) = value["approval_id"].as_str()
+        {
+            used.insert(id.to_owned());
+        }
+    }
+    Some(used)
+}
+
+fn read_used_approvals(file: &mut std::fs::File) -> Option<BTreeSet<String>> {
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut text = String::new();
+    file.take(MAX_USAGE_LOG_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() as u64 > MAX_USAGE_LOG_BYTES {
+        return None;
+    }
+    parse_used_approvals(&text)
+}
+
 /// Decide sobre un evento `PreToolUse` (bytes crudos de stdin), con el reloj del sistema y las
 /// aprobaciones que el log ya registra como usadas.
 pub fn decide_hook(config: &PepConfig, event: &[u8]) -> HookResponse {
-    // Un reloj anterior a 1970 deja todo vencido.
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(i64::MAX, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    let used = used_approvals(std::path::Path::new(&config.log_file));
+    let now = now_epoch_secs();
+    let used = used_approvals(Path::new(&config.log_file));
     decide_hook_at(config, event, now, used.as_ref())
+}
+
+/// Sección crítica atómica de `ak-pep` (RH-18): toma un candado exclusivo del SO (`flock(2)`)
+/// sobre el log, verifica que sigue siendo el mismo archivo regular y que no fue borrado,
+/// truncado ni corrompido, lee las aprobaciones ya usadas, evalúa la política, agrega la
+/// decisión y sincroniza (`fsync`) antes de soltar el candado. Cualquier fallo del log falla
+/// cerrado (`Deny`, código 2).
+pub fn decide_and_record(config: &PepConfig, event: &[u8]) -> HookResponse {
+    let tool_hint = serde_json::from_slice::<HookEvent>(event)
+        .map(|e| crate::tools::canonical_tool(&e.tool_name))
+        .unwrap_or_else(|_| "?".to_owned());
+    let log_path = Path::new(&config.log_file);
+    let (mut file, fmeta) = match open_verified_log(log_path, true) {
+        Ok(opened) => opened,
+        Err(e) => {
+            return HookResponse::error(&tool_hint, &format!("log del PEP inaccesible ({e})"));
+        }
+    };
+    if let Err(e) = file.lock() {
+        return HookResponse::error(
+            &tool_hint,
+            &format!("no se pudo tomar el candado del log ({e})"),
+        );
+    }
+    match std::fs::symlink_metadata(log_path) {
+        Ok(after)
+            if after.file_type().is_file() && file_identity(&after) == file_identity(&fmeta) => {}
+        Ok(_) => {
+            return HookResponse::error(
+                &tool_hint,
+                "el log del PEP fue reemplazado durante la evaluación",
+            );
+        }
+        Err(e) => {
+            return HookResponse::error(
+                &tool_hint,
+                &format!("el log del PEP desapareció durante la evaluación ({e})"),
+            );
+        }
+    }
+    let Some(used) = read_used_approvals(&mut file) else {
+        return HookResponse::error(
+            &tool_hint,
+            "el log del PEP está corrupto, truncado o excede el límite",
+        );
+    };
+    let start = Instant::now();
+    let mut response = decide_hook_at(config, event, now_epoch_secs(), Some(&used));
+    response.record.elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let mut line = match serde_json::to_string(&response.record) {
+        Ok(s) => s,
+        Err(e) => {
+            return HookResponse::error(
+                &response.record.tool,
+                &format!("no se pudo serializar la decisión ({e})"),
+            );
+        }
+    };
+    line.push('\n');
+    if let Err(e) = file
+        .write_all(line.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        return HookResponse::error(
+            &response.record.tool,
+            &format!("no se pudo registrar la decisión ({e})"),
+        );
+    }
+    response
 }
 
 /// Como [`decide_hook`], con el reloj (segundos Unix) y las aprobaciones ya usadas explícitas.
@@ -197,29 +365,11 @@ pub fn decide_hook_at(
 }
 
 /// Aprobaciones que el log de la corrida ya registra como usadas (una línea `allow` con
-/// `approval_id`). Un log ausente es una corrida sin usos; uno ilegible o demasiado grande da
-/// `None`. Las líneas que no se entienden se ignoran: no autorizan nada.
-pub fn used_approvals(log: &std::path::Path) -> Option<BTreeSet<String>> {
-    use std::io::Read as _;
-    let file = match std::fs::File::open(log) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(BTreeSet::new()),
-        Err(_) => return None,
-    };
-    let mut text = String::new();
-    file.take(MAX_USAGE_LOG_BYTES + 1)
-        .read_to_string(&mut text)
-        .ok()?;
-    if text.len() as u64 > MAX_USAGE_LOG_BYTES {
-        return None;
-    }
-    Some(
-        text.lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|v| v["decision"] == Verdict::Allow.as_str())
-            .filter_map(|v| v["approval_id"].as_str().map(str::to_owned))
-            .collect(),
-    )
+/// `approval_id`). Falla cerrado (`None`) si el log falta, fue borrado, no es un archivo regular,
+/// no tiene [`LOG_HEADER`], está truncado/corrupto o supera [`MAX_USAGE_LOG_BYTES`].
+pub fn used_approvals(log: &Path) -> Option<BTreeSet<String>> {
+    let (mut file, _) = open_verified_log(log, false).ok()?;
+    read_used_approvals(&mut file)
 }
 
 fn evaluate(
@@ -247,6 +397,18 @@ fn evaluate(
             Ok(v) => v,
             Err(e) => return HookResponse::error(tool, &e.to_string()),
         };
+    // RH-18 (ADR-0062): en una corrida con credencial R3 en el entorno, todo R2 `unknown` se
+    // niega (fallo cerrado) para que un comando no reconocido no pueda usar esa credencial.
+    if config.r3_credential
+        && class.class == RiskClass::R2
+        && class.unknown
+        && decision.decision != Verdict::Deny
+    {
+        decision.decision = Verdict::Deny;
+        decision.reason = "r3_credential_r2_unknown".to_owned();
+        decision.verifiers.clear();
+        decision.policies = vec!["builtin/r3_credential_r2_unknown".to_owned()];
+    }
     let risk = format!("{:?}", class.class);
     let hash = artifact_hash(tool, input);
     // Una aprobación vale solo para el hash que vio el humano (invariante 6), dentro de su
@@ -429,6 +591,7 @@ mod tests {
             log_file: "/dev/null".into(),
             approvals: Vec::new(),
             long_tools: Vec::new(),
+            r3_credential: false,
         }
     }
 
@@ -514,7 +677,11 @@ mod tests {
             Some(serde_json::json!({ "command": command }))
         );
         let hash = first.record.artifact_hash.clone().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("decisions.jsonl");
+        init_log(&log).unwrap();
         let mut cfg = config(&policies());
+        cfg.log_file = log.display().to_string();
         cfg.approvals = vec![ApprovedArtifact {
             approval_id: "0193a000-0000-7000-8000-000000000001".into(),
             artifact_hash: hash.clone(),
@@ -577,14 +744,19 @@ mod tests {
     fn the_log_tells_which_approvals_were_used() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("decisions.jsonl");
+        // Log ausente o borrado falla cerrado (`None`).
+        assert_eq!(used_approvals(&log), None);
+        init_log(&log).unwrap();
         assert_eq!(used_approvals(&log), Some(BTreeSet::new()));
         std::fs::write(
             &log,
-            concat!(
-                "{\"decision\":\"allow\",\"approval_id\":\"a1\"}\n",
-                "{\"decision\":\"approval_required\",\"approval_id\":\"a2\"}\n",
-                "basura\n",
-                "{\"decision\":\"allow\",\"approval_id\":null}\n",
+            format!(
+                "{LOG_HEADER}{}",
+                concat!(
+                    "{\"decision\":\"allow\",\"approval_id\":\"a1\"}\n",
+                    "{\"decision\":\"approval_required\",\"approval_id\":\"a2\"}\n",
+                    "{\"decision\":\"allow\",\"approval_id\":null}\n",
+                )
             ),
         )
         .unwrap();
@@ -592,8 +764,113 @@ mod tests {
             used_approvals(&log),
             Some(BTreeSet::from(["a1".to_owned()]))
         );
+        // Log con línea corrupta falla cerrado.
+        std::fs::write(&log, format!("{LOG_HEADER}basura\n")).unwrap();
+        assert_eq!(used_approvals(&log), None);
+        // Log truncado a 0 bytes o sin salto de línea final falla cerrado.
+        std::fs::write(&log, "").unwrap();
+        assert_eq!(used_approvals(&log), None);
+        std::fs::write(&log, format!("{LOG_HEADER}{{\"decision\":\"allow\"}}")).unwrap();
+        assert_eq!(used_approvals(&log), None);
         // Un directorio no se puede leer como log: falla cerrado.
         assert_eq!(used_approvals(dir.path()), None);
+    }
+
+    /// RH-18: en una corrida con credencial R3, todo R2 `unknown` se niega (fallo cerrado),
+    /// sin afectar a R2 conocido, R1 ni a corridas sin credencial R3.
+    #[test]
+    fn r3_credential_denies_r2_unknown_only() {
+        let mut without = config(&policies());
+        without.r3_credential = false;
+        let unknown_cmd = "python3 -c 'print(1)'";
+        let r_without = decide_hook(&without, &bash(unknown_cmd));
+        assert_eq!(r_without.exit_code, 0);
+        assert_eq!(r_without.record.decision, "allow");
+        assert_eq!(r_without.record.risk.as_deref(), Some("R2"));
+        assert!(r_without.record.unknown);
+
+        let mut with_r3 = config(&policies());
+        with_r3.r3_credential = true;
+        // R2 unknown puro -> negado.
+        let r_denied = decide_hook(&with_r3, &bash(unknown_cmd));
+        assert_eq!(r_denied.exit_code, EXIT_BLOCK);
+        assert!(r_denied.stdout.is_empty());
+        assert!(r_denied.stderr.contains("r3_credential_r2_unknown"));
+        assert_eq!(r_denied.record.decision, "deny");
+        assert_eq!(r_denied.record.reason, "r3_credential_r2_unknown");
+        assert_eq!(r_denied.record.risk.as_deref(), Some("R2"));
+        assert!(r_denied.record.unknown);
+
+        // Comando compuesto (R2 conocido + R2 unknown) -> también negado (`unknown` se propaga).
+        let r_compound = decide_hook(
+            &with_r3,
+            &bash("kubectl apply -f deploy.yaml && python3 -c 'print(1)'"),
+        );
+        assert_eq!(r_compound.exit_code, EXIT_BLOCK);
+        assert_eq!(r_compound.record.decision, "deny");
+        assert_eq!(r_compound.record.reason, "r3_credential_r2_unknown");
+
+        // R2 conocido sin `unknown` -> sigue permitido.
+        let r_known_r2 = decide_hook(&with_r3, &bash("kubectl apply -f deploy.yaml"));
+        assert_eq!(r_known_r2.exit_code, 0);
+        assert_eq!(r_known_r2.record.decision, "allow");
+        assert_eq!(r_known_r2.record.risk.as_deref(), Some("R2"));
+        assert!(!r_known_r2.record.unknown);
+
+        // R1 conocido -> sigue permitido.
+        let r_r1 = decide_hook(&with_r3, &bash("git status"));
+        assert_eq!(r_r1.exit_code, 0);
+        assert_eq!(r_r1.record.decision, "allow");
+    }
+
+    /// RH-18: un log borrado, truncado, corrupto o reemplazado por symlink falla cerrado (`Deny`).
+    #[test]
+    fn deleted_or_tampered_log_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("decisions.jsonl");
+        let mut cfg = config(&policies());
+        cfg.log_file = log.display().to_string();
+
+        // 1. Log ausente (borrado antes de llamar).
+        let r = decide_and_record(&cfg, &bash("git status"));
+        assert_eq!(r.exit_code, EXIT_BLOCK);
+        assert_eq!(r.record.decision, "deny");
+        assert_eq!(r.record.reason, "pep_error");
+        assert!(!log.exists(), "no debe recrear un log borrado");
+
+        // 2. Log inicializado legítimamente -> permite y registra.
+        init_log(&log).unwrap();
+        let r = decide_and_record(&cfg, &bash("git status"));
+        assert_eq!(r.exit_code, 0);
+        assert_eq!(r.record.decision, "allow");
+
+        // 3. Log borrado a mitad de la corrida -> falla cerrado.
+        std::fs::remove_file(&log).unwrap();
+        let r = decide_and_record(&cfg, &bash("git status"));
+        assert_eq!(r.exit_code, EXIT_BLOCK);
+        assert_eq!(r.record.decision, "deny");
+
+        // 4. Log truncado a 0 bytes -> falla cerrado.
+        std::fs::write(&log, "").unwrap();
+        let r = decide_and_record(&cfg, &bash("git status"));
+        assert_eq!(r.exit_code, EXIT_BLOCK);
+        assert_eq!(r.record.decision, "deny");
+
+        // 5. Log corrupto -> falla cerrado.
+        std::fs::write(&log, format!("{LOG_HEADER}no-es-json\n")).unwrap();
+        let r = decide_and_record(&cfg, &bash("git status"));
+        assert_eq!(r.exit_code, EXIT_BLOCK);
+        assert_eq!(r.record.decision, "deny");
+
+        // 6. Log reemplazado por symlink -> falla cerrado.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&log).unwrap();
+            std::os::unix::fs::symlink("/dev/null", &log).unwrap();
+            let r = decide_and_record(&cfg, &bash("git status"));
+            assert_eq!(r.exit_code, EXIT_BLOCK);
+            assert_eq!(r.record.decision, "deny");
+        }
     }
 
     fn long(name: &str, command: &[&str]) -> crate::long_tools::LongTool {

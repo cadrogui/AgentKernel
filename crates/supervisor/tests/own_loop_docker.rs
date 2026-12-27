@@ -160,6 +160,7 @@ fn own_loop_tools_run_in_the_container_through_rtk() {
                 .to_string(),
             approvals: Vec::new(),
             long_tools: Vec::new(),
+            r3_credential: false,
         }),
         rtk_hook: Some(PathBuf::from(format!(
             "{CONTAINER_INPUT}/{}",

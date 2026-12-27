@@ -242,6 +242,7 @@ fn pep_record(command: &str, tools: &LongTools) -> PepRecord {
         log_file: "/dev/null".into(),
         approvals: Vec::new(),
         long_tools: tools.for_role("dev"),
+        r3_credential: false,
     };
     let event = serde_json::json!({
         "tool_name": "Bash",

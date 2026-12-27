@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::api::{AkApi, ApiError, Target, Via};
 use crate::approvers::{Approvers, Permission};
+use crate::rate_limit::UnauthorizedLimiter;
 use crate::socket::Envelope;
 use crate::web::SlackWeb;
 
@@ -259,7 +260,13 @@ async fn tell(web: &SlackWeb, channel: &str, user: &str, title: &str, lines: &[S
     }
 }
 
-pub async fn handle(envelope: &Envelope, approvers: &Approvers, api: &AkApi, web: &SlackWeb) {
+pub async fn handle(
+    envelope: &Envelope,
+    approvers: &Approvers,
+    api: &AkApi,
+    web: &SlackWeb,
+    unauthorized: &mut UnauthorizedLimiter,
+) {
     let (command, team, user, channel) = match parse(envelope) {
         Request::Ignore(why) => {
             tracing::debug!(envelope_id = %envelope.envelope_id, why, "comando ignorado");
@@ -286,6 +293,15 @@ pub async fn handle(envelope: &Envelope, approvers: &Approvers, api: &AkApi, web
         .approver_for(&team, &user)
         .filter(|a| a.may(permission));
     let Some(approver) = approver else {
+        if !unauthorized.allow(&team, &user) {
+            tracing::debug!(
+                slack_team = %team,
+                slack_user = %user,
+                command = command.name(),
+                "comando de slack no autorizado descartado por límite de frecuencia"
+            );
+            return;
+        }
         tracing::warn!(slack_team = %team, slack_user = %user, command = command.name(), "comando de slack sin autorización");
         return tell(web, &channel, &user, NOT_ALLOWED, &[]).await;
     };

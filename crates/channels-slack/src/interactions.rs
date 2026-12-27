@@ -21,6 +21,7 @@ use crate::cards::{
     CONFIRM_BLOCK, CONFIRM_CALLBACK, CONFIRM_INPUT, FinalState, confirm_modal, details_from_view,
     final_card,
 };
+use crate::rate_limit::UnauthorizedLimiter;
 use crate::socket::Envelope;
 use crate::web::SlackWeb;
 
@@ -158,7 +159,13 @@ async fn finalize(web: &SlackWeb, channel: &str, ts: Option<&str>, view: &Approv
     }
 }
 
-pub async fn handle(envelope: &Envelope, approvers: &Approvers, api: &AkApi, web: &SlackWeb) {
+pub async fn handle(
+    envelope: &Envelope,
+    approvers: &Approvers,
+    api: &AkApi,
+    web: &SlackWeb,
+    unauthorized: &mut UnauthorizedLimiter,
+) {
     match parse(envelope) {
         Action::Ignore(why) => {
             tracing::debug!(envelope_id = %envelope.envelope_id, kind = %envelope.kind, why, "envelope ignorado");
@@ -172,10 +179,11 @@ pub async fn handle(envelope: &Envelope, approvers: &Approvers, api: &AkApi, web
             message_ts,
             trigger_id,
         } => {
-            let ctx = Ctx {
+            let mut ctx = Ctx {
                 approvers,
                 api,
                 web,
+                unauthorized,
                 approval,
                 team: &team,
                 user: &user,
@@ -192,10 +200,11 @@ pub async fn handle(envelope: &Envelope, approvers: &Approvers, api: &AkApi, web
             channel,
             message_ts,
         } => {
-            let ctx = Ctx {
+            let mut ctx = Ctx {
                 approvers,
                 api,
                 web,
+                unauthorized,
                 approval,
                 team: &team,
                 user: &user,
@@ -211,6 +220,7 @@ struct Ctx<'a> {
     approvers: &'a Approvers,
     api: &'a AkApi,
     web: &'a SlackWeb,
+    unauthorized: &'a mut UnauthorizedLimiter,
     approval: Uuid,
     team: &'a str,
     user: &'a str,
@@ -223,7 +233,26 @@ impl Ctx<'_> {
         ephemeral(self.web, self.channel, self.user, text).await;
     }
 
-    async fn decide(&self, decision: SlackDecision, typed: Option<&str>, trigger: Option<&str>) {
+    async fn decide(
+        &mut self,
+        decision: SlackDecision,
+        typed: Option<&str>,
+        trigger: Option<&str>,
+    ) {
+        let approver = self.approvers.approver_for(self.team, self.user);
+        let key = approver.and_then(|a| a.key.as_ref());
+        // RH-18: si el usuario no está autorizado (o no tiene key delegada), aplicar límite de
+        // frecuencia ANTES de tocar la API o mandar efímeros. Los aprobadores autorizados nunca
+        // pasan por este limitador.
+        if key.is_none() && !self.unauthorized.allow(self.team, self.user) {
+            tracing::debug!(
+                slack_user = self.user,
+                slack_team = self.team,
+                approval_id = %self.approval,
+                "clic no autorizado descartado por límite de frecuencia"
+            );
+            return;
+        }
         let view = match self.api.approval(self.approval).await {
             Ok(Some(view)) => view,
             Ok(None) => return self.tell(MISSING).await,
@@ -232,8 +261,7 @@ impl Ctx<'_> {
                 return self.tell(FAILED).await;
             }
         };
-        let approver = self.approvers.approver_for(self.team, self.user);
-        let Some(key) = approver.and_then(|a| a.key.as_ref()) else {
+        let Some(key) = key else {
             // Sin key delegada: el intento va con la key del adaptador (sin `approve`) para que
             // la base lo rechace y lo audite. Nada cambia. Con un hash que no es el del pedido
             // (QA de E6-S3): si la key del adaptador tuviera `approve` por error de
@@ -396,5 +424,164 @@ mod tests {
         let mut slash = envelope(serde_json::json!({ "command": "/ak" }));
         slash.kind = "slash_commands".into();
         assert!(matches!(parse(&slash), Action::Ignore(_)));
+    }
+
+    /// RH-18: los clics no autorizados tienen límite de frecuencia y no saturan la API ni los
+    /// efímeros de Slack, sin afectar nunca a un aprobador autorizado.
+    #[tokio::test]
+    async fn unauthorized_clicks_are_rate_limited_without_blocking_approvers() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use ak_telemetry::Secret;
+        use axum::extract::State;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+
+        #[derive(Default)]
+        struct Counters {
+            gets: AtomicUsize,
+            denied_audits: AtomicUsize,
+            approved: AtomicUsize,
+            ephemerals: AtomicUsize,
+            updates: AtomicUsize,
+        }
+
+        let counters = Arc::new(Counters::default());
+        let approval_id: Uuid = ID.parse().unwrap();
+        let app = Router::new()
+            .route(
+                "/v1/approvals/{id}",
+                get({
+                    let id = approval_id;
+                    move |State(c): State<Arc<Counters>>| async move {
+                        c.gets.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "id": id,
+                            "state": "requested",
+                            "artifact_hash": "a".repeat(64),
+                            "command": "aws iam create-policy",
+                            "tool": "Bash",
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/approvals/{id}/approve",
+                post({
+                    let id = approval_id;
+                    move |State(c): State<Arc<Counters>>, headers: HeaderMap| async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default();
+                        if auth == "Bearer ak_approver_ok" {
+                            c.approved.fetch_add(1, Ordering::SeqCst);
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "id": id,
+                                    "state": "approved",
+                                    "artifact_hash": "a".repeat(64),
+                                    "decision": "approve",
+                                    "decided_by": "mikel",
+                                    "command": "aws iam create-policy",
+                                    "tool": "Bash",
+                                })),
+                            )
+                        } else {
+                            c.denied_audits.fetch_add(1, Ordering::SeqCst);
+                            (
+                                StatusCode::FORBIDDEN,
+                                Json(serde_json::json!({ "error": "forbidden" })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/chat.postEphemeral",
+                post(|State(c): State<Arc<Counters>>| async move {
+                    c.ephemerals.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({ "ok": true, "message_ts": "1" }))
+                }),
+            )
+            .route(
+                "/api/chat.update",
+                post(|State(c): State<Arc<Counters>>| async move {
+                    c.updates.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({ "ok": true, "channel": "C1", "ts": "1" }))
+                }),
+            )
+            .with_state(Arc::clone(&counters));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut approvers = Approvers::parse(
+            r#"
+[[approvers]]
+slack_team_id = "T1"
+slack_user_id = "UOK"
+human = "mikel"
+key_env = "AK_APPROVER_KEY_MIKEL"
+"#,
+            "approvers.toml",
+        )
+        .unwrap();
+        approvers
+            .resolve_keys(|k| (k == "AK_APPROVER_KEY_MIKEL").then(|| "ak_approver_ok".to_owned()))
+            .unwrap();
+
+        let api = AkApi::new(&format!("http://{addr}"), Secret::new("ak_adapter".into())).unwrap();
+        let web = SlackWeb::new(
+            &format!("http://{addr}/api"),
+            Secret::new("xapp-test".into()),
+            Secret::new("xoxb-test".into()),
+        )
+        .unwrap();
+        let mut limiter = UnauthorizedLimiter::default();
+
+        // 8 clics seguidos de un usuario no autorizado: solo pasan `DEFAULT_LIMIT` (3).
+        let outsider_click = envelope(block_action("T1", "UBAD", "C1", ACTION_APPROVE, ID));
+        for _ in 0..8 {
+            handle(&outsider_click, &approvers, &api, &web, &mut limiter).await;
+        }
+        assert_eq!(
+            counters.gets.load(Ordering::SeqCst),
+            crate::rate_limit::DEFAULT_LIMIT
+        );
+        assert_eq!(
+            counters.denied_audits.load(Ordering::SeqCst),
+            crate::rate_limit::DEFAULT_LIMIT
+        );
+        assert_eq!(
+            counters.ephemerals.load(Ordering::SeqCst),
+            crate::rate_limit::DEFAULT_LIMIT
+        );
+
+        // Comandos `/ak` no autorizados del mismo usuario también quedan limitados (0 efímeros extra).
+        let outsider_cmd = Envelope {
+            envelope_id: "cmd-1".into(),
+            kind: "slash_commands".into(),
+            payload: crate::commands::slash_command("T1", "UBAD", "C1", "pause rol:devops"),
+        };
+        crate::commands::handle(&outsider_cmd, &approvers, &api, &web, &mut limiter).await;
+        assert_eq!(
+            counters.ephemerals.load(Ordering::SeqCst),
+            crate::rate_limit::DEFAULT_LIMIT
+        );
+
+        // Un aprobador autorizado sigue operando sin verse afectado por el spam previo.
+        let approver_click = envelope(block_action("T1", "UOK", "C1", ACTION_APPROVE, ID));
+        handle(&approver_click, &approvers, &api, &web, &mut limiter).await;
+        assert_eq!(counters.approved.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.updates.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 }
