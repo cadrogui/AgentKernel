@@ -934,9 +934,10 @@ fn wrapper_preserves_stdout_exit_code_signals_and_survives_capture_failure() {
         .spawn()
         .unwrap();
     let sock_guard = ProcessGroupGuard::new(sock_child.id());
-    // Leer un tramo desalineado (100 B) y pausar la lectura (como hace Node/Paperclip) para
-    // dejar espacio libre en SO_SNDBUF en [2048, 8191] B antes de saturar el socket.
-    let mut sock_head = [0u8; 100];
+    // Leer 3_000 B al inicio (deja 3_000 B libres ∈ [SO_SNDLOWAT=2048, 8191] en macOS) para
+    // ejercitar flush_stdout_once en el bucle principal; esperar >= 73_728 B (socket + $out_buf)
+    // y leer otros 3_000 B antes de SIGTERM para ejercitar también el vaciado post-salida.
+    let mut sock_head = [0u8; 3_000];
     sock_parent.read_exact(&mut sock_head).unwrap();
     let sock_fill_deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -948,7 +949,7 @@ fn wrapper_preserves_stdout_exit_code_signals_and_survives_capture_failure() {
             .map(|e| e.path())
             .find(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
             .and_then(|p| std::fs::metadata(p).ok())
-            .is_some_and(|m| m.len() >= 70_000);
+            .is_some_and(|m| m.len() >= 73_728);
         if filled {
             break;
         }
@@ -958,6 +959,8 @@ fn wrapper_preserves_stdout_exit_code_signals_and_survives_capture_failure() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    let mut sock_mid = [0u8; 3_000];
+    sock_parent.read_exact(&mut sock_mid).unwrap();
     let sock_pid = rustix::process::Pid::from_raw(sock_child.id() as i32).unwrap();
     rustix::process::kill_process(sock_pid, rustix::process::Signal::TERM).unwrap();
     let sock_deadline = Instant::now() + Duration::from_secs(5);
@@ -1072,6 +1075,93 @@ fn wrapper_preserves_stdout_exit_code_signals_and_survives_capture_failure() {
         "el drenaje post-salida no debía truncar .jsonl ante SIGTERM"
     );
     post_guard.wait_empty(Duration::from_secs(2), "subtest post-exit SIGTERM");
+
+    // 13. Regresión R6-B1: hijo que captura SIGTERM y sale con WIFEXITED (exit 143) con STDOUT saturado.
+    let trap_script = tmp.path().join("trap-term-full.pl");
+    std::fs::write(
+        &trap_script,
+        "#!/usr/bin/env perl\nuse strict;\nuse warnings;\n$SIG{TERM} = sub { exit 143; };\n$SIG{PIPE} = 'IGNORE';\nmy $line = '{\"i\":0,\"pad\":\"0123456789abcdef0123456789\"}' . \"\\n\";\nfor (1..4000) { syswrite(STDOUT, $line); }\nsleep 10;\n",
+    )
+    .unwrap();
+    let mut tp = std::fs::metadata(&trap_script).unwrap().permissions();
+    tp.set_mode(0o755);
+    std::fs::set_permissions(&trap_script, tp).unwrap();
+    let trap_dir = tmp.path().join("trap-term-cap");
+    let mut trap_child = Command::new(&wrapper)
+        .args(["--output-format", "stream-json"])
+        .env("AK_BASELINE_REAL_CLAUDE", &trap_script)
+        .env("AK_BASELINE_CAPTURE_DIR", &trap_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let trap_guard = ProcessGroupGuard::new(trap_child.id());
+    let trap_stdout_hold = trap_child.stdout.take().unwrap();
+    let trap_fill_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let filled = std::fs::read_dir(&trap_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+            .and_then(|p| std::fs::metadata(p).ok())
+            .is_some_and(|m| m.len() >= 81_920);
+        if filled {
+            break;
+        }
+        assert!(
+            Instant::now() < trap_fill_deadline,
+            "trap-term-full.pl no llenó el buffer de captura a tiempo"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let trap_pid = rustix::process::Pid::from_raw(trap_child.id() as i32).unwrap();
+    rustix::process::kill_process(trap_pid, rustix::process::Signal::TERM).unwrap();
+    let trap_deadline = Instant::now() + Duration::from_secs(5);
+    let trap_status = loop {
+        if let Some(st) = trap_child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            Instant::now() < trap_deadline,
+            "el envoltorio quedó colgado cuando el hijo capturó SIGTERM y salió con exit 143"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    drop(trap_stdout_hold);
+    assert_eq!(
+        trap_status.signal(),
+        Some(15),
+        "el envoltorio debía re-emitir SIGTERM aunque el hijo saliera con WIFEXITED(143) (status={trap_status:?})"
+    );
+    let mut trap_stderr = String::new();
+    trap_child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut trap_stderr)
+        .unwrap();
+    assert!(
+        trap_stderr.is_empty(),
+        "no debía haber avisos en stderr tras SIGTERM con hijo WIFEXITED(143): {trap_stderr:?}"
+    );
+    let trap_meta = std::fs::read_dir(&trap_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".meta.json"))
+        })
+        .expect("falta .meta.json tras SIGTERM con hijo WIFEXITED(143)");
+    let trap_sidecar = load_sidecar(&trap_meta).unwrap();
+    assert_eq!(trap_sidecar.exit_code, Some(143));
+    assert!(trap_sidecar.finished_at.is_some());
+    trap_guard.wait_empty(Duration::from_secs(2), "subtest trap SIGTERM WIFEXITED");
 }
 
 #[test]

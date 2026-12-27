@@ -281,6 +281,7 @@ sub signal_tree {
 sub forward_pending_signals {
   while (@pending_sigs) {
     my $sig = shift @pending_sigs;
+    $post_term_sig = $sig;
     signal_tree($sig);
   }
 }
@@ -415,7 +416,7 @@ my $killed_by_sig = $status & 127;
 if (!$rd_eof) {
   my $drained = 0;
   while (!$rd_eof && $drained < $MAX_POST_EXIT_DRAIN) {
-    if (@pending_sigs && !defined $post_term_sig) {
+    while (@pending_sigs) {
       $post_term_sig = shift @pending_sigs;
     }
     my $n = sysread($rd, $buf, 8192);
@@ -445,11 +446,11 @@ if (!$rd_eof) {
   }
 }
 
-if (@pending_sigs && !defined $post_term_sig) {
+while (@pending_sigs) {
   $post_term_sig = shift @pending_sigs;
 }
 
-# Vaciar el buffer pendiente hacia STDOUT. Si el hijo murió por señal o llegó una señal post-salida, no quedar bloqueado si STDOUT está lleno.
+# Vaciar el buffer pendiente hacia STDOUT. Si el hijo murió por señal o llegó una señal de terminación, no quedar bloqueado si STDOUT está lleno.
 if (!$stdout_closed && length($out_buf) > 0) {
   if ($killed_by_sig || defined $post_term_sig) {
     while (!$stdout_closed && length($out_buf) > 0) {
@@ -464,6 +465,11 @@ if (!$stdout_closed && length($out_buf) > 0) {
   }
 }
 
+drain_sig_pipe();
+while (@pending_sigs) {
+  $post_term_sig = shift @pending_sigs;
+}
+
 close($rd) if defined fileno($rd);
 close($sig_rd);
 close($sig_wr);
@@ -471,6 +477,10 @@ if ($cap_ok) {
   if (!close($cap_fh)) {
     print STDERR "paperclip-claude-capture: aviso: error al cerrar captura ($!)\n";
   }
+}
+
+while (@pending_sigs) {
+  $post_term_sig = shift @pending_sigs;
 }
 
 my $finished_at = utc_now();
