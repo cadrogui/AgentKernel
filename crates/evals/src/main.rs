@@ -13,7 +13,7 @@ use std::process::ExitCode;
 use ak_evals::baseline_calc::{DEFAULT_SOURCE_DOC, compute_baseline, render_markdown, render_toml};
 use ak_evals::gate::{
     DEFAULT_OUT_PATH as DEFAULT_GATE_OUT_PATH, DogfoodInput, evaluate_gate, load_required_baseline,
-    render_gate_markdown,
+    paths_refer_to_same_file, render_gate_markdown,
 };
 use ak_evals::import::{
     ImportRunMeta, import_captures_dir, import_stream_file, load_sidecar, load_task_map,
@@ -461,6 +461,16 @@ fn run_baseline_compute(args: ComputeArgs) -> Result<ExitCode, Box<dyn Error>> {
 }
 
 fn run_gate(args: GateArgs) -> Result<ExitCode, Box<dyn Error>> {
+    if let Some(json_path) = &args.json_out
+        && paths_refer_to_same_file(&args.out, json_path)
+    {
+        return Err(format!(
+            "gate: --out ({}) y --json-out ({}) apuntan al mismo archivo",
+            args.out.display(),
+            json_path.display()
+        )
+        .into());
+    }
     let baseline = load_required_baseline(&args.baseline)?;
     let dogfood = DogfoodInput::load(&args.dogfood)?;
     let report = evaluate_gate(&baseline, &args.baseline, &dogfood, &args.dogfood)?;

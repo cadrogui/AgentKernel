@@ -481,7 +481,7 @@ fn validate_header(loc: &SourceLoc, h: &HeaderRecord, set: &CaseSet) -> Result<(
     Ok(())
 }
 
-fn is_role_slug(s: &str) -> bool {
+pub(crate) fn is_role_slug(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && s.chars()
