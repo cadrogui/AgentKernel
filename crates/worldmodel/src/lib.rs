@@ -85,9 +85,10 @@ pub async fn apply(conn: &mut PgConnection, stored: &StoredEvent) -> Result<Valu
     }
     let mut pruned = 0;
     for prune in &prunes {
-        let scope = match &prune.service {
-            None => Scope::Tenant,
-            Some(service) => Scope::Service(service.as_deref()),
+        let scope = match &prune.scope {
+            projection::PruneScope::Tenant => Scope::Tenant,
+            projection::PruneScope::Service(service) => Scope::Service(service.as_deref()),
+            projection::PruneScope::Role(role) => Scope::Role(role.as_str()),
         };
         pruned += repo::prune(conn, tenant, prune.kind, scope, prune.keep).await?;
     }
@@ -312,9 +313,14 @@ pub async fn cite(
                             continue;
                         };
                         if fresh(&d.provenance) {
+                            let key = d
+                                .attrs
+                                .get("key")
+                                .and_then(Value::as_str)
+                                .or_else(|| projection::split_role_key(&d.node.key).map(|(_, k)| k))
+                                .unwrap_or(d.node.key.as_str());
                             lines.push(format!(
-                                "- decisión {}: {} · rol {} · {}",
-                                d.node.key,
+                                "- decisión {key}: {} · rol {} · {}",
                                 attr(&d, "title"),
                                 attr(&d, "role"),
                                 ev(&d.provenance)

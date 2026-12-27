@@ -115,12 +115,16 @@ impl Log {
     }
 
     async fn assert(&mut self, app: &PgPool, fact: Value) -> EventId {
+        self.assert_as(app, "sre", fact).await
+    }
+
+    async fn assert_as(&mut self, app: &PgPool, role: &str, fact: Value) -> EventId {
         self.emit(
             app,
             EventSource::Internal,
             "world.asserted",
             Subject::default(),
-            json!({"issue_id": Uuid::now_v7(), "run_id": Uuid::now_v7(), "role": "sre", "index": 1, "fact": fact}),
+            json!({"issue_id": Uuid::now_v7(), "run_id": Uuid::now_v7(), "role": role, "index": 1, "fact": fact}),
         )
         .await
     }
@@ -313,8 +317,8 @@ async fn rebuilding_from_scratch_gives_the_incremental_graph(pool: PgPool) {
         keys(NodeKind::Incident),
         vec!["alertmanager:f1", "alertmanager:f2"]
     );
-    assert_eq!(keys(NodeKind::Decision), vec!["pool-size"]);
-    assert_eq!(keys(NodeKind::Procedure), vec!["restart-api"]);
+    assert_eq!(keys(NodeKind::Decision), vec!["sre:pool-size"]);
+    assert_eq!(keys(NodeKind::Procedure), vec!["sre:restart-api"]);
     let f1 = nodes
         .iter()
         .find(|n| n.node.key == "alertmanager:f1")
@@ -552,5 +556,248 @@ async fn asserted_facts_cannot_exhaust_the_identity_cap(pool: PgPool) {
             .await
             .unwrap()
             .is_some()
+    );
+}
+
+/// RH-24: dos roles que afirman decisiones o procedimientos con la misma `key` no se pisan entre
+/// sí, cada rol puede actualizar su propia clave sin afectar al otro, y `cite` muestra ambos.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn roles_do_not_overwrite_each_other_on_same_key(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let mut log = Log::new();
+
+    log.assert_as(
+        &app,
+        "sre",
+        json!({"fact": "decision", "key": "pool-size", "title": "SRE fija pool en 20",
+               "about": {"kind": "service", "key": "api"}}),
+    )
+    .await;
+    log.assert_as(
+        &app,
+        "dev",
+        json!({"fact": "decision", "key": "pool-size", "title": "DEV fija pool en 50",
+               "about": {"kind": "service", "key": "api"}}),
+    )
+    .await;
+    log.assert_as(
+        &app,
+        "sre",
+        json!({"fact": "procedure", "key": "restart-api", "service": "api"}),
+    )
+    .await;
+    log.assert_as(
+        &app,
+        "dev",
+        json!({"fact": "procedure", "key": "restart-api", "service": "api"}),
+    )
+    .await;
+    // `sre` actualiza su propia decisión: no pisa la de `dev`.
+    log.assert_as(
+        &app,
+        "sre",
+        json!({"fact": "decision", "key": "pool-size", "title": "SRE sube pool a 30",
+               "about": {"kind": "service", "key": "api"}}),
+    )
+    .await;
+
+    bus::catch_up(&app, &WorldConsumer, 50).await.unwrap();
+
+    let mut conn = app.acquire().await.unwrap();
+    let sre_dec = repo::get_node(
+        &mut conn,
+        log.tenant,
+        &NodeRef::new(NodeKind::Decision, "sre:pool-size"),
+    )
+    .await
+    .unwrap()
+    .expect("decisión de sre");
+    let dev_dec = repo::get_node(
+        &mut conn,
+        log.tenant,
+        &NodeRef::new(NodeKind::Decision, "dev:pool-size"),
+    )
+    .await
+    .unwrap()
+    .expect("decisión de dev");
+    assert_eq!(sre_dec.attrs["role"], "sre");
+    assert_eq!(sre_dec.attrs["key"], "pool-size");
+    assert_eq!(sre_dec.attrs["title"], "SRE sube pool a 30");
+    assert_eq!(dev_dec.attrs["role"], "dev");
+    assert_eq!(dev_dec.attrs["key"], "pool-size");
+    assert_eq!(dev_dec.attrs["title"], "DEV fija pool en 50");
+
+    let sre_proc = repo::get_node(
+        &mut conn,
+        log.tenant,
+        &NodeRef::new(NodeKind::Procedure, "sre:restart-api"),
+    )
+    .await
+    .unwrap()
+    .expect("procedimiento de sre");
+    let dev_proc = repo::get_node(
+        &mut conn,
+        log.tenant,
+        &NodeRef::new(NodeKind::Procedure, "dev:restart-api"),
+    )
+    .await
+    .unwrap()
+    .expect("procedimiento de dev");
+    assert_eq!(sre_proc.attrs["role"], "sre");
+    assert_eq!(sre_proc.attrs["key"], "restart-api");
+    assert_eq!(dev_proc.attrs["role"], "dev");
+    assert_eq!(dev_proc.attrs["key"], "restart-api");
+
+    let text = ak_worldmodel::cite(
+        &mut conn,
+        log.tenant,
+        &Anchor {
+            service: Some("api".to_owned()),
+            repo: None,
+        },
+        at(60),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        text.contains("decisión pool-size: SRE sube pool a 30 · rol sre"),
+        "{text}"
+    );
+    assert!(
+        text.contains("decisión pool-size: DEV fija pool en 50 · rol dev"),
+        "{text}"
+    );
+    drop(conn);
+
+    let incremental = digest(&app, log.tenant).await;
+    assert_eq!(
+        ak_worldmodel::rebuild(&app, log.tenant)
+            .await
+            .unwrap()
+            .digest,
+        incremental
+    );
+}
+
+/// RH-24: un rol ruidoso que supera ampliamente los cupos de decisiones y procedimientos solo se
+/// recorta a sí mismo (conservando las más nuevas por `seq` de forma determinista) y deja intactas
+/// las entradas anteriores de otros roles.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn noisy_role_prunes_only_its_own_decisions_and_procedures(pool: PgPool) {
+    use ak_worldmodel::projection::{MAX_DECISIONS_PER_ROLE, MAX_PROCEDURES_PER_ROLE};
+
+    let app = app_pool(&pool).await;
+    let mut log = Log::new();
+    let mut ids = Vec::new();
+
+    // `dev` escribe primero (menor `seq`): con un cupo global sería lo primero en desalojarse.
+    for i in 1..=2 {
+        ids.push(
+            log.assert_as(
+                &app,
+                "dev",
+                json!({"fact": "decision", "key": format!("keep-{i}"), "title": format!("Decisión dev {i}"),
+                       "about": {"kind": "service", "key": "api"}}),
+            )
+            .await,
+        );
+        ids.push(
+            log.assert_as(
+                &app,
+                "dev",
+                json!({"fact": "procedure", "key": format!("keep-{i}"), "service": "api"}),
+            )
+            .await,
+        );
+    }
+
+    let extra = 15_i64;
+    let total_decisions = MAX_DECISIONS_PER_ROLE + extra;
+    let total_procedures = MAX_PROCEDURES_PER_ROLE + extra;
+    for i in 1..=total_decisions {
+        ids.push(
+            log.assert_as(
+                &app,
+                "sre",
+                json!({"fact": "decision", "key": format!("d-{i:04}"), "title": format!("SRE d {i}"),
+                       "about": {"kind": "service", "key": "api"}}),
+            )
+            .await,
+        );
+    }
+    for i in 1..=total_procedures {
+        ids.push(
+            log.assert_as(
+                &app,
+                "sre",
+                json!({"fact": "procedure", "key": format!("p-{i:04}"), "service": "api"}),
+            )
+            .await,
+        );
+    }
+
+    // Entrega en orden inverso para verificar determinismo del recorte frente a rebuild.
+    for id in ids.iter().rev() {
+        bus::deliver(&app, &WorldConsumer, *id).await.unwrap();
+    }
+
+    let mut conn = app.acquire().await.unwrap();
+    let (nodes, edges) = repo::dump(&mut conn, log.tenant).await.unwrap();
+
+    let role_keys = |kind: NodeKind, role: &str| -> Vec<String> {
+        nodes
+            .iter()
+            .filter(|n| n.node.kind == kind && n.attrs["role"] == role)
+            .map(|n| n.node.key.clone())
+            .collect()
+    };
+
+    let dev_decisions = role_keys(NodeKind::Decision, "dev");
+    let dev_procedures = role_keys(NodeKind::Procedure, "dev");
+    let sre_decisions = role_keys(NodeKind::Decision, "sre");
+    let sre_procedures = role_keys(NodeKind::Procedure, "sre");
+
+    assert_eq!(dev_decisions, vec!["dev:keep-1", "dev:keep-2"]);
+    assert_eq!(dev_procedures, vec!["dev:keep-1", "dev:keep-2"]);
+    assert_eq!(
+        i64::try_from(sre_decisions.len()).unwrap(),
+        MAX_DECISIONS_PER_ROLE
+    );
+    assert_eq!(
+        i64::try_from(sre_procedures.len()).unwrap(),
+        MAX_PROCEDURES_PER_ROLE
+    );
+
+    // Las podadas son las más viejas (`1..=extra`) y sobreviven las más nuevas (`extra+1..=total`).
+    assert!(!sre_decisions.contains(&"sre:d-0001".to_owned()));
+    assert!(!sre_decisions.contains(&format!("sre:d-{extra:04}")));
+    assert!(sre_decisions.contains(&format!("sre:d-{:04}", extra + 1)));
+    assert!(sre_decisions.contains(&format!("sre:d-{total_decisions:04}")));
+
+    assert!(!sre_procedures.contains(&"sre:p-0001".to_owned()));
+    assert!(!sre_procedures.contains(&format!("sre:p-{extra:04}")));
+    assert!(sre_procedures.contains(&format!("sre:p-{:04}", extra + 1)));
+    assert!(sre_procedures.contains(&format!("sre:p-{total_procedures:04}")));
+
+    // Las aristas de los nodos podados también se eliminaron.
+    assert_eq!(
+        i64::try_from(edges.iter().filter(|e| e.rel == Rel::About).count()).unwrap(),
+        MAX_DECISIONS_PER_ROLE + 2
+    );
+    assert_eq!(
+        i64::try_from(edges.iter().filter(|e| e.rel == Rel::AppliesTo).count()).unwrap(),
+        MAX_PROCEDURES_PER_ROLE + 2
+    );
+    drop(conn);
+
+    // La reconstrucción desde cero coincide bit a bit con la proyección incremental fuera de orden.
+    let incremental = digest(&app, log.tenant).await;
+    assert_eq!(
+        ak_worldmodel::rebuild(&app, log.tenant)
+            .await
+            .unwrap()
+            .digest,
+        incremental
     );
 }
