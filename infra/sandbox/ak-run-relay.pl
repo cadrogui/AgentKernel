@@ -69,15 +69,35 @@ sub esc {
 socketpair(my $out_r, my $out_w, AF_UNIX, SOCK_STREAM, PF_UNSPEC) or die "socketpair: $!\n";
 socketpair(my $err_r, my $err_w, AF_UNIX, SOCK_STREAM, PF_UNSPEC) or die "socketpair: $!\n";
 my $tok_r;
-if (exists $ENV{AK_RELAY_OAUTH_TOKEN}) {
-    my $oauth_tok = delete $ENV{AK_RELAY_OAUTH_TOKEN};
+my $fd_env;
+my $has_oauth = exists $ENV{AK_RELAY_OAUTH_TOKEN};
+my $has_api   = exists $ENV{AK_RELAY_API_KEY};
+if ($has_oauth && $has_api) {
+    delete $ENV{AK_RELAY_OAUTH_TOKEN};
+    delete $ENV{AK_RELAY_API_KEY};
     delete $ENV{CLAUDE_CODE_OAUTH_TOKEN};
-    if (!defined($oauth_tok) || length($oauth_tok) < 1 || length($oauth_tok) > 4096 || $oauth_tok =~ /[\x00-\x1f\x7f]/) {
+    delete $ENV{ANTHROPIC_API_KEY};
+    delete $ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR};
+    delete $ENV{CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR};
+    POSIX::_exit(126);
+}
+if ($has_oauth || $has_api) {
+    my $secret = $has_oauth
+        ? delete $ENV{AK_RELAY_OAUTH_TOKEN}
+        : delete $ENV{AK_RELAY_API_KEY};
+    delete $ENV{CLAUDE_CODE_OAUTH_TOKEN};
+    delete $ENV{ANTHROPIC_API_KEY};
+    delete $ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR};
+    delete $ENV{CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR};
+    $fd_env = $has_oauth
+        ? "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"
+        : "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR";
+    if (!defined($secret) || length($secret) < 1 || length($secret) > 4096 || $secret =~ /[\x00-\x1f\x7f]/) {
         POSIX::_exit(126);
     }
     socketpair($tok_r, my $tok_w, AF_UNIX, SOCK_STREAM, PF_UNSPEC) or POSIX::_exit(126);
     fcntl($tok_w, F_SETFL, O_NONBLOCK) or POSIX::_exit(126);
-    my $buf = "$oauth_tok\n";
+    my $buf = "$secret\n";
     my $off = 0;
     my $len = length($buf);
     while ($off < $len) {
@@ -112,7 +132,7 @@ if (!$cli) {
             (defined $d && $d == 3) or POSIX::_exit(126);
             close $tok_r;
         }
-        $ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR} = "3";
+        $ENV{$fd_env} = "3";
     }
     drop();
     exec { $ARGV[0] } @ARGV or POSIX::_exit(127);
