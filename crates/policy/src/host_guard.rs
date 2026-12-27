@@ -28,13 +28,14 @@
 
 use crate::rules::{
     ClassifyCtx, EnvSplitReadings, FlockCommand, RtkCommand, Unwrapped, argv_secret_floor_words,
-    classify_command_ctx_with_floor, dir_state_for_commands, normalize_env_split_readings,
-    r3_pattern, redirect_floor, strip_wrappers_detail, strip_wrappers_detail_readings,
+    classify_command_ctx_with_floor_and_assigns, dir_state_for_commands,
+    normalize_env_split_readings, r3_pattern, redirect_floor, strip_wrappers_detail_readings,
+    strip_wrappers_detail_readings_with_assigns, strip_wrappers_detail_with_assigns,
     tar_exec_commands, unwrap_flock, unwrap_rtk, words_byte_len,
 };
 use crate::shell::{
-    self, LexMode, Parsed, Redirect, RedirectOp, SYNTHETIC_EVAL_BASE_COST, SimpleCommand,
-    TRUNCATED_SENTINEL, Terminator,
+    self, AssignKind, LexMode, Parsed, Redirect, RedirectOp, SYNTHETIC_EVAL_BASE_COST,
+    SimpleCommand, TRUNCATED_SENTINEL, Terminator,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -853,7 +854,7 @@ fn check_parsed_depth(
         if !parsed.ambiguous
             && let [only] = parsed.commands.as_slice()
             && norms[0].expanded.is_empty()
-            && container(&only.words, mode) == Some(Container::Disposable)
+            && container(&only.words, &only.words_assign_kind, mode) == Some(Container::Disposable)
         {
             let rfloor = redirect_floor(&only.redirects, classify_ctx);
             let afloor = argv_secret_floor_words(&only.words, depth, classify_ctx);
@@ -896,6 +897,7 @@ fn check_parsed_depth(
                 }
                 if let Some(reason) = track_and_check_symlinks(
                     &cmd.words,
+                    &cmd.words_assign_kind,
                     norm,
                     allow_cwd_update,
                     cmd.parent_builtin,
@@ -919,6 +921,7 @@ fn check_parsed_depth(
                 let res = budget.with_isolated_cwd_if(!allow_eval_cwd, |budget| {
                     if let Some(reason) = check_single_reading(
                         &cmd.words,
+                        &cmd.words_assign_kind,
                         &cmd.redirects,
                         any_expanded,
                         parsed.ambiguous,
@@ -937,6 +940,7 @@ fn check_parsed_depth(
                     for exp in &norm.expanded {
                         if let Some(reason) = check_single_reading(
                             exp,
+                            &[],
                             &cmd.redirects,
                             true,
                             parsed.ambiguous,
@@ -986,6 +990,7 @@ fn check_parsed_depth(
 #[allow(clippy::too_many_arguments)]
 fn check_single_reading(
     words: &[String],
+    assign_kinds: &[AssignKind],
     redirects: &[Redirect],
     force_unknown_text: bool,
     ambiguous: bool,
@@ -1006,7 +1011,7 @@ fn check_single_reading(
         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
     }
     let mode = budget.lex_mode;
-    let (u0, u1) = strip_wrappers_detail_readings(words, mode);
+    let (u0, u1) = strip_wrappers_detail_readings_with_assigns(words, assign_kinds, mode);
     for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
         if budget.is_redirect_scan_exhausted() || classify_ctx.is_redirect_scan_exhausted() {
             return None;
@@ -1062,7 +1067,7 @@ fn check_single_reading(
             return Some(reason);
         }
     }
-    if let Some(Container::Escapes(reason)) = container(words, mode) {
+    if let Some(Container::Escapes(reason)) = container(words, assign_kinds, mode) {
         return Some(reason);
     }
     for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
@@ -1100,7 +1105,8 @@ fn check_single_reading(
     if budget.is_redirect_scan_exhausted() {
         return None;
     }
-    let (class, has_r3_floor) = classify_command_ctx_with_floor(words, redirects, classify_ctx);
+    let (class, has_r3_floor) =
+        classify_command_ctx_with_floor_and_assigns(words, assign_kinds, redirects, classify_ctx);
     if classify_ctx.is_redirect_scan_exhausted() {
         return None;
     }
@@ -1109,7 +1115,7 @@ fn check_single_reading(
     }
     if class.class == RiskClass::R3
         && (ambiguous
-            || !routine_cleanup(words, mode)
+            || !routine_cleanup(words, assign_kinds, mode)
             || has_r3_floor
             || class.reason == crate::RiskReason::Secrets)
     {
@@ -1225,10 +1231,10 @@ fn host_rule(
     // `host_rule` solo se invoca para comandos en subprocesos externos (`rtk`, `flock`,
     // `find -exec`, `watch`, `docker exec`/`run`): nunca mutan `$PWD` del padre (RH-16 r6 B4).
     let res = budget.with_isolated_cwd(|budget| {
-        if let Some(reason) = track_and_check_symlinks(words, &norm, false, None, budget) {
+        if let Some(reason) = track_and_check_symlinks(words, &[], &norm, false, None, budget) {
             return Some(reason);
         }
-        host_rule_with_norm(words, &norm, redirects, depth, budget)
+        host_rule_with_norm(words, &[], &norm, redirects, depth, budget)
     });
     if res.is_none()
         && !budget.is_redirect_scan_exhausted()
@@ -1242,19 +1248,20 @@ fn host_rule(
 
 fn host_rule_with_norm(
     words: &[String],
+    assign_kinds: &[AssignKind],
     norm: &EnvSplitReadings,
     redirects: &[Redirect],
     depth: usize,
     budget: &mut HostBudget,
 ) -> Option<String> {
-    if let Some(hit) = host_rule_single(words, redirects, depth, budget) {
+    if let Some(hit) = host_rule_single(words, assign_kinds, redirects, depth, budget) {
         return Some(hit);
     }
     if budget.is_redirect_scan_exhausted() {
         return None;
     }
     for exp in &norm.expanded {
-        if let Some(hit) = host_rule_single(exp, redirects, depth, budget) {
+        if let Some(hit) = host_rule_single(exp, &[], redirects, depth, budget) {
             return Some(hit);
         }
         if budget.is_redirect_scan_exhausted() {
@@ -1266,6 +1273,7 @@ fn host_rule_with_norm(
 
 fn host_rule_single(
     words: &[String],
+    assign_kinds: &[AssignKind],
     redirects: &[Redirect],
     depth: usize,
     budget: &mut HostBudget,
@@ -1273,7 +1281,8 @@ fn host_rule_single(
     if !budget.charge_redirect_scan(redirects) {
         return None;
     }
-    let (u0, u1) = strip_wrappers_detail_readings(words, budget.lex_mode);
+    let (u0, u1) =
+        strip_wrappers_detail_readings_with_assigns(words, assign_kinds, budget.lex_mode);
     for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
         if let Some(hit) = host_rule_unwrapped(u, redirects, depth, budget) {
             return Some(hit);
@@ -1332,6 +1341,7 @@ fn host_rule_in_text(
                 stage: None,
                 deferred_scope: None,
                 parent_builtin: None,
+                words_assign_kind: Vec::new(),
             });
         } else {
             for cmd in &mut parsed.commands {
@@ -1359,6 +1369,7 @@ fn host_rule_in_text(
             }
             if let Some(reason) = track_and_check_symlinks(
                 &inner.words,
+                &inner.words_assign_kind,
                 norm,
                 allow_cwd_update,
                 inner.parent_builtin,
@@ -1386,7 +1397,14 @@ fn host_rule_in_text(
             .then(|| budget.save_cwd_state());
             let res = budget
                 .with_isolated_cwd_if(!allow_eval_cwd, |budget| {
-                    host_rule_with_norm(&inner.words, norm, &inner.redirects, depth + 1, budget)
+                    host_rule_with_norm(
+                        &inner.words,
+                        &inner.words_assign_kind,
+                        norm,
+                        &inner.redirects,
+                        depth + 1,
+                        budget,
+                    )
                 })
                 .map(Some);
             if res.is_none()
@@ -2974,6 +2992,7 @@ fn words_may_touch_symlinks(words: &[String], has_links: bool) -> bool {
 /// `rtk`/`find -exec`) con costo lineal (`BTreeSet` + prefijos) y cobro explícito a `HostBudget`.
 fn track_and_check_symlinks(
     words: &[String],
+    assign_kinds: &[AssignKind],
     norm: &EnvSplitReadings,
     allow_cwd_update: bool,
     parent_builtin: Option<shell::ParentBuiltin>,
@@ -2989,14 +3008,14 @@ fn track_and_check_symlinks(
         return None;
     }
     let mode = budget.lex_mode;
-    let mut readings: Vec<&[String]> = Vec::with_capacity(1 + norm.expanded.len());
-    readings.push(words);
+    let mut readings: Vec<(&[String], &[AssignKind])> = Vec::with_capacity(1 + norm.expanded.len());
+    readings.push((words, assign_kinds));
     for exp in &norm.expanded {
-        readings.push(exp);
+        readings.push((exp, &[]));
     }
     if has_links {
-        for rwords in &readings {
-            let (u0, u1) = strip_wrappers_detail_readings(rwords, mode);
+        for &(rwords, rassigns) in &readings {
+            let (u0, u1) = strip_wrappers_detail_readings_with_assigns(rwords, rassigns, mode);
             for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
                 match budget
                     .with_chdir_dirs(&u.chdir_dirs, |budget| check_rm_on_links(u.words, budget))
@@ -3009,8 +3028,8 @@ fn track_and_check_symlinks(
         }
     }
     let mut updated_cwd = !allow_cwd_update;
-    for rwords in &readings {
-        let (u0, u1) = strip_wrappers_detail_readings(rwords, mode);
+    for &(rwords, rassigns) in &readings {
+        let (u0, u1) = strip_wrappers_detail_readings_with_assigns(rwords, rassigns, mode);
         for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
             match budget.with_chdir_dirs(&u.chdir_dirs, |budget| {
                 collect_dangerous_symlinks(u.words, budget)
@@ -3427,6 +3446,7 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
     };
     if let Some(dir) = target_dir {
         let mut dir_cwd: Option<SymlinkCwd> = None;
+        let mut alt_dir_cwds: Option<Vec<SymlinkCwd>> = None;
         for &target in &pos {
             if !budget.dangerous_links.is_empty() && dir_cwd.is_none() {
                 let mut d = cwd.clone();
@@ -3436,10 +3456,32 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
                     return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                 }
                 dir_cwd = Some(d);
+                if !budget.alt_symlink_cwds.is_empty()
+                    && !dir.starts_with('/')
+                    && !dir.starts_with('~')
+                {
+                    let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
+                    let mut dirs = Vec::with_capacity(alt_cwds.len());
+                    for alt in alt_cwds.iter() {
+                        if !budget.consume(1) {
+                            return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                        }
+                        let mut ad = alt.cwd.clone();
+                        if ad
+                            .apply_dir_budgeted(dir, mode, &mut budget.remaining)
+                            .is_err()
+                        {
+                            return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                        }
+                        dirs.push(ad);
+                    }
+                    alt_dir_cwds = Some(dirs);
+                }
             }
             match is_dangerous_symlink_target(
                 target,
                 dir_cwd.as_ref().unwrap_or(&cwd),
+                alt_dir_cwds.as_deref().unwrap_or(&[]),
                 &cwd,
                 budget,
             ) {
@@ -3460,7 +3502,7 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
         }
     } else if pos.len() == 1 {
         let target = pos[0];
-        match is_dangerous_symlink_target(target, &cwd, &cwd, budget) {
+        match is_dangerous_symlink_target(target, &cwd, &[], &cwd, budget) {
             Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
             Ok(true) => {
                 if let Some(base) = path_basename(target)
@@ -3474,6 +3516,7 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
     } else {
         let dest = pos[pos.len() - 1];
         let targets = &pos[..pos.len() - 1];
+        let mut alt_link_dir_cwds: Vec<SymlinkCwd> = Vec::new();
         let link_dir_cwd = if budget.dangerous_links.is_empty() {
             None
         } else if targets.len() > 1 {
@@ -3483,18 +3526,56 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
             {
                 return Some(BUDGET_EXHAUSTED_REASON.to_owned());
             }
+            if !budget.alt_symlink_cwds.is_empty()
+                && !dest.starts_with('/')
+                && !dest.starts_with('~')
+            {
+                let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
+                alt_link_dir_cwds.reserve(alt_cwds.len());
+                for alt in alt_cwds.iter() {
+                    if !budget.consume(1) {
+                        return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                    }
+                    let mut ad = alt.cwd.clone();
+                    if ad
+                        .apply_dir_budgeted(dest, mode, &mut budget.remaining)
+                        .is_err()
+                    {
+                        return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                    }
+                    alt_link_dir_cwds.push(ad);
+                }
+            }
             Some(d)
         } else {
-            match parent_cwd_for_link(&cwd, dest, mode, &mut budget.remaining) {
-                Ok(d) => Some(d),
+            let d = match parent_cwd_for_link(&cwd, dest, mode, &mut budget.remaining) {
+                Ok(d) => d,
                 Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
+            };
+            if !budget.alt_symlink_cwds.is_empty()
+                && !dest.starts_with('/')
+                && !dest.starts_with('~')
+            {
+                let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
+                alt_link_dir_cwds.reserve(alt_cwds.len());
+                for alt in alt_cwds.iter() {
+                    if !budget.consume(1) {
+                        return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                    }
+                    match parent_cwd_for_link(&alt.cwd, dest, mode, &mut budget.remaining) {
+                        Ok(ad) => alt_link_dir_cwds.push(ad),
+                        Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
+                    }
+                }
             }
+            Some(d)
         };
         let mut any_dangerous = false;
         for &t in targets {
             match is_dangerous_symlink_target(
                 t,
                 link_dir_cwd.as_ref().unwrap_or(&cwd),
+                &alt_link_dir_cwds,
                 &cwd,
                 budget,
             ) {
@@ -3528,6 +3609,7 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
 fn is_dangerous_symlink_target(
     target: &str,
     link_dir_cwd: &SymlinkCwd,
+    alt_link_dir_cwds: &[SymlinkCwd],
     cwd: &SymlinkCwd,
     budget: &mut HostBudget,
 ) -> Result<bool, ()> {
@@ -3545,6 +3627,15 @@ fn is_dangerous_symlink_target(
     let resolved_rel = link_dir_cwd.resolve_budgeted(target, mode, budget)?;
     if links_contains_exact_or_prefix(&resolved_rel, budget)? {
         return Ok(true);
+    }
+    for alt_dir in alt_link_dir_cwds {
+        if !budget.consume(1) {
+            return Err(());
+        }
+        let alt_rel = alt_dir.resolve_budgeted(target, mode, budget)?;
+        if links_contains_exact_or_prefix(&alt_rel, budget)? {
+            return Ok(true);
+        }
     }
     let resolved_cwd = cwd.resolve_budgeted(target, mode, budget)?;
     if links_contains_exact_or_prefix(&resolved_cwd, budget)? {
@@ -4111,8 +4202,8 @@ fn check_rm_on_links(words: &[String], budget: &mut HostBudget) -> Option<String
 /// Limpieza que CLAUDE.md exige a cada agente y que el clasificador marca R3 porque borra
 /// datos: bajar SU Postgres con `down -v` (proyecto explícito y distinto del compartido) y
 /// borrar directorios `target` de compilación.
-fn routine_cleanup(words: &[String], mode: LexMode) -> bool {
-    let unwrapped = strip_wrappers_detail(words, mode);
+fn routine_cleanup(words: &[String], assign_kinds: &[AssignKind], mode: LexMode) -> bool {
+    let unwrapped = strip_wrappers_detail_with_assigns(words, assign_kinds, mode);
     if unwrapped.saw_abbr_valued {
         return false;
     }
@@ -4421,22 +4512,28 @@ fn download_and_execute(command: &str, parsed: &Parsed, budget: &mut HostBudget)
             let spaced = format!("{opener} {downloader}");
             if lower.contains(&needle) || lower.contains(&spaced) {
                 // Una sustitución con la descarga como argumento o redirección de algo que ejecuta.
-                let is_exec =
-                    |words: &[String], redirects: &[Redirect], budget: &mut HostBudget| {
-                        if !budget.charge_redirect_scan(redirects) {
-                            return false;
-                        }
-                        let has_sub_redirect = redirects
-                            .iter()
-                            .any(|r| !r.synthetic && r.target.contains("$(...)"));
-                        let (u0, u1) = strip_wrappers_detail_readings(words, LexMode::New);
-                        [Some(&u0), u1.as_ref()].into_iter().flatten().any(|u| {
-                            u.words.first().is_some_and(|w| {
-                                let p = w.rsplit('/').next().unwrap_or(w).to_ascii_lowercase();
-                                PIPE_EXECUTORS.contains(&p.as_str())
-                            }) && (has_sub_redirect || u.words.iter().any(|w| w.contains("$(...)")))
-                        })
-                    };
+                let is_exec = |words: &[String],
+                               assign_kinds: &[AssignKind],
+                               redirects: &[Redirect],
+                               budget: &mut HostBudget| {
+                    if !budget.charge_redirect_scan(redirects) {
+                        return false;
+                    }
+                    let has_sub_redirect = redirects
+                        .iter()
+                        .any(|r| !r.synthetic && r.target.contains("$(...)"));
+                    let (u0, u1) = strip_wrappers_detail_readings_with_assigns(
+                        words,
+                        assign_kinds,
+                        LexMode::New,
+                    );
+                    [Some(&u0), u1.as_ref()].into_iter().flatten().any(|u| {
+                        u.words.first().is_some_and(|w| {
+                            let p = w.rsplit('/').next().unwrap_or(w).to_ascii_lowercase();
+                            PIPE_EXECUTORS.contains(&p.as_str())
+                        }) && (has_sub_redirect || u.words.iter().any(|w| w.contains("$(...)")))
+                    })
+                };
                 let mut executes = false;
                 for cmd in &parsed.commands {
                     if budget.is_redirect_scan_exhausted() {
@@ -4446,11 +4543,11 @@ fn download_and_execute(command: &str, parsed: &Parsed, budget: &mut HostBudget)
                     if norm.exhausted {
                         return Some(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
                     }
-                    if is_exec(&cmd.words, &cmd.redirects, budget)
+                    if is_exec(&cmd.words, &cmd.words_assign_kind, &cmd.redirects, budget)
                         || norm
                             .expanded
                             .iter()
-                            .any(|exp| is_exec(exp, &cmd.redirects, budget))
+                            .any(|exp| is_exec(exp, &[], &cmd.redirects, budget))
                     {
                         executes = true;
                         break;
@@ -4466,7 +4563,7 @@ fn download_and_execute(command: &str, parsed: &Parsed, budget: &mut HostBudget)
                         }
                         let lower_words: Vec<String> =
                             cmd.words.iter().map(|w| w.to_ascii_lowercase()).collect();
-                        if is_exec(&lower_words, &cmd.redirects, budget) {
+                        if is_exec(&lower_words, &[], &cmd.redirects, budget) {
                             executes = true;
                             break;
                         }
@@ -4497,8 +4594,8 @@ fn stage_programs(cmd: &SimpleCommand) -> (Vec<String>, bool) {
         return (Vec::new(), true);
     }
     let mut out = Vec::new();
-    let mut push_first = |w: &[String]| {
-        let (u0, u1) = strip_wrappers_detail_readings(w, LexMode::New);
+    let mut push_first = |w: &[String], ak: &[AssignKind]| {
+        let (u0, u1) = strip_wrappers_detail_readings_with_assigns(w, ak, LexMode::New);
         for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
             if let Some(first) = u.words.first() {
                 let prog = first
@@ -4512,12 +4609,12 @@ fn stage_programs(cmd: &SimpleCommand) -> (Vec<String>, bool) {
             }
         }
     };
-    push_first(words);
+    push_first(words, &cmd.words_assign_kind);
     for exp in &norm.expanded {
-        push_first(exp);
+        push_first(exp, &[]);
     }
     let lower_words: Vec<String> = words.iter().map(|w| w.to_ascii_lowercase()).collect();
-    push_first(&lower_words);
+    push_first(&lower_words, &[]);
     (out, false)
 }
 
@@ -4533,8 +4630,8 @@ enum Container {
 
 /// Clasifica un `docker run`. Revisa todas las palabras (también las del comando de adentro):
 /// un falso positivo solo lleva el comando al análisis normal o lo bloquea, nunca lo deja pasar.
-fn container(words: &[String], mode: LexMode) -> Option<Container> {
-    let (u0, u1) = strip_wrappers_detail_readings(words, mode);
+fn container(words: &[String], assign_kinds: &[AssignKind], mode: LexMode) -> Option<Container> {
+    let (u0, u1) = strip_wrappers_detail_readings_with_assigns(words, assign_kinds, mode);
     if let Some(alt) = u1 {
         if let Some(c @ Container::Escapes(_)) = container_unwrapped(alt.words) {
             return Some(c);
@@ -5637,6 +5734,54 @@ mod tests {
             assert!(
                 matches!(check_command(&payload), HostVerdict::Deny(_)),
                 "r13 B4 redir_weak_overflow debe fallar cerrado para: {tail}"
+            );
+        }
+    }
+
+    /// RH-16 r14 B4: `function [nombre]+` (citados y listas `zsh`, incluso con `\n` antes de `{`),
+    /// `f+()`/`f!()`/`f?()`/`f*()` frente a `is_extglob`, `(( … )) | …` marcando etapa de tubería,
+    /// fail-closed en `has_closing_subscript_assign` + propagación de `words_assign_kind`, y
+    /// enlaces relativos encadenados bajo cada `alt.cwd`.
+    #[test]
+    fn rh16_r14_b4_function_extglob_arith_subscripts_and_alt_symlink_links() {
+        let must_deny = [
+            // B4.1a: `function [nombre]+` citados, lista `zsh` y con salto de línea antes de `{`.
+            r#"ln -s ~ x; function 'f' { :; cd /tmp; }; rm -rf $'x/'"#,
+            r#"ln -s ~ x; function "f" { :; cd /tmp; }; rm -rf $'x/'"#,
+            r#"ln -s ~ x; function \f { :; cd /tmp; }; rm -rf $'x/'"#,
+            r#"ln -s ~ x; function f g { :; cd /tmp; }; rm -rf $'x/'"#,
+            "ln -s ~ x; function 'f'\n{ cd /tmp; }; rm -rf $'x/'",
+            // B4.1a: `is_extglob` excluido cuando `peek_empty_parens()` forma `func_parens_shape`.
+            r#"ln -s ~ x && f+() { cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && f!() { cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && f?() { cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && f*() { cd /tmp; } && rm -rf $'x/'"#,
+            // B4.1a: `(( … )) | …` marca etapa de tubería para activar `in_pipe_rhs`.
+            r#"ln -s ~ x && (( 1 )) | cd /tmp && rm -rf $'x/'"#,
+            r#"ln -s ~ x && (( 1 )) | { cd /tmp; } && rm -rf $'x/'"#,
+            // B4.2 (subíndices): `case`/`"${…}"`/here-doc/comillas/expansiones dentro de `IDENT[…]`.
+            "A[0 + $(# '\ncase x in x) # '\necho 1;; esac)$ZERO]=1 kubectl delete ns prod",
+            "A[0 + $(# '\ncase x in x) # '\necho 1;; esac)$ZERO]=1 dropdb agentkernel",
+            "A[0 + $(# '\ncase x in x) # '\necho 1;; esac)$ZERO]=1 docker rm -fv beria-postgres-1",
+            "A[0 + $(# '\ncase x in x) # '\necho 1;; esac)$ZERO]=1 aws s3 ls",
+            "mkdir -p sub && ln -s ~ sub/x && A[0 + $(# '\ncase x in x) # '\necho 1;; esac)$ZERO]=1 cd sub && : \\' && rm -rf $'x/'",
+            r#"A[0 + "${1:+'}"1$ZERO]=1 kubectl delete ns prod"#,
+            "A[0 + \"$(cat <<EOF >/dev/null\n'\nEOF\n)\"1$ZERO]=1 kubectl delete ns prod",
+            r#"A[0 + $(case x in x) echo ] >/dev/null;; esac)$ZERO]=1 kubectl delete ns prod"#,
+            r#"A[']'$i]=1 kubectl delete ns prod"#,
+            r#"A["${1:+'}]'}"1$ZERO]=1 kubectl delete ns prod"#,
+            r#"A["${1:+"}]x"}"1$ZERO]=1 kubectl delete ns prod"#,
+            r#"A["$(true ");]")"1$ZERO]=1 kubectl delete ns prod"#,
+            r#"A["`true ]`"1$ZERO]=1 kubectl delete ns prod"#,
+            // B4.2 (`alt_symlink_cwds`): enlaces relativos encadenados bajo cada `alt.cwd`.
+            r#"mkdir -p a/sub && ln -s ~ a/sub/y && cd a && for k do cd /tmp; done && ln -s y sub/x && rm -rf $'sub/x/'"#,
+            r#"mkdir -p a/sub/d && ln -s ~ a/sub/d/z && cd a && for k do cd /tmp; done && ln -s -t sub d/z && rm -rf $'sub/z/'"#,
+            r#"mkdir -p a/sub/d && touch a/f && ln -s ~ a/sub/d/z && cd a && for k do cd /tmp; done && ln -s d/z f sub && rm -rf $'sub/z/'"#,
+        ];
+        for cmd in must_deny {
+            assert!(
+                matches!(check_command(cmd), HostVerdict::Deny(_)),
+                "r14 B4 debe ser Deny: {cmd}"
             );
         }
     }

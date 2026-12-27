@@ -181,6 +181,9 @@ pub(crate) struct SimpleCommand {
     /// cumplen la gramática estricta sin comillas del shell padre (`LexMode::New`; `None` en otro
     /// caso o en `Legacy`) (RH-16 r9/r11 B4).
     pub(crate) parent_builtin: Option<ParentBuiltin>,
+    /// Clasificación léxica de asignación para cada palabra en `words` (`LexMode::New`; vacío en
+    /// `Legacy` o comandos sintéticos) (RH-16 r14 B4.2).
+    pub(crate) words_assign_kind: Vec<AssignKind>,
 }
 
 impl SimpleCommand {
@@ -1999,7 +2002,7 @@ fn with_piped_stdin_exact_in_place(
 fn parse_new(src: &str) -> Parsed {
     let mut commands = Vec::new();
     let mut truncated = false;
-    let mut ambiguous = false;
+    let mut ambiguous = AmbigFlags::default();
     let mut arena = PipeArena::default();
     let mut budget = src
         .len()
@@ -2011,6 +2014,7 @@ fn parse_new(src: &str) -> Parsed {
             0,
             true,
             false,
+            false,
             &mut truncated,
             &mut ambiguous,
             &mut budget,
@@ -2019,7 +2023,27 @@ fn parse_new(src: &str) -> Parsed {
         );
         lex.parse_scope(false, &mut commands);
     }
-    if ambiguous && !truncated {
+    if ambiguous.subscript && !truncated {
+        let root_cmds_so_far = commands
+            .iter()
+            .filter(|c| c.deferred_scope.is_none())
+            .count() as u32;
+        let mut lex_sub = Lexer::new(
+            src,
+            0,
+            true,
+            false,
+            true,
+            &mut truncated,
+            &mut ambiguous,
+            &mut budget,
+            None,
+            &mut arena,
+        );
+        lex_sub.scope_cmd_base = root_cmds_so_far;
+        lex_sub.parse_scope(false, &mut commands);
+    }
+    if ambiguous.dq_param && !truncated {
         let root_cmds_so_far = commands
             .iter()
             .filter(|c| c.deferred_scope.is_none())
@@ -2029,6 +2053,7 @@ fn parse_new(src: &str) -> Parsed {
             0,
             true,
             true,
+            ambiguous.subscript,
             &mut truncated,
             &mut ambiguous,
             &mut budget,
@@ -2041,7 +2066,7 @@ fn parse_new(src: &str) -> Parsed {
     Parsed {
         commands,
         truncated,
-        ambiguous,
+        ambiguous: ambiguous.any(),
         groups: arena.groups,
         cwd_groups: arena.cwd_groups,
         redir_weak_overflow: arena.redir_weak_overflow,
@@ -2238,6 +2263,7 @@ fn legacy_split_into(
                         stage: None,
                         deferred_scope: None,
                         parent_builtin: None,
+                        words_assign_kind: Vec::new(),
                     });
                 }
                 i += 1;
@@ -2314,6 +2340,7 @@ fn legacy_split_into(
             stage: None,
             deferred_scope: None,
             parent_builtin: None,
+            words_assign_kind: Vec::new(),
         });
     }
 }
@@ -2409,15 +2436,31 @@ struct PendingHereDoc {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum AssignKind {
+struct AmbigFlags {
+    /// Apareció `'` o `$'` dentro de `"${…}"` (`bash` 3.2 vs `bash` 5/`zsh`).
+    dq_param: bool,
+    /// Apareció espacio/metacaracter dentro de `IDENT[…]` con `]=`/`]+=` posterior (`bash` vs `zsh`).
+    subscript: bool,
+}
+
+impl AmbigFlags {
+    #[inline]
+    fn any(self) -> bool {
+        self.dq_param || self.subscript
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssignKind {
     /// No es una asignación válida del shell padre.
     #[default]
     None,
     /// Asignación escalar `VAR=val` o `VAR+=val` (válida tanto en `bash` como en `zsh`).
     Plain,
     /// Asignación indexada `VAR[sub]=val` o `VAR[sub]+=val` (incierta entre `bash` y `zsh`,
-    /// p. ej. `A[0]=1` falla en `zsh` por base 1).
-    Subscript,
+    /// p. ej. `A[0]=1` falla en `zsh` por base 1). `eq_pos` es el índice de byte de `=` en
+    /// `SimpleCommand::words[i]`.
+    Subscript { eq_pos: usize },
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -2453,9 +2496,9 @@ impl AssignState {
                 ..
             } => AssignKind::Plain,
             Self::Done {
+                lhs_len,
                 has_subscript: true,
-                ..
-            } => AssignKind::Subscript,
+            } => AssignKind::Subscript { eq_pos: lhs_len },
             _ => AssignKind::None,
         }
     }
@@ -3151,8 +3194,11 @@ struct Lexer<'a> {
     /// Cuando es verdadero, dentro de `"${…}"` una `'` abre comilla simple y `$'` abre comilla
     /// ANSI-C (lectura de `bash` 3.2 y de `bash` 5 en operadores de patrón `#`/`%`/`/`).
     single_quote_in_dq_param: bool,
+    /// Cuando es verdadero, mantiene unidas las asignaciones con subíndice `IDENT[sub][+]=…` que
+    /// contienen espacios o metacaracteres (lectura de `bash` frente a la partida de `zsh`).
+    join_subscripts: bool,
     truncated: &'a mut bool,
-    ambiguous: &'a mut bool,
+    ambiguous: &'a mut AmbigFlags,
     budget: &'a mut usize,
     /// Sustituciones ya analizadas en el nivel raíz de este `Lexer` (mapa `(inicio, in_dq) -> fin`),
     /// para entregar cada sustitución de un cuerpo de here-doc una sola vez por contexto aunque la
@@ -3167,6 +3213,10 @@ struct Lexer<'a> {
     /// Posición mínima desde la cual un escaneo hacia adelante confirmó que no existe `]=`/`]+=`
     /// restante en `self.bytes`, evitando `O(N^2)` en secuencias repetidas `A[ B[ C[ …`.
     subscript_scan_failed_from: usize,
+    /// Caché perezosa de la última posición de `]` seguida de `=` o `+=` en `self.bytes`, usada
+    /// por la vía fail-closed cuando aparece `$(`, `${` o `` ` `` dentro de un subíndice
+    /// (RH-16 r14 B4.2), garantizando `O(N)` total.
+    last_close_assign_pos: Option<Option<usize>>,
     /// Ámbito diferido actual (`None` en la raíz) y posición del próximo comando propio del
     /// ámbito, usados para anotar `DeferredScopeInfo` (RH-16 r7/r9 B4).
     current_scope: Option<u32>,
@@ -3183,8 +3233,9 @@ impl<'a> Lexer<'a> {
         depth: usize,
         comments_enabled: bool,
         single_quote_in_dq_param: bool,
+        join_subscripts: bool,
         truncated: &'a mut bool,
-        ambiguous: &'a mut bool,
+        ambiguous: &'a mut AmbigFlags,
         budget: &'a mut usize,
         seen_subs: Option<&'a mut HashMap<SeenSubKey, usize>>,
         arena: &'a mut PipeArena,
@@ -3196,6 +3247,7 @@ impl<'a> Lexer<'a> {
             depth,
             comments_enabled,
             single_quote_in_dq_param,
+            join_subscripts,
             truncated,
             ambiguous,
             budget,
@@ -3204,6 +3256,7 @@ impl<'a> Lexer<'a> {
             arena,
             failed_arith: HashSet::new(),
             subscript_scan_failed_from: usize::MAX,
+            last_close_assign_pos: None,
             current_scope: None,
             scope_cmd_count: 0,
             scope_cmd_base: 0,
@@ -3308,23 +3361,59 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    #[inline]
+    fn is_followed_by_assign_at(&self, pos: usize) -> bool {
+        let after = self.skip_continuations_at(pos);
+        match self.bytes.get(after) {
+            Some(b'=') => true,
+            Some(b'+') => {
+                let after_plus = self.skip_continuations_at(after + 1);
+                self.bytes.get(after_plus) == Some(&b'=')
+            }
+            _ => false,
+        }
+    }
+
+    /// Comprueba en `O(1)` amortizado (un único escaneo lineal de atrás hacia adelante cobrado en
+    /// `budget` y cacheado en `last_close_assign_pos`) si existe algún `]=` o `]+=` a partir de
+    /// `from` (RH-16 r14 B4.2).
+    fn has_any_close_assign_from(&mut self, from: usize) -> bool {
+        let last_pos = match self.last_close_assign_pos {
+            Some(cached) => cached,
+            None => {
+                let mut found = None;
+                let mut i = self.bytes.len();
+                while i > 0 {
+                    i -= 1;
+                    if !self.charge(1) {
+                        return false;
+                    }
+                    if self.bytes[i] == b']' && self.is_followed_by_assign_at(i + 1) {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                self.last_close_assign_pos = Some(found);
+                if found.is_none() {
+                    self.subscript_scan_failed_from = 0;
+                }
+                found
+            }
+        };
+        last_pos.is_some_and(|idx| idx >= from)
+    }
+
     /// Escanea hacia adelante desde `self.pos` (estando en `AssignState::Subscript(depth)`) para
-    /// comprobar si existe un cierre balanceado `]` seguido inmediatamente de `=` o `+=`, anidando
-    /// `"…"`, `'…'`, `$'…'`, `$(…)` (incl. comentarios `#` y comillas propias), `${…}` y `` `…` ``
-    /// con pila explícita acotada y cobrada en `budget` (RH-16 r11/r13 B4.2).
+    /// comprobar si existe un cierre balanceado `]` seguido inmediatamente de `=` o `+=`.
+    /// Cuando aparece una expansión `$(`, `${` o `` ` `` dentro del subíndice, falla cerrado en
+    /// `O(1)` amortizado devolviendo `true` si existe cualquier `]=` o `]+=` posterior en la
+    /// entrada, evitando emular `case`/here-doc/bash 5 en la mirada hacia adelante (RH-16 r14 B4.2).
     fn has_closing_subscript_assign(&mut self, initial_depth: u32) -> bool {
-        const MAX_SUBSCRIPT_SCAN_DEPTH: usize = MAX_DEPTH * 4;
         #[derive(Clone, Copy)]
-        enum SubScanCtx {
-            SingleQuote,
-            AnsiQuote,
-            DoubleQuote,
-            CmdSub {
-                paren_depth: u32,
-                at_word_start: bool,
-            },
-            ParamExp,
-            Backtick,
+        enum SubScanQuote {
+            Single,
+            Ansi,
+            Double,
         }
 
         let scan_start = self.pos;
@@ -3334,20 +3423,20 @@ impl<'a> Lexer<'a> {
         let mut p = scan_start;
         let mut d = initial_depth;
         let mut saw_any_close_assign = false;
-        let mut stack: Vec<SubScanCtx> = Vec::new();
+        let mut quote: Option<SubScanQuote> = None;
         while p < self.bytes.len() {
             if !self.charge(1) {
                 return false;
             }
             let b = self.bytes[p];
-            match stack.last_mut() {
-                Some(SubScanCtx::SingleQuote) => {
+            match quote {
+                Some(SubScanQuote::Single) => {
                     p += 1;
                     if b == b'\'' {
-                        stack.pop();
+                        quote = None;
                     }
                 }
-                Some(SubScanCtx::AnsiQuote) => match b {
+                Some(SubScanQuote::Ansi) => match b {
                     b'\\' => {
                         p += 1;
                         if p < self.bytes.len() {
@@ -3356,24 +3445,11 @@ impl<'a> Lexer<'a> {
                     }
                     b'\'' => {
                         p += 1;
-                        stack.pop();
+                        quote = None;
                     }
                     _ => p += 1,
                 },
-                Some(SubScanCtx::Backtick) => match b {
-                    b'\\' => {
-                        p += 1;
-                        if p < self.bytes.len() {
-                            p += 1;
-                        }
-                    }
-                    b'`' => {
-                        p += 1;
-                        stack.pop();
-                    }
-                    _ => p += 1,
-                },
-                Some(SubScanCtx::DoubleQuote) => match b {
+                Some(SubScanQuote::Double) => match b {
                     b'\\' => {
                         p += 1;
                         if p < self.bytes.len() {
@@ -3382,197 +3458,19 @@ impl<'a> Lexer<'a> {
                     }
                     b'"' => {
                         p += 1;
-                        stack.pop();
+                        quote = None;
                     }
                     b'$' => {
                         let next = self.skip_continuations_at(p + 1);
-                        let push_ctx = match self.bytes.get(next) {
-                            Some(&b'(') => Some(SubScanCtx::CmdSub {
-                                paren_depth: 1,
-                                at_word_start: true,
-                            }),
-                            Some(&b'{') => Some(SubScanCtx::ParamExp),
-                            _ => None,
-                        };
-                        if let Some(ctx) = push_ctx {
-                            if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
-                                *self.truncated = true;
-                                return false;
-                            }
-                            stack.push(ctx);
-                            p = next + 1;
-                        } else {
-                            p += 1;
+                        if matches!(self.bytes.get(next), Some(b'(' | b'{')) {
+                            return self.has_any_close_assign_from(next + 1);
                         }
+                        p += 1;
                     }
                     b'`' => {
-                        if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
-                            *self.truncated = true;
-                            return false;
-                        }
-                        stack.push(SubScanCtx::Backtick);
-                        p += 1;
+                        return self.has_any_close_assign_from(p + 1);
                     }
                     _ => p += 1,
-                },
-                Some(SubScanCtx::ParamExp) => match b {
-                    b'\\' => {
-                        p += 1;
-                        if p < self.bytes.len() {
-                            p += 1;
-                        }
-                    }
-                    b'}' => {
-                        p += 1;
-                        stack.pop();
-                    }
-                    b'\'' => {
-                        if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
-                            *self.truncated = true;
-                            return false;
-                        }
-                        stack.push(SubScanCtx::SingleQuote);
-                        p += 1;
-                    }
-                    b'"' => {
-                        if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
-                            *self.truncated = true;
-                            return false;
-                        }
-                        stack.push(SubScanCtx::DoubleQuote);
-                        p += 1;
-                    }
-                    b'$' => {
-                        let next = self.skip_continuations_at(p + 1);
-                        let push_ctx = match self.bytes.get(next) {
-                            Some(&b'\'') => Some(SubScanCtx::AnsiQuote),
-                            Some(&b'(') => Some(SubScanCtx::CmdSub {
-                                paren_depth: 1,
-                                at_word_start: true,
-                            }),
-                            Some(&b'{') => Some(SubScanCtx::ParamExp),
-                            _ => None,
-                        };
-                        if let Some(ctx) = push_ctx {
-                            if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
-                                *self.truncated = true;
-                                return false;
-                            }
-                            stack.push(ctx);
-                            p = next + 1;
-                        } else {
-                            p += 1;
-                        }
-                    }
-                    b'`' => {
-                        if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
-                            *self.truncated = true;
-                            return false;
-                        }
-                        stack.push(SubScanCtx::Backtick);
-                        p += 1;
-                    }
-                    _ => p += 1,
-                },
-                Some(SubScanCtx::CmdSub {
-                    paren_depth,
-                    at_word_start,
-                }) => match b {
-                    b'#' if *at_word_start => {
-                        p += 1;
-                        while p < self.bytes.len() {
-                            if !self.charge(1) {
-                                return false;
-                            }
-                            if self.bytes[p] == b'\n' {
-                                p += 1;
-                                break;
-                            }
-                            p += 1;
-                        }
-                        *at_word_start = true;
-                    }
-                    b'\\' => {
-                        p += 1;
-                        if p < self.bytes.len() {
-                            if self.bytes[p] != b'\n' {
-                                *at_word_start = false;
-                            }
-                            p += 1;
-                        }
-                    }
-                    b'(' => {
-                        *paren_depth = paren_depth.saturating_add(1);
-                        *at_word_start = true;
-                        p += 1;
-                    }
-                    b')' => {
-                        p += 1;
-                        if *paren_depth == 1 {
-                            stack.pop();
-                        } else {
-                            *paren_depth -= 1;
-                            *at_word_start = true;
-                        }
-                    }
-                    b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'<' | b'>' => {
-                        *at_word_start = true;
-                        p += 1;
-                    }
-                    b'\'' => {
-                        *at_word_start = false;
-                        if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
-                            *self.truncated = true;
-                            return false;
-                        }
-                        stack.push(SubScanCtx::SingleQuote);
-                        p += 1;
-                    }
-                    b'"' => {
-                        *at_word_start = false;
-                        if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
-                            *self.truncated = true;
-                            return false;
-                        }
-                        stack.push(SubScanCtx::DoubleQuote);
-                        p += 1;
-                    }
-                    b'$' => {
-                        *at_word_start = false;
-                        let next = self.skip_continuations_at(p + 1);
-                        let push_ctx = match self.bytes.get(next) {
-                            Some(&b'\'') => Some(SubScanCtx::AnsiQuote),
-                            Some(&b'(') => Some(SubScanCtx::CmdSub {
-                                paren_depth: 1,
-                                at_word_start: true,
-                            }),
-                            Some(&b'{') => Some(SubScanCtx::ParamExp),
-                            _ => None,
-                        };
-                        if let Some(ctx) = push_ctx {
-                            if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
-                                *self.truncated = true;
-                                return false;
-                            }
-                            stack.push(ctx);
-                            p = next + 1;
-                        } else {
-                            p += 1;
-                        }
-                    }
-                    b'`' => {
-                        *at_word_start = false;
-                        if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
-                            *self.truncated = true;
-                            return false;
-                        }
-                        stack.push(SubScanCtx::Backtick);
-                        p += 1;
-                    }
-                    _ => {
-                        *at_word_start = false;
-                        p += 1;
-                    }
                 },
                 None => match b {
                     b'\\' => {
@@ -3582,34 +3480,28 @@ impl<'a> Lexer<'a> {
                         }
                     }
                     b'\'' => {
-                        stack.push(SubScanCtx::SingleQuote);
+                        quote = Some(SubScanQuote::Single);
                         p += 1;
                     }
                     b'"' => {
-                        stack.push(SubScanCtx::DoubleQuote);
+                        quote = Some(SubScanQuote::Double);
                         p += 1;
                     }
                     b'$' => {
                         let next = self.skip_continuations_at(p + 1);
-                        let push_ctx = match self.bytes.get(next) {
-                            Some(&b'\'') => Some(SubScanCtx::AnsiQuote),
-                            Some(&b'(') => Some(SubScanCtx::CmdSub {
-                                paren_depth: 1,
-                                at_word_start: true,
-                            }),
-                            Some(&b'{') => Some(SubScanCtx::ParamExp),
-                            _ => None,
-                        };
-                        if let Some(ctx) = push_ctx {
-                            stack.push(ctx);
-                            p = next + 1;
-                        } else {
-                            p += 1;
+                        match self.bytes.get(next) {
+                            Some(&b'\'') => {
+                                quote = Some(SubScanQuote::Ansi);
+                                p = next + 1;
+                            }
+                            Some(b'(' | b'{') => {
+                                return self.has_any_close_assign_from(next + 1);
+                            }
+                            _ => p += 1,
                         }
                     }
                     b'`' => {
-                        stack.push(SubScanCtx::Backtick);
-                        p += 1;
+                        return self.has_any_close_assign_from(p + 1);
                     }
                     b'[' => {
                         d = d.saturating_add(1);
@@ -3618,15 +3510,7 @@ impl<'a> Lexer<'a> {
                     b']' => {
                         d -= 1;
                         p += 1;
-                        let after = self.skip_continuations_at(p);
-                        let followed_by_assign = match self.bytes.get(after) {
-                            Some(b'=') => true,
-                            Some(b'+') => {
-                                let after_plus = self.skip_continuations_at(after + 1);
-                                self.bytes.get(after_plus) == Some(&b'=')
-                            }
-                            _ => false,
-                        };
+                        let followed_by_assign = self.is_followed_by_assign_at(p);
                         if followed_by_assign {
                             saw_any_close_assign = true;
                         }
@@ -4289,12 +4173,20 @@ impl<'a> Lexer<'a> {
                 }
                 let cwd_group = compound_redir_start.current_cwd_group();
                 words_quoted.clear();
-                compound_redir_start.words_assign_kind.clear();
+                let words_assign_kind = std::mem::take(&mut compound_redir_start.words_assign_kind);
                 compound_redir_start.first_redir_word_idx = None;
-                if flow_cmd_pos.idx != 0 || flow_cmd_pos.in_time_opts || flow_cmd_pos.dead {
+                if flow_cmd_pos.idx != 0
+                    || flow_cmd_pos.in_time_opts
+                    || flow_cmd_pos.in_func_names
+                    || flow_cmd_pos.dead
+                {
                     *flow_cmd_pos = CmdPosCursor::DEFAULT;
                 }
-                if group_cmd_pos.idx != 0 || group_cmd_pos.in_time_opts || group_cmd_pos.dead {
+                if group_cmd_pos.idx != 0
+                    || group_cmd_pos.in_time_opts
+                    || group_cmd_pos.in_func_names
+                    || group_cmd_pos.dead
+                {
                     *group_cmd_pos = CmdPosCursor::DEFAULT;
                 }
                 top.in_and_or_cont = false;
@@ -4315,6 +4207,7 @@ impl<'a> Lexer<'a> {
                     stage,
                     deferred_scope: None,
                     parent_builtin,
+                    words_assign_kind,
                 });
                 let (heredoc_before_idx, heredoc_order) = compound_redir_start.redir_target(idx);
                 for ph in &mut pending_heredocs[*pending_heredoc_assigned..] {
@@ -4484,10 +4377,10 @@ impl<'a> Lexer<'a> {
                 break;
             }
             let b = self.bytes[self.pos];
-            // RH-16 r11 B4.2: en `IDENT[sub][+]=…`, si aparece espacio o metacaracter dentro del
-            // subíndice con cierre `][+]=` adelante, marcamos `ambiguous` en la 1.ª pasada (para
-            // conservar la lectura partida de `zsh`, p. ej. `A[1|cmd]=1`) y en la 2.ª pasada
-            // (`single_quote_in_dq_param`) lo leemos unido como `bash`.
+            // RH-16 r11/r14 B4.2: en `IDENT[sub][+]=…`, si aparece espacio o metacaracter dentro
+            // del subíndice con cierre `][+]=` adelante, marcamos `ambiguous.subscript` en la 1.ª
+            // pasada (para conservar la lectura partida de `zsh`, p. ej. `A[1|cmd]=1`) y en la
+            // pasada con `join_subscripts` lo leemos unido como `bash`.
             if in_word
                 && !compound_redir_start.in_non_compound_ctx()
                 && matches!(
@@ -4496,7 +4389,7 @@ impl<'a> Lexer<'a> {
                 )
                 && let AssignState::Subscript(depth) = compound_redir_start.word_assign_state
             {
-                if self.single_quote_in_dq_param {
+                if self.join_subscripts {
                     if compound_redir_start.in_joined_subscript
                         || self.has_closing_subscript_assign(depth)
                     {
@@ -4505,8 +4398,8 @@ impl<'a> Lexer<'a> {
                         self.pos += 1;
                         continue;
                     }
-                } else if !*self.ambiguous && self.has_closing_subscript_assign(depth) {
-                    *self.ambiguous = true;
+                } else if !self.ambiguous.subscript && self.has_closing_subscript_assign(depth) {
+                    self.ambiguous.subscript = true;
                 }
             }
             match b {
@@ -4934,6 +4827,9 @@ impl<'a> Lexer<'a> {
                                     self.arena,
                                 );
                                 compound_redir_start.set_compound_redir(arith_start_idx);
+                                if !compound_redir_start.in_redir_case_non_body() {
+                                    compound_redir_start.mark_redir_stage_item();
+                                }
                                 continue;
                             }
                             if *self.truncated {
@@ -4968,14 +4864,11 @@ impl<'a> Lexer<'a> {
                         .last()
                         .is_some_and(|&idx| frames[idx].in_case_non_body());
                     // Encabezado de función `[nombre]+ ()` (incl. nombres citados `'f'()`,
-                    // `"f"()`, `\f()` y listas `f g()` de `zsh`) o `function [nombre]+ ()`:
-                    // no apila una subshell vacía y marca el cuerpo siguiente como función
-                    // (RH-16 r13 B4.1a).
-                    let func_parens_shape = !is_extglob
-                        && redirects.is_empty()
-                        && self.peek_empty_parens()
-                        && !words.is_empty()
-                        && {
+                    // `"f"()`, `\f()`, nombres terminados en `+`/`!`/`?`/`*`/`@` como `f+()`, y
+                    // listas `f g()` de `zsh`) o `function [nombre]+ ()`: no apila una subshell
+                    // vacía y marca el cuerpo siguiente como función (RH-16 r13/r14 B4.1a).
+                    let func_parens_shape =
+                        redirects.is_empty() && self.peek_empty_parens() && !words.is_empty() && {
                             let mut name_start = words.len();
                             while name_start > 0
                                 && is_valid_func_name_word(
@@ -6301,6 +6194,7 @@ impl<'a> Lexer<'a> {
             next_depth,
             true,
             self.single_quote_in_dq_param,
+            self.join_subscripts,
             self.truncated,
             self.ambiguous,
             self.budget,
@@ -6515,9 +6409,9 @@ impl<'a> Lexer<'a> {
                 b'\'' => {
                     if in_double_quotes {
                         // Punto 3 (r2): `'` dentro de `"${…}"` es ambiguo entre `zsh`/`bash` 5
-                        // (`:-`) y `bash` 3.2/`bash` 5 (`#`/`%`/`/`). Se marca `ambiguous` para
-                        // entregar la unión de ambas lecturas.
-                        *self.ambiguous = true;
+                        // (`:-`) y `bash` 3.2/`bash` 5 (`#`/`%`/`/`). Se marca `ambiguous.dq_param`
+                        // para entregar la unión de ambas lecturas.
+                        self.ambiguous.dq_param = true;
                         if self.single_quote_in_dq_param {
                             self.read_single_quoted(word);
                         } else {
@@ -6535,7 +6429,7 @@ impl<'a> Lexer<'a> {
                     if in_double_quotes {
                         let next = self.skip_continuations_at(self.pos + 1);
                         if self.bytes.get(next) == Some(&b'\'') {
-                            *self.ambiguous = true;
+                            self.ambiguous.dq_param = true;
                             if self.single_quote_in_dq_param {
                                 self.pos = next;
                                 self.read_ansi_c_quoted(word);
@@ -6600,6 +6494,7 @@ impl<'a> Lexer<'a> {
                     next_depth,
                     true,
                     self.single_quote_in_dq_param,
+                    self.join_subscripts,
                     self.truncated,
                     self.ambiguous,
                     self.budget,
@@ -6623,6 +6518,7 @@ impl<'a> Lexer<'a> {
                     next_depth,
                     false,
                     self.single_quote_in_dq_param,
+                    self.join_subscripts,
                     self.truncated,
                     self.ambiguous,
                     self.budget,
@@ -6641,6 +6537,7 @@ impl<'a> Lexer<'a> {
                     next_depth,
                     true,
                     self.single_quote_in_dq_param,
+                    self.join_subscripts,
                     self.truncated,
                     self.ambiguous,
                     self.budget,
@@ -6877,6 +6774,7 @@ fn is_valid_func_name(word: &str) -> bool {
 struct CmdPosCursor {
     idx: usize,
     in_time_opts: bool,
+    in_func_names: bool,
     dead: bool,
 }
 
@@ -6884,6 +6782,7 @@ impl CmdPosCursor {
     const DEFAULT: Self = Self {
         idx: 0,
         in_time_opts: false,
+        in_func_names: false,
         dead: false,
     };
 
@@ -6909,6 +6808,19 @@ impl CmdPosCursor {
         }
     }
 
+    #[inline]
+    fn advance_func_names(&mut self, words: &[String], words_quoted: &[bool]) {
+        while self.idx < words.len() {
+            let quoted = words_quoted.get(self.idx).copied().unwrap_or(false);
+            if is_valid_func_name_word(&words[self.idx], quoted) {
+                self.idx += 1;
+            } else {
+                self.in_func_names = false;
+                break;
+            }
+        }
+    }
+
     fn is_at_cmd_pos(
         &mut self,
         words: &[String],
@@ -6921,6 +6833,9 @@ impl CmdPosCursor {
         let is_unquoted = |idx: usize| !words_quoted.get(idx).copied().unwrap_or(false);
         if self.in_time_opts {
             self.advance_time_opts(words, words_quoted);
+        }
+        if self.in_func_names {
+            self.advance_func_names(words, words_quoted);
         }
         while self.idx < words.len() {
             if !is_unquoted(self.idx) {
@@ -6951,7 +6866,15 @@ impl CmdPosCursor {
                 }
                 "function" => {
                     if self.idx + 1 < words.len() {
-                        self.idx += 2;
+                        if is_valid_func_name_word(&words[self.idx + 1], !is_unquoted(self.idx + 1))
+                        {
+                            self.idx += 2;
+                            self.in_func_names = true;
+                            self.advance_func_names(words, words_quoted);
+                        } else {
+                            self.dead = true;
+                            return false;
+                        }
                     } else {
                         return false;
                     }
@@ -6994,6 +6917,9 @@ impl CmdPosCursor {
         if self.in_time_opts {
             self.advance_time_opts(words, words_quoted);
         }
+        if self.in_func_names {
+            self.advance_func_names(words, words_quoted);
+        }
         while self.idx < words.len() {
             if !is_unquoted(self.idx) {
                 self.dead = true;
@@ -7023,7 +6949,15 @@ impl CmdPosCursor {
                 }
                 "function" => {
                     if self.idx + 1 < words.len() {
-                        self.idx += 2;
+                        if is_valid_func_name_word(&words[self.idx + 1], !is_unquoted(self.idx + 1))
+                        {
+                            self.idx += 2;
+                            self.in_func_names = true;
+                            self.advance_func_names(words, words_quoted);
+                        } else {
+                            self.dead = true;
+                            return false;
+                        }
                     } else {
                         return false;
                     }
@@ -7062,12 +6996,19 @@ impl CmdPosCursor {
 }
 
 fn has_function_header_tail(words: &[String], words_quoted: &[bool]) -> bool {
-    let len = words.len();
-    len >= 2
-        && words[len - 2] == "function"
-        && !words_quoted.get(len - 2).copied().unwrap_or(false)
-        && !words_quoted.get(len - 1).copied().unwrap_or(false)
-        && is_valid_func_name(&words[len - 1])
+    let mut name_start = words.len();
+    while name_start > 0
+        && is_valid_func_name_word(
+            &words[name_start - 1],
+            words_quoted.get(name_start - 1).copied().unwrap_or(false),
+        )
+    {
+        name_start -= 1;
+    }
+    name_start < words.len()
+        && name_start > 0
+        && words[name_start - 1] == "function"
+        && !words_quoted.get(name_start - 1).copied().unwrap_or(false)
 }
 
 fn has_coproc_header_tail(words: &[String], words_quoted: &[bool]) -> bool {
@@ -7087,15 +7028,22 @@ fn is_after_function_header(
     words_quoted: &[bool],
     redirects: &[Redirect],
 ) -> bool {
-    let len = words.len();
-    len >= 2
-        && words[len - 2] == "function"
-        && !words_quoted.get(len - 2).copied().unwrap_or(false)
-        && !words_quoted.get(len - 1).copied().unwrap_or(false)
-        && is_valid_func_name(&words[len - 1])
+    let mut name_start = words.len();
+    while name_start > 0
+        && is_valid_func_name_word(
+            &words[name_start - 1],
+            words_quoted.get(name_start - 1).copied().unwrap_or(false),
+        )
+    {
+        name_start -= 1;
+    }
+    name_start < words.len()
+        && name_start > 0
+        && words[name_start - 1] == "function"
+        && !words_quoted.get(name_start - 1).copied().unwrap_or(false)
         && is_at_cmd_pos_for_group(
-            &words[..len - 2],
-            &words_quoted[..len - 2],
+            &words[..name_start - 1],
+            &words_quoted[..name_start - 1],
             redirects,
             false,
         )
@@ -7158,11 +7106,17 @@ fn is_syntax_only_cmd(words: &[String], words_quoted: &[bool]) -> bool {
                 }
             }
             "function" => {
-                if i + 1 < words.len() {
-                    i += 2;
-                } else {
+                let mut j = i + 1;
+                while j < words.len() && is_valid_func_name_word(&words[j], !is_unquoted(j)) {
+                    j += 1;
+                }
+                if j == words.len() {
                     return true;
                 }
+                if j == i + 1 {
+                    return false;
+                }
+                i = j;
             }
             "coproc" => {
                 i += 1;
@@ -7246,7 +7200,7 @@ fn parent_shell_builtin(
             .unwrap_or(AssignKind::None)
         {
             AssignKind::Plain => i += 1,
-            AssignKind::Subscript => {
+            AssignKind::Subscript { .. } => {
                 certain = false;
                 i += 1;
             }
@@ -7333,11 +7287,14 @@ fn is_at_cmd_pos(words: &[String], words_quoted: &[bool], redirects: &[Redirect]
                 }
             }
             "function" => {
-                if i + 1 < words.len() {
-                    i += 2;
-                } else {
+                let mut j = i + 1;
+                while j < words.len() && is_valid_func_name_word(&words[j], !is_unquoted(j)) {
+                    j += 1;
+                }
+                if j == i + 1 {
                     return false;
                 }
+                i = j;
             }
             "coproc" => {
                 i += 1;
@@ -7398,11 +7355,14 @@ fn is_at_cmd_pos_for_group(
                 }
             }
             "function" => {
-                if i + 1 < words.len() {
-                    i += 2;
-                } else {
+                let mut j = i + 1;
+                while j < words.len() && is_valid_func_name_word(&words[j], !is_unquoted(j)) {
+                    j += 1;
+                }
+                if j == i + 1 {
                     return false;
                 }
+                i = j;
             }
             "coproc" => {
                 i += 1;
@@ -8027,7 +7987,7 @@ pub(crate) mod tests {
         // Presupuesto compartido entre ambas lecturas: el costo total de la lectura 1 + lectura 2
         // se descuenta del mismo `budget`.
         let mut truncated = false;
-        let mut ambiguous = false;
+        let mut ambiguous = AmbigFlags::default();
         let sample = "echo \"${x#'\"'}\" \\'; true";
         let mut tight_budget = sample.len() + 10; // alcanza para 1 lectura, no para 2.
         let mut cmds = Vec::new();
@@ -8038,6 +7998,7 @@ pub(crate) mod tests {
                 0,
                 true,
                 false,
+                false,
                 &mut truncated,
                 &mut ambiguous,
                 &mut tight_budget,
@@ -8046,13 +8007,14 @@ pub(crate) mod tests {
             );
             lex.parse_scope(false, &mut cmds);
         }
-        assert!(ambiguous && !truncated);
+        assert!(ambiguous.any() && !truncated);
         {
             let mut lex2 = Lexer::new(
                 sample,
                 0,
                 true,
                 true,
+                false,
                 &mut truncated,
                 &mut ambiguous,
                 &mut tight_budget,

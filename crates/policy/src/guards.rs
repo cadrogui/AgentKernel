@@ -781,6 +781,7 @@ fn nested_cli_parsed_with_redirects(
                 stage: None,
                 deferred_scope: None,
                 parent_builtin: None,
+                words_assign_kind: Vec::new(),
             });
         } else {
             for cmd in &mut parsed.commands {

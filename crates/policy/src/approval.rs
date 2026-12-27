@@ -24,7 +24,12 @@ fn destruction_targets(command: &str, mode: shell::LexMode) -> Option<Vec<String
         rf_ctx.with_dir_state(level_dir_state, |rf_ctx| {
             let mut targets = Vec::new();
             for cmd in &parsed.commands {
-                let c = rules::classify_command_ctx(&cmd.words, &cmd.redirects, ctx);
+                let c = rules::classify_command_ctx_with_assigns(
+                    &cmd.words,
+                    &cmd.words_assign_kind,
+                    &cmd.redirects,
+                    ctx,
+                );
                 if c.reason == RiskReason::DataDestruction {
                     targets
                         .push(resource_of_command(&c.subject).unwrap_or_else(|| c.subject.clone()));

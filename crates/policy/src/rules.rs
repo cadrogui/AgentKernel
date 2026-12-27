@@ -287,76 +287,23 @@ fn parse_env_assignment(word: &str) -> Option<(&str, &str)> {
 }
 
 /// Extrae `(nombre, valor)` de una asignación con subíndice en prefijo directo del shell
-/// (`IDENT[…][+]=…`) con `is_shell_ident(IDENT)` y un cierre `]=` o `]+=` tras `IDENT[`
-/// (RH-16 r12/r13 B4.2). Salta `${…}` y `$(…)` para no confundir `[`/`]` internos
-/// (`A[${1#[}0]=1`, `A[${1#]}0]=1`), admite `[` citados que quedaron desencapsulados
-/// (`A["$i"'[']=1`), y rechaza cierres prematuros sin `=`/`+=` como el glob `s[h]$X]=1`.
+/// (`IDENT[…][+]=…`) en `LexMode::Legacy` o cuando no se dispone de `SimpleCommand::words_assign_kind`
+/// (RH-16 r12/r14 B4.2). En `LexMode::New` con `words_assign_kind` poblado, `strip_wrappers_scan`
+/// confía directamente en `AssignKind::Subscript` sin re-parsear la palabra desencapsulada.
 fn parse_shell_subscript_assignment(word: &str) -> Option<(&str, &str)> {
     let bracket = word.find('[')?;
     let ident = &word[..bracket];
     if !shell::is_shell_ident(ident) {
         return None;
     }
-    let bytes = word.as_bytes();
-    let mut i = bracket + 1;
-    let mut depth = 1u32;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'$' if bytes.get(i + 1) == Some(&b'{') => {
-                i += 2;
-                let mut brace_depth = 1u32;
-                while i < bytes.len() && brace_depth > 0 {
-                    match bytes[i] {
-                        b'\\' => i = (i + 2).min(bytes.len()),
-                        b'{' => {
-                            brace_depth = brace_depth.saturating_add(1);
-                            i += 1;
-                        }
-                        b'}' => {
-                            brace_depth -= 1;
-                            i += 1;
-                        }
-                        _ => i += 1,
-                    }
-                }
-            }
-            b'$' if bytes.get(i + 1) == Some(&b'(') => {
-                i += 2;
-                let mut paren_depth = 1u32;
-                while i < bytes.len() && paren_depth > 0 {
-                    match bytes[i] {
-                        b'\\' => i = (i + 2).min(bytes.len()),
-                        b'(' => {
-                            paren_depth = paren_depth.saturating_add(1);
-                            i += 1;
-                        }
-                        b')' => {
-                            paren_depth -= 1;
-                            i += 1;
-                        }
-                        _ => i += 1,
-                    }
-                }
-            }
-            b'[' => {
-                depth = depth.saturating_add(1);
-                i += 1;
-            }
-            b']' => {
-                if bytes.get(i + 1) == Some(&b'=') {
-                    return Some((&word[..=i], &word[i + 2..]));
-                }
-                if bytes.get(i + 1) == Some(&b'+') && bytes.get(i + 2) == Some(&b'=') {
-                    return Some((&word[..=i], &word[i + 3..]));
-                }
-                depth -= 1;
-                if depth == 0 {
-                    return None;
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
+    let rest = &word[bracket + 1..];
+    if let Some(pos) = rest.rfind("]=") {
+        let eq = bracket + 1 + pos + 1;
+        return Some((&word[..eq], &word[eq + 1..]));
+    }
+    if let Some(pos) = rest.rfind("]+=") {
+        let eq = bracket + 1 + pos + 2;
+        return Some((&word[..eq - 1], &word[eq + 1..]));
     }
     None
 }
@@ -1299,7 +1246,14 @@ fn dir_state_for_unwrapped(
             let inner_readings: Vec<_> = parsed
                 .commands
                 .iter()
-                .map(|cmd| strip_wrappers_readings(&cmd.words, true, mode))
+                .map(|cmd| {
+                    strip_wrappers_readings_with_assigns(
+                        &cmd.words,
+                        &cmd.words_assign_kind,
+                        true,
+                        mode,
+                    )
+                })
                 .collect();
             let mut inner_state = DirState::default();
             let mut hit_limit = false;
@@ -1348,7 +1302,8 @@ pub(crate) fn dir_state_for_commands(
     }
     let mut per_cmd = Vec::with_capacity(cmds.len());
     for (cmd, norm) in cmds.iter().zip(norms) {
-        let (lit_u, lit_alt) = strip_wrappers_readings(&cmd.words, true, mode);
+        let (lit_u, lit_alt) =
+            strip_wrappers_readings_with_assigns(&cmd.words, &cmd.words_assign_kind, true, mode);
         let mut expanded_u = Vec::new();
         for exp in &norm.expanded {
             let (norm_u, norm_alt) = strip_wrappers_readings(exp.as_slice(), true, mode);
@@ -4076,7 +4031,8 @@ fn collect_redirect_destruction_targets(
         return;
     }
     let mode = ctx.lex_mode();
-    let (lit_u, lit_alt) = strip_wrappers_readings(&cmd.words, true, mode);
+    let (lit_u, lit_alt) =
+        strip_wrappers_readings_with_assigns(&cmd.words, &cmd.words_assign_kind, true, mode);
     let mut nested_texts: Vec<String> = Vec::new();
     for unwrapped in std::iter::once(lit_u.words).chain(lit_alt.as_ref().map(|a| a.words)) {
         let Some(first) = unwrapped.first() else {
@@ -4175,7 +4131,8 @@ pub(crate) fn classify_parsed_ctx(
                     continue;
                 }
                 let any_expanded = !norm.expanded.is_empty();
-                let (mut lit_u, lit_alt) = strip_wrappers_readings(raw, true, mode);
+                let (mut lit_u, lit_alt) =
+                    strip_wrappers_readings_with_assigns(raw, &cmd.words_assign_kind, true, mode);
                 if any_expanded || heredoc_floor {
                     lit_u.has_floor = true;
                 }
@@ -4300,11 +4257,29 @@ pub(crate) fn classify_command_ctx(
     redirects: &[Redirect],
     ctx: &mut ClassifyCtx,
 ) -> C {
-    classify_command_ctx_with_floor(words, redirects, ctx).0
+    classify_command_ctx_with_floor_and_assigns(words, &[], redirects, ctx).0
+}
+
+pub(crate) fn classify_command_ctx_with_assigns(
+    words: &[String],
+    assign_kinds: &[shell::AssignKind],
+    redirects: &[Redirect],
+    ctx: &mut ClassifyCtx,
+) -> C {
+    classify_command_ctx_with_floor_and_assigns(words, assign_kinds, redirects, ctx).0
 }
 
 pub(crate) fn classify_command_ctx_with_floor(
     words: &[String],
+    redirects: &[Redirect],
+    ctx: &mut ClassifyCtx,
+) -> (C, bool) {
+    classify_command_ctx_with_floor_and_assigns(words, &[], redirects, ctx)
+}
+
+pub(crate) fn classify_command_ctx_with_floor_and_assigns(
+    words: &[String],
+    assign_kinds: &[shell::AssignKind],
     redirects: &[Redirect],
     ctx: &mut ClassifyCtx,
 ) -> (C, bool) {
@@ -4327,8 +4302,16 @@ pub(crate) fn classify_command_ctx_with_floor(
         };
         return (res, rfloor_is_r3);
     }
+    let has_assign_kinds = assign_kinds.len() == words.len()
+        && (assign_kinds
+            .iter()
+            .any(|k| matches!(k, shell::AssignKind::Subscript { .. }))
+            || words.iter().any(|w| w.contains('[')));
     // L-1048 + P4: `simple_cache` guarda `(C, has_r3_floor)` indexado por `(dir_state, words)`.
+    // Cuando hay metadatos léxicos de asignación (`words_assign_kind`), evitamos colisiones en
+    // caché entre palabras desencapsuladas iguales con distinta citación de `[`/`]`.
     if redirects.is_empty()
+        && !has_assign_kinds
         && let Some(cached) = ctx.get_simple(words)
     {
         return cached;
@@ -4344,7 +4327,8 @@ pub(crate) fn classify_command_ctx_with_floor(
             let norm = normalize_env_split_readings(words, true, mode);
             let any_expanded = !norm.expanded.is_empty();
             let mut readings: Vec<(&[String], Unwrapped<'_>)> = Vec::with_capacity(6);
-            let (mut lit_u, lit_alt) = strip_wrappers_readings(words, true, mode);
+            let (mut lit_u, lit_alt) =
+                strip_wrappers_readings_with_assigns(words, assign_kinds, true, mode);
             if any_expanded || heredoc_floor {
                 lit_u.has_floor = true;
             }
@@ -4422,7 +4406,11 @@ pub(crate) fn classify_command_ctx_with_floor(
         Some(rf) => result.max(rf.clone()),
         None => result,
     };
-    if redirects.is_empty() && !ctx.is_exhausted() && !ctx.is_redirect_scan_exhausted() {
+    if redirects.is_empty()
+        && !has_assign_kinds
+        && !ctx.is_exhausted()
+        && !ctx.is_redirect_scan_exhausted()
+    {
         ctx.put_simple(words, &result, has_r3_floor);
     }
     (result, has_r3_floor)
@@ -5567,7 +5555,14 @@ fn normalize_env_split_one(
     let mut expanded = false;
     let mut saw_abbr = false;
     for _ in 0..MAX_ENV_SPLIT_PASSES {
-        let detail = strip_wrappers_scan(&current, unwrap_command_lookup, true, abbr_valued, mode);
+        let detail = strip_wrappers_scan(
+            &current,
+            &[],
+            unwrap_command_lookup,
+            true,
+            abbr_valued,
+            mode,
+        );
         saw_abbr |= detail.saw_abbr_valued;
         let prefix_len = current.len().saturating_sub(detail.words.len());
         let (rewritten, env_abbr) = expand_leading_env_split(detail.words, abbr_valued);
@@ -5588,7 +5583,14 @@ fn normalize_env_split_one(
         current = Cow::Owned(next);
         expanded = true;
     }
-    let detail = strip_wrappers_scan(&current, unwrap_command_lookup, true, abbr_valued, mode);
+    let detail = strip_wrappers_scan(
+        &current,
+        &[],
+        unwrap_command_lookup,
+        true,
+        abbr_valued,
+        mode,
+    );
     saw_abbr |= detail.saw_abbr_valued;
     let exhausted = detail
         .words
@@ -5639,8 +5641,12 @@ pub(crate) fn normalize_env_split_readings(
     }
 }
 
-pub(crate) fn strip_wrappers_detail(words: &[String], mode: LexMode) -> Unwrapped<'_> {
-    strip_wrappers_scan(words, false, false, false, mode)
+pub(crate) fn strip_wrappers_detail_with_assigns<'a>(
+    words: &'a [String],
+    assign_kinds: &[shell::AssignKind],
+    mode: LexMode,
+) -> Unwrapped<'a> {
+    strip_wrappers_scan(words, assign_kinds, false, false, false, mode)
 }
 
 /// Devuelve una lectura de `words` (sin abreviaturas de opciones largas) o dos lecturas (sin y
@@ -5651,10 +5657,33 @@ fn strip_wrappers_readings(
     unwrap_command_lookup: bool,
     mode: LexMode,
 ) -> (Unwrapped<'_>, Option<Unwrapped<'_>>) {
-    let base = strip_wrappers_scan(words, unwrap_command_lookup, false, false, mode);
-    let alt = base
-        .saw_abbr_valued
-        .then(|| strip_wrappers_scan(words, unwrap_command_lookup, false, true, mode));
+    strip_wrappers_readings_with_assigns(words, &[], unwrap_command_lookup, mode)
+}
+
+fn strip_wrappers_readings_with_assigns<'a>(
+    words: &'a [String],
+    assign_kinds: &[shell::AssignKind],
+    unwrap_command_lookup: bool,
+    mode: LexMode,
+) -> (Unwrapped<'a>, Option<Unwrapped<'a>>) {
+    let base = strip_wrappers_scan(
+        words,
+        assign_kinds,
+        unwrap_command_lookup,
+        false,
+        false,
+        mode,
+    );
+    let alt = base.saw_abbr_valued.then(|| {
+        strip_wrappers_scan(
+            words,
+            assign_kinds,
+            unwrap_command_lookup,
+            false,
+            true,
+            mode,
+        )
+    });
     (base, alt)
 }
 
@@ -5662,7 +5691,15 @@ pub(crate) fn strip_wrappers_detail_readings(
     words: &[String],
     mode: LexMode,
 ) -> (Unwrapped<'_>, Option<Unwrapped<'_>>) {
-    strip_wrappers_readings(words, false, mode)
+    strip_wrappers_readings_with_assigns(words, &[], false, mode)
+}
+
+pub(crate) fn strip_wrappers_detail_readings_with_assigns<'a>(
+    words: &'a [String],
+    assign_kinds: &[shell::AssignKind],
+    mode: LexMode,
+) -> (Unwrapped<'a>, Option<Unwrapped<'a>>) {
+    strip_wrappers_readings_with_assigns(words, assign_kinds, false, mode)
 }
 
 fn sudo_flag_spawns_shell(flag: &str) -> bool {
@@ -5685,13 +5722,14 @@ fn sudo_flag_spawns_shell(flag: &str) -> bool {
     false
 }
 
-fn strip_wrappers_scan(
-    words: &[String],
+fn strip_wrappers_scan<'a>(
+    words: &'a [String],
+    assign_kinds: &[shell::AssignKind],
     unwrap_command_lookup: bool,
     stop_before_env_split: bool,
     abbr_valued: bool,
     mode: LexMode,
-) -> Unwrapped<'_> {
+) -> Unwrapped<'a> {
     let mut i = 0;
     let mut has_floor = false;
     let mut stripped_wrapper = false;
@@ -5741,11 +5779,23 @@ fn strip_wrappers_scan(
         }
         let base = w.rsplit('/').next().unwrap_or(w);
         let has_path = w.contains('/');
-        let assign = parse_env_assignment(w).or_else(|| {
-            (!stripped_wrapper)
-                .then(|| parse_shell_subscript_assignment(w))
-                .flatten()
-        });
+        let has_lex_assigns = mode == LexMode::New && assign_kinds.len() == words.len();
+        let assign = if !stripped_wrapper && has_lex_assigns {
+            match assign_kinds[i] {
+                shell::AssignKind::Subscript { eq_pos } if eq_pos < w.len() => {
+                    let raw_name = &w[..eq_pos];
+                    let name = raw_name.strip_suffix('+').unwrap_or(raw_name);
+                    Some((name, &w[eq_pos + 1..]))
+                }
+                _ => parse_env_assignment(w),
+            }
+        } else {
+            parse_env_assignment(w).or_else(|| {
+                (!stripped_wrapper)
+                    .then(|| parse_shell_subscript_assignment(w))
+                    .flatten()
+            })
+        };
         if let Some(pair) = assign {
             env_assigns.push(pair);
             i += 1;
@@ -6662,6 +6712,7 @@ fn nested_with_redirects(
                 stage: None,
                 deferred_scope: None,
                 parent_builtin: None,
+                words_assign_kind: Vec::new(),
             });
         } else {
             for cmd in &mut parsed.commands {
@@ -8516,5 +8567,52 @@ mod tests {
         // `env ${CMD=pkill}` sigue sin aceptarse como asignación de entorno.
         assert!(parse_env_assignment("${CMD=pkill}").is_none());
         assert!(parse_shell_subscript_assignment("${CMD=pkill}").is_none());
+    }
+
+    #[test]
+    fn rh16_r14_b4_subscript_fail_closed_and_assign_kind_propagation() {
+        let r14_cmds = [
+            "A[0 + $(# '\ncase x in x) # '\necho 1;; esac)$ZERO]=1 kubectl delete ns prod",
+            r#"A[0 + "${1:+'}"1$ZERO]=1 kubectl delete ns prod"#,
+            "A[0 + \"$(cat <<EOF >/dev/null\n'\nEOF\n)\"1$ZERO]=1 kubectl delete ns prod",
+            r#"A[0 + $(case x in x) echo ] >/dev/null;; esac)$ZERO]=1 kubectl delete ns prod"#,
+            r#"A[']'$i]=1 kubectl delete ns prod"#,
+            r#"A["${1:+'}]'}"1$ZERO]=1 kubectl delete ns prod"#,
+            r#"A["${1:+"}]x"}"1$ZERO]=1 kubectl delete ns prod"#,
+            r#"A["$(true ");]")"1$ZERO]=1 kubectl delete ns prod"#,
+            r#"A["`true ]`"1$ZERO]=1 kubectl delete ns prod"#,
+        ];
+        for cmd in r14_cmds {
+            let parsed = crate::shell::parse_with_mode(cmd, LexMode::New);
+            let mut ctx = ClassifyCtx::new(cmd.len());
+            let c = classify_parsed_ctx(&parsed.commands, cmd, &mut ctx);
+            assert_eq!(c.class, R3, "r14 debe ser R3 en LexMode::New: {cmd}");
+        }
+        // En `LexMode::Legacy`, `parse_shell_subscript_assignment` tampoco baja respecto a `main`
+        // en subíndices que el lexer heredado mantiene en una sola palabra.
+        for cmd in [
+            r#"A[']'$i]=1 kubectl delete ns prod"#,
+            r#"A["${1:+'}]'}"1$ZERO]=1 kubectl delete ns prod"#,
+            r#"A["${1:+"}]x"}"1$ZERO]=1 kubectl delete ns prod"#,
+            r#"A["`true ]`"1$ZERO]=1 kubectl delete ns prod"#,
+        ] {
+            let parsed = crate::shell::parse_with_mode(cmd, LexMode::Legacy);
+            let mut ctx = ClassifyCtx::new_with_mode(cmd.len(), LexMode::Legacy);
+            let c = classify_parsed_ctx(&parsed.commands, cmd, &mut ctx);
+            assert_eq!(c.class, R3, "r14 debe ser R3 en LexMode::Legacy: {cmd}");
+        }
+        // El glob `s[h]$X]=1` mantiene `AssignKind::None` en `LexMode::New` y no se quita como
+        // asignación prefija.
+        let glob_parsed = crate::shell::parse_with_mode(r#"s[h]$X]=1 echo ok"#, LexMode::New);
+        assert_eq!(
+            glob_parsed.commands[0].words_assign_kind[0],
+            crate::shell::AssignKind::None
+        );
+        let (u, _) = strip_wrappers_detail_readings_with_assigns(
+            &glob_parsed.commands[0].words,
+            &glob_parsed.commands[0].words_assign_kind,
+            LexMode::New,
+        );
+        assert_eq!(u.words[0], "s[h]$X]=1");
     }
 }
