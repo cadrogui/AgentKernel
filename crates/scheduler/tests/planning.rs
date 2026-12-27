@@ -853,3 +853,190 @@ async fn apply_plan_rejects_empty_or_disallowed_target_roles(pool: PgPool) {
         0
     );
 }
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn apply_plan_rejects_planner_role_even_if_in_allowed_roles(pool: PgPool) {
+    let h = Harness::new(pool, PlanningLimits::new(3600, 5, 5).unwrap()).await;
+    let _objective = h.objective(5.0, 30).await;
+    h.pump().await;
+
+    h.scheduler.schedule_actionable().await.unwrap();
+    let lease = h
+        .scheduler
+        .checkout_for_roles(&WorkerId::new("w"), &[PLANNER.to_owned()])
+        .await
+        .unwrap()
+        .expect("hay una planificación en cola");
+    h.scheduler.start_run(&lease).await.unwrap();
+    h.scheduler
+        .finish(&lease, JobOutcome::Completed)
+        .await
+        .unwrap();
+
+    let mut planner_issue = issue("Auto-plan", vec![]);
+    planner_issue.role = PLANNER.to_owned();
+    let valid = plan(vec![planner_issue]);
+    let recorded = h
+        .scheduler
+        .record_planning(
+            lease.run_id,
+            lease.issue_id,
+            PlanVerdict {
+                passed: true,
+                verdict: json!({"passed": true, "checks": []}),
+                plan: Some(&valid),
+                // Incluso si el llamador incluyera al planner en allowed_roles, apply_plan falla cerrado.
+                allowed_roles: &[PLANNER.to_owned(), DEV.to_owned()],
+                max_issues: h.limits.max_issues,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(recorded.state, IssueState::Queued);
+    assert!(recorded.created.is_empty());
+    assert!(recorded.reused.is_empty());
+    let verdict: Value = sqlx::query_scalar(
+        "SELECT verdict FROM verifications ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .fetch_one(&h.owner)
+    .await
+    .unwrap();
+    assert_eq!(verdict["passed"], false, "{verdict}");
+    assert!(
+        verdict.to_string().contains("no puede ser del rol planner"),
+        "{verdict}"
+    );
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn apply_plan_rejects_reused_issue_with_mismatched_role_or_objective(pool: PgPool) {
+    let h = Harness::new(pool, PlanningLimits::new(3600, 5, 5).unwrap()).await;
+    let objective = h.objective(5.0, 30).await;
+    h.pump().await;
+    // Segundo objetivo creado después de `pump`: solo `objective` tiene planificación en cola.
+    let other_objective = h.objective(5.0, 30).await;
+
+    let step_role_mismatch = issue("Reusar con otro rol", vec![]);
+    let step_obj_mismatch = issue("Reusar de otro objetivo", vec![]);
+
+    // Creamos manualmente un issue activo con la misma huella del objetivo pero rol distinto (`sre`).
+    ak_store::issues::create(
+        &mut h.app.acquire().await.unwrap(),
+        &ak_store::issues::NewIssue {
+            tenant_id: TenantId::INTERNAL,
+            objective_id: Some(objective),
+            title: step_role_mismatch.title.clone(),
+            body: String::new(),
+            priority: 0,
+            risk_class: RiskClass::R1,
+            fingerprint: Some(format!("plan:{objective}:{}", step_role_mismatch.slug())),
+            role: "sre".into(),
+            correlation_id: ak_domain::CorrelationId::from_uuid(Uuid::new_v4()),
+            created_from_event: None,
+            max_attempts: 1,
+            max_pending_reentries: 1,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Creamos manualmente un issue activo con la huella del objetivo 1 pero `objective_id` del objetivo 2.
+    ak_store::issues::create(
+        &mut h.app.acquire().await.unwrap(),
+        &ak_store::issues::NewIssue {
+            tenant_id: TenantId::INTERNAL,
+            objective_id: Some(other_objective),
+            title: step_obj_mismatch.title.clone(),
+            body: String::new(),
+            priority: 0,
+            risk_class: RiskClass::R1,
+            fingerprint: Some(format!("plan:{objective}:{}", step_obj_mismatch.slug())),
+            role: DEV.into(),
+            correlation_id: ak_domain::CorrelationId::from_uuid(Uuid::new_v4()),
+            created_from_event: None,
+            max_attempts: 1,
+            max_pending_reentries: 1,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Obtenemos la planificación del primer objetivo (`objective`).
+    let plan_issue_id: Uuid =
+        sqlx::query_scalar("SELECT issue_id FROM objective_plans WHERE objective_id = $1")
+            .bind(objective)
+            .fetch_one(&h.owner)
+            .await
+            .unwrap();
+
+    // Intento 1: issue reutilizado con rol distinto (`sre` vs `coder`).
+    let recorded1 = h.run_planner(&plan(vec![step_role_mismatch])).await;
+    assert_eq!(recorded1.state, IssueState::Queued);
+    assert!(recorded1.created.is_empty());
+    assert!(recorded1.reused.is_empty());
+    let verdict1: Value = sqlx::query_scalar(
+        "SELECT verdict FROM verifications WHERE issue_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(plan_issue_id)
+    .fetch_one(&h.owner)
+    .await
+    .unwrap();
+    assert!(
+        verdict1.to_string().contains("tiene rol") && verdict1.to_string().contains("el plan pide"),
+        "{verdict1}"
+    );
+
+    // Intento 2: issue reutilizado perteneciente a otro objetivo.
+    let recorded2 = h.run_planner(&plan(vec![step_obj_mismatch])).await;
+    assert_eq!(recorded2.state, IssueState::Failed);
+    assert!(recorded2.created.is_empty());
+    assert!(recorded2.reused.is_empty());
+    let verdict2: Value = sqlx::query_scalar(
+        "SELECT verdict FROM verifications WHERE issue_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(plan_issue_id)
+    .fetch_one(&h.owner)
+    .await
+    .unwrap();
+    assert!(
+        verdict2.to_string().contains("pertenece a otro objetivo"),
+        "{verdict2}"
+    );
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn apply_plan_rejects_invalid_dependency_indices_without_panicking(pool: PgPool) {
+    let h = Harness::new(pool, PlanningLimits::new(3600, 5, 5).unwrap()).await;
+    let _objective = h.objective(5.0, 30).await;
+    h.pump().await;
+
+    // Intento 1: dependencia hacia adelante (`0 -> [1]`) y auto-dependencia (`1 -> [1]`).
+    let recorded1 = h
+        .run_planner(&plan(vec![
+            issue("Paso A", vec![1]),
+            issue("Paso B", vec![1]),
+        ]))
+        .await;
+    assert_eq!(recorded1.state, IssueState::Queued);
+    assert!(recorded1.created.is_empty());
+    let verdict1: Value = sqlx::query_scalar(
+        "SELECT verdict FROM verifications ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .fetch_one(&h.owner)
+    .await
+    .unwrap();
+    assert!(
+        verdict1.to_string().contains("dependencia inválida"),
+        "{verdict1}"
+    );
+
+    // Intento 2: índice fuera de rango (`0 -> [99]`).
+    let recorded2 = h.run_planner(&plan(vec![issue("Paso C", vec![99])])).await;
+    assert_eq!(recorded2.state, IssueState::Failed);
+    assert!(recorded2.created.is_empty());
+    assert_eq!(
+        h.scalar("SELECT count(*) FROM issues WHERE role = 'coder'")
+            .await,
+        0
+    );
+}

@@ -980,6 +980,16 @@
               }
             }
           },
+          "409": {
+            "description": "El objetivo alcanzó su cupo de issues activos",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "422": {
             "description": "",
             "content": {

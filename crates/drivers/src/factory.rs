@@ -418,11 +418,11 @@ impl ProfileFactory {
                 ),
             });
         }
+        let self_name = file.name.trim();
         let mut target_roles = Vec::with_capacity(file.planning.target_roles.len());
         let mut seen_targets = std::collections::BTreeSet::new();
         for raw in &file.planning.target_roles {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
+            if raw.trim().is_empty() {
                 return Err(FactoryError::Parse {
                     origin: origin.to_owned(),
                     message: format!(
@@ -431,7 +431,17 @@ impl ProfileFactory {
                     ),
                 });
             }
-            if trimmed == file.name {
+            if !crate::port::is_valid_role_slug(raw) {
+                return Err(FactoryError::Parse {
+                    origin: origin.to_owned(),
+                    message: format!(
+                        "el rol {:?} declara el rol inválido {raw:?} en [planning].target_roles \
+                         (debe cumplir ^[a-z0-9][a-z0-9_-]{{0,62}}$)",
+                        file.name
+                    ),
+                });
+            }
+            if raw == self_name {
                 return Err(FactoryError::Parse {
                     origin: origin.to_owned(),
                     message: format!(
@@ -440,16 +450,16 @@ impl ProfileFactory {
                     ),
                 });
             }
-            if !seen_targets.insert(trimmed.to_owned()) {
+            if !seen_targets.insert(raw.clone()) {
                 return Err(FactoryError::Parse {
                     origin: origin.to_owned(),
                     message: format!(
-                        "el rol {:?} repite {trimmed:?} en [planning].target_roles",
+                        "el rol {:?} repite {raw:?} en [planning].target_roles",
                         file.name
                     ),
                 });
             }
-            target_roles.push(trimmed.to_owned());
+            target_roles.push(raw.clone());
         }
         let planning = RolePlanning { target_roles };
         let profiles = file
@@ -686,10 +696,20 @@ mod tests {
             .unwrap();
         assert!(default.planning.target_roles.is_empty());
 
+        let long_slug = format!("[planning]\ntarget_roles = [\"{}\"]", "a".repeat(64));
         for bad in [
             "[planning]\ntarget_roles = [\"planner\"]",
             "[planning]\ntarget_roles = [\"dev\", \"dev\"]",
             "[planning]\ntarget_roles = [\"  \"]",
+            "[planning]\ntarget_roles = [\"dev sre\"]",
+            "[planning]\ntarget_roles = [\"dev,sre\"]",
+            "[planning]\ntarget_roles = [\"dev\\nsre\"]",
+            "[planning]\ntarget_roles = [\"dev\\u0007\"]",
+            "[planning]\ntarget_roles = [\" dev \"]",
+            "[planning]\ntarget_roles = [\"Dev\"]",
+            "[planning]\ntarget_roles = [\"-dev\"]",
+            "[planning]\ntarget_roles = [\"_dev\"]",
+            long_slug.as_str(),
             "[planning]\nunknown_key = true",
         ] {
             assert!(
@@ -699,5 +719,17 @@ mod tests {
                 "debe rechazar: {bad}"
             );
         }
+
+        // Compara contra `file.name.trim()`: aunque el nombre tenga espacios alrededor,
+        // auto-referenciarse en `target_roles` se rechaza.
+        let padded_name = role_toml("[planning]\ntarget_roles = [\"planner\"]").replacen(
+            "name = \"planner\"",
+            "name = \" planner \"",
+            1,
+        );
+        assert!(
+            factory.load_role_str(&padded_name, "planner.toml").is_err(),
+            "debe rechazar auto-referencia cuando file.name tiene espacios"
+        );
     }
 }

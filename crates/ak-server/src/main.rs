@@ -154,8 +154,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
     // Hooks salientes: un secreto ambiguo o un valor inválido impide arrancar.
     let hooks = HooksConfig::from_env()?;
     // Planificación por objetivo (E8-S4, ADR-0054): opcional; un tope inválido impide arrancar.
-    let planning = ak_scheduler::PlanningConfig::from_lookup(|name| std::env::var(name).ok())
-        .map_err(|(name, value)| format!("valor inválido en {name}: {value:?}"))?;
+    // `AK_PLANNING_MAX_ISSUES` se valida y aplica en `POST /v1/issues` aunque `AK_PLANNING_ROLE`
+    // no esté definida (RH-22).
+    let (planning, objective_max_issues) =
+        planning_config_from_lookup(|name| std::env::var(name).ok())?;
+    let objective_max_issues = Some(objective_max_issues);
     tracing::info!(config = %hooks.summary(), "hooks salientes configurados");
     let reconcile = reconcile_config_from_env()?;
     let liveness = liveness_config_from_env()?;
@@ -178,7 +181,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
     };
     let metrics = ak_telemetry::Metrics::new()?;
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let objective_max_issues = planning.as_ref().map(|p| p.limits.max_issues);
     let mut bus_tasks = spawn_bus(
         &pool, routing, hooks, planning, reconcile, &metrics, &stopped,
     );
@@ -296,6 +298,18 @@ fn positive_secs(name: &str, default: Duration) -> Result<Duration, Box<dyn Erro
             .ok_or_else(|| format!("valor inválido en {name}: {value:?}").into()),
         _ => Ok(default),
     }
+}
+
+/// Lee la configuración de planificación y el cupo `AK_PLANNING_MAX_ISSUES` (`1..=25`), validando
+/// el cupo incluso cuando `AK_PLANNING_ROLE` no está definida (RH-22).
+fn planning_config_from_lookup(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<(Option<ak_scheduler::PlanningConfig>, u32), String> {
+    let max_issues = ak_scheduler::PlanningConfig::max_issues_from_lookup(&get)
+        .map_err(|(name, value)| format!("valor inválido en {name}: {value:?}"))?;
+    let planning = ak_scheduler::PlanningConfig::from_lookup(get)
+        .map_err(|(name, value)| format!("valor inválido en {name}: {value:?}"))?;
+    Ok((planning, max_issues))
 }
 
 fn liveness_config_from_env() -> Result<LivenessConfig, Box<dyn Error>> {
@@ -777,5 +791,44 @@ mod tests {
 
         let sha = super::policies_git_sha(&repo_dir);
         assert_eq!(sha, expected_sha);
+    }
+
+    #[test]
+    fn planning_max_issues_is_validated_without_planning_role() {
+        let lookup = |pairs: &[(&str, &str)]| {
+            let owned: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            move |name: &str| {
+                owned
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.clone())
+            }
+        };
+
+        // Sin AK_PLANNING_ROLE ni AK_PLANNING_MAX_ISSUES: planificación apagada, cupo default 10.
+        let (planning, max_issues) = planning_config_from_lookup(lookup(&[])).unwrap();
+        assert!(planning.is_none());
+        assert_eq!(max_issues, 10);
+
+        // Con AK_PLANNING_MAX_ISSUES válido y sin AK_PLANNING_ROLE: aplica el cupo configurado.
+        for (raw, expected) in [("1", 1), ("3", 3), ("25", 25)] {
+            let (planning, max_issues) =
+                planning_config_from_lookup(lookup(&[("AK_PLANNING_MAX_ISSUES", raw)])).unwrap();
+            assert!(planning.is_none());
+            assert_eq!(max_issues, expected);
+        }
+
+        // Con AK_PLANNING_MAX_ISSUES inválido y sin AK_PLANNING_ROLE: falla cerrado.
+        for bad in ["0", "-1", "abc", "26", "99999999999999999999"] {
+            let err = planning_config_from_lookup(lookup(&[("AK_PLANNING_MAX_ISSUES", bad)]))
+                .unwrap_err();
+            assert!(
+                err.contains("AK_PLANNING_MAX_ISSUES"),
+                "error inesperado para {bad:?}: {err}"
+            );
+        }
     }
 }

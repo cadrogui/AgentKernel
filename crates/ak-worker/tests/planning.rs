@@ -428,3 +428,24 @@ async fn plan_assigning_role_outside_target_roles_is_rejected(pool: PgPool) {
             .unwrap();
     assert_eq!(created, Some(1));
 }
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn planner_missing_from_roles_fails_closed_at_startup(pool: PgPool) {
+    let (mut s, _plans) = planning_setup();
+    s.config.planning = Some(PlanningConfig {
+        role: "planner_inexistente".into(),
+        limits: PlanningLimits::new(3600, 5, 3).unwrap(),
+    });
+    let err = ak_worker::Worker::new(
+        s.config.clone(),
+        common::app_pool(&pool).await,
+        ak_scheduler::Metrics::new().unwrap(),
+    )
+    .await
+    .err()
+    .expect("un AK_PLANNING_ROLE que no existe en roles debe fallar cerrado al arrancar");
+    assert!(
+        err.to_string().contains("planner_inexistente"),
+        "error inesperado: {err}"
+    );
+}

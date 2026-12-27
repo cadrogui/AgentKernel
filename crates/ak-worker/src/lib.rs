@@ -697,11 +697,19 @@ impl Worker {
                 message: "no hay ningún rol (*.toml)".to_owned(),
             });
         }
-        // RH-22 (H22): un rol planner activo debe declarar `[planning].target_roles` no vacío
-        // con al menos un rol destino cargado; falla cerrado si falta o está vacío.
-        if let Some(planning) = &config.planning
-            && let Some(planner) = roles.get(&planning.role)
-        {
+        // RH-22 (H22): si la planificación está activada, el rol planner debe existir en `roles`
+        // y declarar `[planning].target_roles` no vacío con al menos un rol destino cargado; falla
+        // cerrado si falta, no existe o está vacío.
+        if let Some(planning) = &config.planning {
+            let Some(planner) = roles.get(&planning.role) else {
+                return Err(WorkerError::Roles {
+                    path: config.roles_dir.display().to_string(),
+                    message: format!(
+                        "planificación (AK_PLANNING_ROLE): el rol {:?} no está cargado",
+                        planning.role
+                    ),
+                });
+            };
             if planner.planning.target_roles.is_empty() {
                 return Err(WorkerError::Roles {
                     path: config.roles_dir.display().to_string(),
