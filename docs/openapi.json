@@ -1327,7 +1327,7 @@
         "security": [
           {
             "api_key": [
-              "operate"
+              "control"
             ]
           }
         ]

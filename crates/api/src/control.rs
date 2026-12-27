@@ -403,10 +403,10 @@ pub async fn pause_issue(
         (status = 422, body = ErrorBody),
         (status = 503, body = ErrorBody),
     ),
-    security(("api_key" = ["operate"]))
+    security(("api_key" = ["control"]))
 )]
 pub async fn cancel_issue(
-    CanOperate(who): CanOperate,
+    CanControl(who): CanControl,
     State(state): State<ApiState>,
     Path(id): Path<String>,
     body: Result<Option<Json<ControlRequest>>, JsonRejection>,
