@@ -2269,3 +2269,73 @@ fn q2_out_of_set_marker_and_no_task_wake_reasons() {
     assert_eq!(bad.summary.undecidable.len(), 1);
     assert!(bad.summary.undecidable[0].1.contains("manual"));
 }
+
+#[test]
+fn unclosed_sidecar_forces_truncated_even_with_result_event() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cap_dir = tmp.path().join("captures");
+    std::fs::create_dir_all(&cap_dir).unwrap();
+
+    // Stream con evento `result` exitoso, pero sidecar sin `finished_at` (captura no cerrada):
+    // el importador debe marcar `outcome = RawRunOutcome::Truncated` y resolver `finished_at` por mtime.
+    std::fs::write(
+        cap_dir.join("c-unclosed.jsonl"),
+        synthetic_stream_line("m-unclosed", 100, 20),
+    )
+    .unwrap();
+    std::fs::write(
+        cap_dir.join("c-unclosed.meta.json"),
+        r#"{"started_at":"2026-12-26T08:00:00Z","paperclip_run_id":"r-unclosed","paperclip_task_id":"pc-1","role":"dev"}"#,
+    )
+    .unwrap();
+
+    let mut task_map = BTreeMap::new();
+    task_map.insert("pc-1".to_owned(), Some("readme-titulo".to_owned()));
+
+    let imported = import_captures_dir(&cap_dir, &task_map, None).unwrap();
+    assert!(!imported.summary.has_errors());
+    assert_eq!(imported.summary.unclosed, 1);
+    assert_eq!(imported.summary.truncated, 1);
+    assert_eq!(imported.records.len(), 1);
+    assert_eq!(imported.records[0].outcome, RawRunOutcome::Truncated);
+    assert!(imported.records[0].finished_at >= imported.records[0].started_at);
+}
+
+#[test]
+fn validator_rejects_run_finishing_after_header_window() {
+    let set = synthetic_set();
+    let prices = frozen_prices();
+    let base_text = std::fs::read_to_string(fixture_raw_path()).unwrap();
+    let mut lines: Vec<String> = base_text.lines().map(ToOwned::to_owned).collect();
+
+    // `run-01` arranca dentro de la ventana de cabecera (`2026-12-01T10:00:00Z`),
+    // pero termina después de `header.finished_at` (`2026-12-07T23:59:59Z`).
+    assert!(lines[1].contains("\"finished_at\":\"2026-12-01T10:05:00Z\""));
+    lines[1] = lines[1].replace(
+        "\"finished_at\":\"2026-12-01T10:05:00Z\"",
+        "\"finished_at\":\"2026-12-08T00:00:01Z\"",
+    );
+
+    let loc = parse_jsonl_str(Path::new("datos.jsonl"), &(lines.join("\n") + "\n")).unwrap();
+    let err = validate_raw(&loc, &set, &prices).unwrap_err().to_string();
+    assert!(err.contains("datos.jsonl:2:"), "{err}");
+    assert!(err.contains("fuera de las fechas de la cabecera"), "{err}");
+}
+
+#[test]
+fn validator_rejects_mismatched_set_sha256_in_header() {
+    let set = synthetic_set();
+    let prices = frozen_prices();
+    let base_text = std::fs::read_to_string(fixture_raw_path()).unwrap();
+    let mut lines: Vec<String> = base_text.lines().map(ToOwned::to_owned).collect();
+
+    let wrong_sha = "0".repeat(64);
+    assert_ne!(set.sha256, wrong_sha);
+    assert!(lines[0].contains(&set.sha256));
+    lines[0] = lines[0].replace(&set.sha256, &wrong_sha);
+
+    let loc = parse_jsonl_str(Path::new("datos.jsonl"), &(lines.join("\n") + "\n")).unwrap();
+    let err = validate_raw(&loc, &set, &prices).unwrap_err().to_string();
+    assert!(err.contains("datos.jsonl:1:"), "{err}");
+    assert!(err.contains("set_sha256"), "{err}");
+}
