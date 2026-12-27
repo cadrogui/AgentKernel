@@ -8,7 +8,14 @@
 //!   parte por salto de línea);
 //! - `aws`, `gcloud`, `az` y `kubectl` (salvo consultar su versión o su ayuda): en el host
 //!   llegan a recursos reales con las credenciales del usuario;
-//! - descargar y ejecutar (`curl … | sh`, `bash <(curl …)`, `sh -c "$(wget …)"`).
+//! - descargar y ejecutar (`curl … | sh`, `bash <(curl …)`, `sh -c "$(wget …)"`);
+//! - variables o expansiones en posición de comando (`$CMD`, `${CMD}`, `cmd=rm; $cmd …`);
+//! - enlaces simbólicos hacia rutas sensibles/absolutas seguidos de borrado recursivo
+//!   (`ln -s ~ x && rm -rf x/`, `ln -sf $HOME x && rm -rf x`);
+//! - destrucción de Postgres o contenedores/volúmenes compartidos (`docker rm -fv`,
+//!   `docker volume rm`, `docker rm` sobre `postgres`/`agentkernel*`/`beria-*`/`valenthir-*`/
+//!   `vdag-*`/`ak-smoke-*`, `dropdb`, `docker exec … dropdb` / `psql … DROP DATABASE`);
+//! - `pkill` y `killall` por nombre/patrón (incidente 2026-12-26, L-1140; usar `kill <pid>`).
 //!
 //! Excepción a R3: la limpieza de rutina (`docker compose … down -v` con subcomando `down` y
 //! todos los proyectos nombrados explícitos y distintos del compartido, y `rm -rf …/target`
@@ -18,7 +25,6 @@
 //! y no monte `~`, `/Users`, `/home`, `/root`, `/Volumes`, `/`, una ruta con `..` o con una
 //! variable distinta de `$PWD`, ni el socket de Docker, ni pida privilegios.
 //! Decide sobre `Bash` y `Monitor` (los dos corren un comando de shell).
-//! Es una lista negra: reduce el riesgo, no lo elimina (p. ej. `x=aws; $x iam …`).
 
 use crate::rules::{
     ClassifyCtx, EnvSplitReadings, Unwrapped, argv_secret_floor_words,
@@ -463,6 +469,9 @@ fn check_parsed_depth(
         if let Some(reason) = download_hit {
             return HostVerdict::Deny(reason);
         }
+        if let Some(reason) = symlink_recursive_rm(&parsed.commands, &norms, mode) {
+            return HostVerdict::Deny(reason);
+        }
         let mut unknown_text = Vec::new();
         for (cmd, norm) in parsed.commands.iter().zip(&norms) {
             if !budget.charge_redirect_scan(&cmd.redirects)
@@ -602,7 +611,7 @@ fn check_single_reading(
         return Some(reason);
     }
     for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
-        if let Some(reason) = cloud_tool_unwrapped(u, redirects, depth, budget) {
+        if let Some(reason) = host_rule_unwrapped(u, redirects, depth, budget) {
             return Some(reason);
         }
         if budget.is_redirect_scan_exhausted() {
@@ -690,10 +699,16 @@ fn xargs_recursive_rm(words: &[String], unwrapped: &[String]) -> Option<String> 
     })
 }
 
-/// `aws`/`gcloud`/`az`/`kubectl` en posición de comando (también tras `sudo`, `env`, `xargs`,
-/// dentro de `bash -c '…'` o en here-strings reales/sintéticos hacia un shell), salvo
-/// `--version`/`version`/`help`/`--help`.
-fn cloud_tool(
+/// Reglas propias de la guarda del host en posición de comando (también tras `sudo`, `env`,
+/// `xargs`, `command`, `exec`, dentro de `bash -c '…'`, `eval`, `docker exec` o en here-strings
+/// reales/sintéticos hacia un shell):
+/// - variables o expansiones en posición de comando (`$CMD`, `${CMD}`, `$(…)`);
+/// - `pkill` y `killall` por nombre/patrón (L-1140);
+/// - destrucción de Postgres o contenedores/volúmenes compartidos (`dropdb`, `psql` con
+///   `DROP DATABASE`, `docker rm -fv`, `docker volume rm`, `docker rm` sobre contenedores
+///   protegidos, `docker exec …`);
+/// - `aws`/`gcloud`/`az`/`kubectl` salvo `--version`/`version`/`help`/`--help`.
+fn host_rule(
     words: &[String],
     redirects: &[Redirect],
     depth: usize,
@@ -712,14 +727,24 @@ fn cloud_tool(
     if norm.exhausted {
         return Some(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
     }
-    if let Some(hit) = cloud_tool_single(words, redirects, depth, budget) {
+    host_rule_with_norm(words, &norm, redirects, depth, budget)
+}
+
+fn host_rule_with_norm(
+    words: &[String],
+    norm: &EnvSplitReadings,
+    redirects: &[Redirect],
+    depth: usize,
+    budget: &mut HostBudget,
+) -> Option<String> {
+    if let Some(hit) = host_rule_single(words, redirects, depth, budget) {
         return Some(hit);
     }
     if budget.is_redirect_scan_exhausted() {
         return None;
     }
     for exp in &norm.expanded {
-        if let Some(hit) = cloud_tool_single(exp, redirects, depth, budget) {
+        if let Some(hit) = host_rule_single(exp, redirects, depth, budget) {
             return Some(hit);
         }
         if budget.is_redirect_scan_exhausted() {
@@ -729,7 +754,7 @@ fn cloud_tool(
     None
 }
 
-fn cloud_tool_single(
+fn host_rule_single(
     words: &[String],
     redirects: &[Redirect],
     depth: usize,
@@ -740,7 +765,7 @@ fn cloud_tool_single(
     }
     let (u0, u1) = strip_wrappers_detail_readings(words, budget.lex_mode);
     for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
-        if let Some(hit) = cloud_tool_unwrapped(u, redirects, depth, budget) {
+        if let Some(hit) = host_rule_unwrapped(u, redirects, depth, budget) {
             return Some(hit);
         }
         if budget.is_redirect_scan_exhausted() {
@@ -750,7 +775,7 @@ fn cloud_tool_single(
     None
 }
 
-fn cloud_tool_in_text(
+fn host_rule_in_text(
     text: &str,
     inherited_redirects: &[Redirect],
     depth: usize,
@@ -800,18 +825,37 @@ fn cloud_tool_in_text(
             }
         }
     }
-    for inner in &parsed.commands {
+    let norms: Vec<EnvSplitReadings> = parsed
+        .commands
+        .iter()
+        .map(|cmd| normalize_env_split_readings(&cmd.words, false, budget.lex_mode))
+        .collect();
+    if norms.iter().any(|n| n.exhausted) {
+        return Some(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
+    }
+    if let Some(reason) = symlink_recursive_rm(&parsed.commands, &norms, budget.lex_mode) {
+        return Some(reason);
+    }
+    for (inner, norm) in parsed.commands.iter().zip(&norms) {
         if budget.is_redirect_scan_exhausted() {
             return None;
         }
-        if let Some(hit) = cloud_tool(&inner.words, &inner.redirects, depth + 1, budget) {
+        if depth + 1 > MAX_NESTED_DEPTH {
+            return Some(NESTED_DEPTH_EXHAUSTED_REASON.to_owned());
+        }
+        if !budget.consume(HOST_CALL_COST.saturating_add(words_byte_len(&inner.words))) {
+            return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+        }
+        if let Some(hit) =
+            host_rule_with_norm(&inner.words, norm, &inner.redirects, depth + 1, budget)
+        {
             return Some(hit);
         }
     }
     None
 }
 
-fn cloud_tool_unwrapped(
+fn host_rule_unwrapped(
     unwrapped: &Unwrapped<'_>,
     redirects: &[Redirect],
     depth: usize,
@@ -833,7 +877,7 @@ fn cloud_tool_unwrapped(
                         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                     }
                     if let Some(hit) = budget.with_exact_only(r.exact_only, |budget| {
-                        cloud_tool_in_text(&r.target, &[], depth, budget)
+                        host_rule_in_text(&r.target, &[], depth, budget)
                     }) {
                         return Some(hit);
                     }
@@ -842,11 +886,19 @@ fn cloud_tool_unwrapped(
         }
         return None;
     };
+    if has_var_expansion(first) {
+        return Some(format!(
+            "variable o expansión en posición de comando (`{}`) está bloqueada en el host; \
+             usa un ejecutable literal",
+            short(first)
+        ));
+    }
     let program = first.rsplit('/').next().unwrap_or(first);
+    let program_lower = program.to_ascii_lowercase();
     let args: Vec<&str> = unwrapped.words[1..].iter().map(String::as_str).collect();
-    if SHELLS.contains(&program) || program == "eval" {
-        if program == "eval" {
-            return cloud_tool_in_text(&args.join(" "), redirects, depth, budget);
+    if SHELLS.contains(&program_lower.as_str()) || program_lower == "eval" {
+        if program_lower == "eval" {
+            return host_rule_in_text(&args.join(" "), redirects, depth, budget);
         }
         let inline = args
             .iter()
@@ -854,7 +906,7 @@ fn cloud_tool_unwrapped(
             .and_then(|i| args.get(i + 1))
             .map(|s| (*s).to_owned());
         if let Some(text) = inline
-            && let Some(hit) = cloud_tool_in_text(&text, &[], depth, budget)
+            && let Some(hit) = host_rule_in_text(&text, &[], depth, budget)
         {
             return Some(hit);
         }
@@ -869,7 +921,7 @@ fn cloud_tool_unwrapped(
                     return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                 }
                 if let Some(hit) = budget.with_exact_only(r.exact_only, |budget| {
-                    cloud_tool_in_text(&r.target, &[], depth, budget)
+                    host_rule_in_text(&r.target, &[], depth, budget)
                 }) {
                     return Some(hit);
                 }
@@ -877,10 +929,35 @@ fn cloud_tool_unwrapped(
         }
         return None;
     }
-    if program == "tar" {
+    if program_lower == "tar" {
         return tar_exec_commands(&args)
             .into_iter()
-            .find_map(|cmd| cloud_tool_in_text(cmd, &[], depth, budget));
+            .find_map(|cmd| host_rule_in_text(cmd, &[], depth, budget));
+    }
+    if matches!(program_lower.as_str(), "pkill" | "killall") {
+        return Some(format!(
+            "`{program}` por nombre/patrón está bloqueado en el host (L-1140); usa `kill <pid>` \
+             con el PID numérico explícito"
+        ));
+    }
+    if program_lower == "dropdb" {
+        return Some(
+            "`dropdb` destruye bases de datos y está bloqueado en el host; usa un contenedor \
+             desechable propio"
+                .to_owned(),
+        );
+    }
+    if program_lower == "psql" && has_drop_database(&args, redirects) {
+        return Some(
+            "`psql` con `DROP DATABASE` está bloqueado en el host; usa un contenedor desechable \
+             propio"
+                .to_owned(),
+        );
+    }
+    if matches!(program_lower.as_str(), "docker" | "podman" | "nerdctl")
+        && let Some(hit) = docker_destructive_or_exec(&args, redirects, depth, budget)
+    {
+        return Some(hit);
     }
     if !CLOUD_TOOLS.contains(&program) {
         return None;
@@ -900,6 +977,443 @@ fn cloud_tool_unwrapped(
         "`{program}` en el host usa tus credenciales reales; corre la herramienta en un contenedor \
          desechable (docker run --rm --network none …) o pídelo a un humano"
     ))
+}
+
+/// Detecta expansiones de variable o parámetro (`$CMD`, `${CMD}`, `$1`, `$@`, etc.) dentro de una
+/// palabra del shell. No trata el marcador sintético `$(...)` del lexer (las sustituciones de
+/// comando se analizan aparte como comandos internos).
+fn has_var_expansion(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'$'
+            && let Some(&next) = bytes.get(i + 1)
+            && (next.is_ascii_alphanumeric()
+                || matches!(
+                    next,
+                    b'_' | b'{' | b'@' | b'*' | b'?' | b'#' | b'!' | b'-' | b'$'
+                ))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detecta `DROP DATABASE` (sin distinguir mayúsculas ni espacios repetidos) en argumentos o
+/// redirecciones/here-docs de `psql`.
+fn has_drop_database(args: &[&str], redirects: &[Redirect]) -> bool {
+    if args.iter().any(|a| contains_drop_database(a)) {
+        return true;
+    }
+    redirects.iter().any(|r| {
+        (!r.is_fd_dup() && contains_drop_database(&r.target))
+            || r.heredoc
+                .as_ref()
+                .is_some_and(|hd| contains_drop_database(&hd.body))
+    })
+}
+
+fn contains_drop_database(text: &str) -> bool {
+    let upper = text.to_ascii_uppercase();
+    let collapsed: String = upper.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.contains("DROP DATABASE")
+}
+
+/// Destrucción de Postgres o contenedores/volúmenes compartidos por `docker`/`podman`/`nerdctl`,
+/// más inspección del comando interno de `docker exec` / `docker compose exec`.
+fn docker_destructive_or_exec(
+    args: &[&str],
+    redirects: &[Redirect],
+    depth: usize,
+    budget: &mut HostBudget,
+) -> Option<String> {
+    const GLOBAL_VALUE_FLAGS: &[&str] = &[
+        "-H",
+        "--host",
+        "--context",
+        "--config",
+        "-l",
+        "--log-level",
+        "--tlscacert",
+        "--tlscert",
+        "--tlskey",
+        "-c",
+    ];
+    let mut i = 0;
+    while let Some(arg) = args.get(i).copied() {
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if GLOBAL_VALUE_FLAGS.contains(&arg) {
+            i += 2;
+        } else if arg.starts_with('-') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let sub = args.get(i).copied()?.to_ascii_lowercase();
+    let rest = &args[i + 1..];
+    match sub.as_str() {
+        "volume" => {
+            // `volume rm` y `volume prune` ya son R3 en el clasificador (`rules::docker`);
+            // acá cubrimos el alias `volume remove`.
+            let next = rest
+                .iter()
+                .copied()
+                .find(|a| !a.starts_with('-'))
+                .map(str::to_ascii_lowercase);
+            if next.as_deref() == Some("remove") {
+                return Some(
+                    "borrar volúmenes de Docker (`docker volume remove`) está bloqueado en el \
+                     host"
+                        .to_owned(),
+                );
+            }
+            None
+        }
+        "rm" | "remove" => check_docker_rm(rest),
+        "container" => {
+            let next_pos = rest.iter().position(|a| !a.starts_with('-'))?;
+            let sub2 = rest[next_pos].to_ascii_lowercase();
+            let rest2 = &rest[next_pos + 1..];
+            match sub2.as_str() {
+                "rm" | "remove" => check_docker_rm(rest2),
+                "exec" => check_docker_exec(rest2, redirects, depth, budget),
+                _ => None,
+            }
+        }
+        "exec" => check_docker_exec(rest, redirects, depth, budget),
+        "compose" => check_docker_compose_exec(rest, redirects, depth, budget),
+        _ => None,
+    }
+}
+
+fn check_docker_rm(args: &[&str]) -> Option<String> {
+    let mut after_dd = false;
+    let mut targets = Vec::new();
+    for &arg in args {
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && arg.starts_with('-') {
+            if arg == "--volumes" || (!arg.starts_with("--") && arg[1..].contains('v')) {
+                return Some(
+                    "borrar contenedores con volúmenes (`docker rm -v/-fv`) está bloqueado en el \
+                     host"
+                        .to_owned(),
+                );
+            }
+        } else {
+            targets.push(arg);
+        }
+    }
+    for target in targets {
+        if is_protected_docker_target(target) {
+            return Some(format!(
+                "borrar el contenedor protegido `{}` está bloqueado en el host",
+                short(target)
+            ));
+        }
+    }
+    None
+}
+
+fn is_protected_docker_target(target: &str) -> bool {
+    if has_var_expansion(target) || target.contains("$(...)") {
+        return true;
+    }
+    let t = target.trim_start_matches('/').to_ascii_lowercase();
+    t.contains("postgres")
+        || t.contains("pgdata")
+        || t.contains("pg_data")
+        || matches!(
+            t.as_str(),
+            "pg" | "db" | "agentkernel" | "beria" | "valenthir" | "vdag" | "ak-smoke"
+        )
+        || t.starts_with("pg-")
+        || t.starts_with("pg_")
+        || t.ends_with("-pg")
+        || t.ends_with("_pg")
+        || t.ends_with("-db")
+        || t.ends_with("_db")
+        || t.starts_with("agentkernel-")
+        || t.starts_with("agentkernel_")
+        || t.starts_with("beria-")
+        || t.starts_with("beria_")
+        || t.starts_with("valenthir-")
+        || t.starts_with("valenthir_")
+        || t.starts_with("vdag-")
+        || t.starts_with("vdag_")
+        || t.starts_with("ak-smoke-")
+        || t.starts_with("ak-smoke_")
+}
+
+fn check_docker_exec(
+    args: &[&str],
+    redirects: &[Redirect],
+    depth: usize,
+    budget: &mut HostBudget,
+) -> Option<String> {
+    const EXEC_VALUE_FLAGS: &[&str] = &[
+        "-u",
+        "--user",
+        "-w",
+        "--workdir",
+        "-e",
+        "--env",
+        "--env-file",
+        "--detach-keys",
+        "--index",
+    ];
+    let mut i = 0;
+    while let Some(arg) = args.get(i).copied() {
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if EXEC_VALUE_FLAGS.contains(&arg) {
+            i += 2;
+        } else if arg.starts_with('-') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    // `args[i]` es el contenedor/servicio; lo que sigue es el comando interno.
+    let inner = args.get(i + 1..)?;
+    if inner.is_empty() {
+        return None;
+    }
+    let inner_owned: Vec<String> = inner.iter().map(|s| (*s).to_owned()).collect();
+    host_rule(&inner_owned, redirects, depth + 1, budget)
+}
+
+fn check_docker_compose_exec(
+    args: &[&str],
+    redirects: &[Redirect],
+    depth: usize,
+    budget: &mut HostBudget,
+) -> Option<String> {
+    const COMPOSE_VALUE_FLAGS: &[&str] = &[
+        "-f",
+        "--file",
+        "-p",
+        "--project-name",
+        "--project-directory",
+        "--env-file",
+        "--profile",
+        "--ansi",
+        "--progress",
+        "--parallel",
+    ];
+    let mut i = 0;
+    while let Some(arg) = args.get(i).copied() {
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if COMPOSE_VALUE_FLAGS.contains(&arg) {
+            i += 2;
+        } else if arg.starts_with('-') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if args.get(i).is_some_and(|s| s.eq_ignore_ascii_case("exec")) {
+        return check_docker_exec(&args[i + 1..], redirects, depth, budget);
+    }
+    None
+}
+
+/// Bloquea secuencias donde `ln -s` crea un enlace hacia una ruta sensible/absoluta (`~`, `$HOME`,
+/// `/…`, `..`) y un comando posterior hace un borrado recursivo (`rm -r`/`-rf`) sobre ese enlace.
+fn symlink_recursive_rm(
+    commands: &[SimpleCommand],
+    norms: &[EnvSplitReadings],
+    mode: LexMode,
+) -> Option<String> {
+    let mut dangerous_links: Vec<String> = Vec::new();
+    for (cmd, norm) in commands.iter().zip(norms) {
+        let mut readings: Vec<&[String]> = Vec::with_capacity(1 + norm.expanded.len());
+        readings.push(&cmd.words);
+        for exp in &norm.expanded {
+            readings.push(exp);
+        }
+        if !dangerous_links.is_empty() {
+            for words in &readings {
+                let (u0, u1) = strip_wrappers_detail_readings(words, mode);
+                for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
+                    if let Some(hit) = check_rm_on_links(u.words, &dangerous_links) {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
+        for words in &readings {
+            let (u0, u1) = strip_wrappers_detail_readings(words, mode);
+            for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
+                collect_dangerous_symlinks(u.words, &mut dangerous_links);
+            }
+        }
+    }
+    None
+}
+
+fn collect_dangerous_symlinks(words: &[String], out: &mut Vec<String>) {
+    let Some((first, rest)) = words.split_first() else {
+        return;
+    };
+    let prog = first.rsplit('/').next().unwrap_or(first);
+    if !prog.eq_ignore_ascii_case("ln") {
+        return;
+    }
+    let mut symbolic = false;
+    let mut target_dir: Option<&str> = None;
+    let mut pos: Vec<&str> = Vec::new();
+    let mut i = 0;
+    let mut after_dd = false;
+    while let Some(arg) = rest.get(i).map(String::as_str) {
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd && arg.starts_with('-') {
+            if arg == "--symbolic" {
+                symbolic = true;
+                i += 1;
+            } else if matches!(arg, "-t" | "--target-directory") {
+                target_dir = rest.get(i + 1).map(String::as_str);
+                i += 2;
+            } else if let Some(dir) = arg.strip_prefix("--target-directory=") {
+                target_dir = Some(dir);
+                i += 1;
+            } else if matches!(arg, "-S" | "--suffix") {
+                i += 2;
+            } else if !arg.starts_with("--") {
+                if arg[1..].contains('s') {
+                    symbolic = true;
+                }
+                i += 1;
+            } else {
+                i += 1;
+            }
+        } else {
+            pos.push(arg);
+            i += 1;
+        }
+    }
+    if !symbolic || pos.is_empty() {
+        return;
+    }
+    let mut push_norm = |raw: &str| {
+        let norm = normalize_link_path(raw);
+        if !norm.is_empty() && !out.contains(&norm) {
+            out.push(norm);
+        }
+    };
+    if let Some(dir) = target_dir {
+        for &target in &pos {
+            if is_dangerous_symlink_target(target) {
+                push_norm(dir);
+                if let Some(base) = path_basename(target) {
+                    push_norm(&format!("{dir}/{base}"));
+                }
+            }
+        }
+    } else if pos.len() == 1 {
+        let target = pos[0];
+        if is_dangerous_symlink_target(target)
+            && let Some(base) = path_basename(target)
+        {
+            push_norm(base);
+        }
+    } else {
+        let dest = pos[pos.len() - 1];
+        let targets = &pos[..pos.len() - 1];
+        if targets.iter().any(|t| is_dangerous_symlink_target(t)) {
+            push_norm(dest);
+            if targets.len() > 1 {
+                for &target in targets {
+                    if let Some(base) = path_basename(target) {
+                        push_norm(&format!("{dest}/{base}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_dangerous_symlink_target(target: &str) -> bool {
+    target.starts_with('~')
+        || target.starts_with('/')
+        || has_var_expansion(target)
+        || target.split('/').any(|c| c == "..")
+}
+
+fn path_basename(path: &str) -> Option<&str> {
+    let trimmed = path.trim_end_matches('/');
+    trimmed.rsplit('/').next().filter(|s| !s.is_empty())
+}
+
+fn normalize_link_path(path: &str) -> String {
+    let mut s = path;
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() && path.starts_with('/') {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn check_rm_on_links(words: &[String], links: &[String]) -> Option<String> {
+    let (first, rest) = words.split_first()?;
+    let prog = first.rsplit('/').next().unwrap_or(first);
+    if !prog.eq_ignore_ascii_case("rm") {
+        return None;
+    }
+    let mut recursive = false;
+    let mut paths = Vec::new();
+    let mut after_dd = false;
+    for a in rest {
+        if !after_dd && a == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && a.starts_with('-') {
+            if a == "--recursive" || (!a.starts_with("--") && a[1..].contains(['r', 'R'])) {
+                recursive = true;
+            }
+        } else {
+            paths.push(a.as_str());
+        }
+    }
+    if !recursive {
+        return None;
+    }
+    for raw in paths {
+        let norm = normalize_link_path(raw);
+        let matches_link = has_var_expansion(raw)
+            || links.iter().any(|link| {
+                !link.is_empty()
+                    && (norm == *link || norm.starts_with(&format!("{link}/")) || norm == ".")
+            });
+        if matches_link {
+            return Some(format!(
+                "borrado recursivo sobre el enlace simbólico `{}` (creado en el mismo comando) \
+                 está bloqueado en el host",
+                short(raw)
+            ));
+        }
+    }
+    None
 }
 
 /// Limpieza que CLAUDE.md exige a cada agente y que el clasificador marca R3 porque borra
@@ -983,8 +1497,19 @@ fn compose_down_of_own_project(rest: &[&str], project_envs: &[&str]) -> bool {
         && !projects.is_empty()
         && projects.iter().all(|p| {
             let name = normalized_project(p);
-            !name.is_empty() && name != SHARED_COMPOSE_PROJECT
+            !name.is_empty() && !is_protected_compose_project(&name)
         })
+}
+
+fn is_protected_compose_project(name: &str) -> bool {
+    name == SHARED_COMPOSE_PROJECT
+        || matches!(name, "beria" | "valenthir" | "vdag")
+        || name.starts_with("beria-")
+        || name.starts_with("beria_")
+        || name.starts_with("valenthir-")
+        || name.starts_with("valenthir_")
+        || name.starts_with("vdag-")
+        || name.starts_with("vdag_")
 }
 
 /// Como compose: minúsculas, solo `[a-z0-9_-]` y sin `-`/`_` al principio (`AgentKernel.` es

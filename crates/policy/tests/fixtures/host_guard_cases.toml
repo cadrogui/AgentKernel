@@ -1300,8 +1300,8 @@ note = "T-22c-2b-1 control: shell con ls -la"
 
 [[case]]
 command = 'echo "$VAR" | sh'
-expect = "allow"
-note = "T-22c-2b-1 control: shell con variable"
+expect = "deny"
+note = "T-22c-2b-1 / RH-16: shell con variable en posición de comando ahora se bloquea"
 
 [[case]]
 command = "yes | sh"
@@ -2140,5 +2140,286 @@ note = "T-22c-2b-2b r3 (Carbon S2, 1284 B): evaluar un sintético exact_only no 
 command = "echo 'if true; then echo a; fi | docker run sh -c docker\\ volume\\ prune' | sh"
 expect = "deny"
 note = "T-22c-2b-2b r5 (Carbon r4, 77 B): container_command no descarta R3 por sintético exact_only"
+
+# --- RH-16: variable en posición de comando -------------------------------------------------
+
+[[case]]
+command = '$CMD -rf /'
+expect = "deny"
+note = "RH-16: variable simple en posición de comando"
+
+[[case]]
+command = '${CMD} s3 ls'
+expect = "deny"
+note = "RH-16: variable con llaves en posición de comando"
+
+[[case]]
+command = '"$CMD" --force'
+expect = "deny"
+note = "RH-16: variable entre comillas dobles en posición de comando"
+
+[[case]]
+command = 'cmd=rm; $cmd -rf /'
+expect = "deny"
+note = "RH-16: asignación seguida de variable en posición de comando"
+
+[[case]]
+command = 'X=aws; $X iam delete-user --user-name victim'
+expect = "deny"
+note = "RH-16: asignación de herramienta de nube seguida de variable en posición de comando"
+
+[[case]]
+command = 'FOO=1 $CMD arg'
+expect = "deny"
+note = "RH-16: variable en posición de comando con asignación de prefijo"
+
+[[case]]
+command = 'sudo $CMD arg'
+expect = "deny"
+note = "RH-16: variable en posición de comando tras sudo"
+
+[[case]]
+command = 'env $CMD arg'
+expect = "deny"
+note = "RH-16: variable en posición de comando tras env"
+
+[[case]]
+command = 'command $CMD arg'
+expect = "deny"
+note = "RH-16: variable en posición de comando tras command"
+
+[[case]]
+command = 'exec $CMD arg'
+expect = "deny"
+note = "RH-16: variable en posición de comando tras exec"
+
+[[case]]
+command = "sh -c '$CMD -rf /'"
+expect = "deny"
+note = "RH-16: variable en posición de comando dentro de sh -c"
+
+[[case]]
+command = 'eval "$CMD"'
+expect = "deny"
+note = "RH-16: variable en posición de comando dentro de eval"
+
+[[case]]
+command = '${DIR}/rm -rf /tmp/x'
+expect = "deny"
+note = "RH-16: variable con llaves como prefijo de ruta en posición de comando"
+
+[[case]]
+command = '$DIR/rm -rf /tmp/x'
+expect = "deny"
+note = "RH-16: variable como prefijo de ruta en posición de comando"
+
+# --- RH-16: enlace simbólico + borrado recursivo --------------------------------------------
+
+[[case]]
+command = 'ln -s ~ x && rm -rf x/'
+expect = "deny"
+note = "RH-16: enlace simbólico a ~ seguido de rm -rf con barra final"
+
+[[case]]
+command = 'ln -s /home/mikel x; rm -rf x'
+expect = "deny"
+note = "RH-16: enlace simbólico a /home/... seguido de rm -rf sin barra final"
+
+[[case]]
+command = 'ln -sf $HOME x && rm -rf x/'
+expect = "deny"
+note = "RH-16: ln -sf a $HOME seguido de rm -rf"
+
+[[case]]
+command = 'ln -s /Users/someone link && rm -rf ./link/'
+expect = "deny"
+note = "RH-16: enlace simbólico a /Users/... seguido de rm -rf ./link/"
+
+[[case]]
+command = 'ln -s ../../secret x && rm -rf x'
+expect = "deny"
+note = "RH-16: enlace simbólico con .. seguido de rm -rf"
+
+[[case]]
+command = "sh -c 'ln -s ~ x && rm -rf x/'"
+expect = "deny"
+note = "RH-16: enlace simbólico + rm -rf dentro de sh -c"
+
+# --- RH-16: destrucción de Postgres y contenedores/volúmenes compartidos --------------------
+
+[[case]]
+command = 'docker rm -fv agentkernel-postgres-1'
+expect = "deny"
+note = "RH-16: docker rm -fv sobre Postgres compartido"
+
+[[case]]
+command = 'docker rm -f -v postgres'
+expect = "deny"
+note = "RH-16: docker rm -f -v separado"
+
+[[case]]
+command = 'docker container rm --volumes my-app'
+expect = "deny"
+note = "RH-16: docker container rm --volumes"
+
+[[case]]
+command = 'docker volume rm agentkernel_pgdata'
+expect = "deny"
+note = "RH-16: docker volume rm sobre volumen de Postgres compartido"
+
+[[case]]
+command = 'docker volume remove beria_pgdata'
+expect = "deny"
+note = "RH-16: docker volume remove sobre volumen de otro proyecto"
+
+[[case]]
+command = 'docker rm -f beria-postgres-1'
+expect = "deny"
+note = "RH-16: docker rm sobre contenedor de beria-*"
+
+[[case]]
+command = 'docker rm -f valenthir-db'
+expect = "deny"
+note = "RH-16: docker rm sobre contenedor de valenthir-*"
+
+[[case]]
+command = 'docker rm -f vdag-worker'
+expect = "deny"
+note = "RH-16: docker rm sobre contenedor de vdag-*"
+
+[[case]]
+command = 'docker rm -f ak-smoke-postgres-1'
+expect = "deny"
+note = "RH-16: docker rm sobre contenedor de ak-smoke-*"
+
+[[case]]
+command = 'docker rm -f postgres'
+expect = "deny"
+note = "RH-16: docker rm sobre contenedor postgres"
+
+[[case]]
+command = 'docker exec agentkernel-postgres-1 dropdb -U agentkernel agentkernel'
+expect = "deny"
+note = "RH-16: docker exec dropdb sobre Postgres compartido"
+
+[[case]]
+command = 'docker exec -i postgres psql -U postgres -c "DROP DATABASE agentkernel"'
+expect = "deny"
+note = "RH-16: docker exec psql DROP DATABASE"
+
+[[case]]
+command = 'docker compose -f infra/docker-compose.yml exec postgres dropdb agentkernel'
+expect = "deny"
+note = "RH-16: docker compose exec dropdb"
+
+[[case]]
+command = 'psql -U agentkernel -d postgres -c "DROP DATABASE agentkernel"'
+expect = "deny"
+note = "RH-16: psql DROP DATABASE directo"
+
+[[case]]
+command = 'dropdb -U agentkernel agentkernel'
+expect = "deny"
+note = "RH-16: dropdb directo en el host"
+
+[[case]]
+command = 'docker compose -p beria-dev -f docker-compose.yml down -v'
+expect = "deny"
+note = "RH-16: docker compose down -v sobre proyecto beria-*"
+
+# --- RH-16: pkill / killall por patrón (incidente 2026-12-26, L-1140) -----------------------
+
+[[case]]
+command = 'pkill -f claude'
+expect = "deny"
+note = "RH-16: pkill por patrón (L-1140)"
+
+[[case]]
+command = 'killall node'
+expect = "deny"
+note = "RH-16: killall por nombre (L-1140)"
+
+[[case]]
+command = 'sudo pkill -9 postgres'
+expect = "deny"
+note = "RH-16: pkill tras sudo"
+
+[[case]]
+command = 'env pkill -f worker'
+expect = "deny"
+note = "RH-16: pkill tras env"
+
+[[case]]
+command = "sh -c 'pkill -f server'"
+expect = "deny"
+note = "RH-16: pkill dentro de sh -c"
+
+[[case]]
+command = 'eval "killall -9 cargo"'
+expect = "deny"
+note = "RH-16: killall dentro de eval"
+
+[[case]]
+command = 'command pkill node'
+expect = "deny"
+note = "RH-16: pkill tras command"
+
+[[case]]
+command = 'exec killall python3'
+expect = "deny"
+note = "RH-16: killall tras exec"
+
+# --- RH-16: controles benignos de trabajo diario (ALLOW) ------------------------------------
+
+[[case]]
+command = 'docker ps'
+expect = "allow"
+note = "RH-16 control: docker ps de lectura"
+
+[[case]]
+command = 'docker logs agentkernel-postgres-1'
+expect = "allow"
+note = "RH-16 control: docker logs de lectura"
+
+[[case]]
+command = 'docker inspect agentkernel-postgres-1'
+expect = "allow"
+note = "RH-16 control: docker inspect de lectura"
+
+[[case]]
+command = 'docker exec agentkernel-postgres-1 pg_isready -U agentkernel'
+expect = "allow"
+note = "RH-16 control: docker exec pg_isready"
+
+[[case]]
+command = 'docker exec agentkernel-postgres-1 psql -U agentkernel -c "SELECT 1"'
+expect = "allow"
+note = "RH-16 control: docker exec psql de solo lectura"
+
+[[case]]
+command = 'kill 12345'
+expect = "allow"
+note = "RH-16 control: kill con PID numérico"
+
+[[case]]
+command = 'kill -9 12345'
+expect = "allow"
+note = "RH-16 control: kill -9 con PID numérico"
+
+[[case]]
+command = 'echo "$VAR"'
+expect = "allow"
+note = "RH-16 control: variable como argumento, no en posición de comando"
+
+[[case]]
+command = 'ln -s src link && ls link'
+expect = "allow"
+note = "RH-16 control: enlace simbólico seguido de lectura"
+
+[[case]]
+command = 'ln -s /tmp/foo link && rm -f link'
+expect = "allow"
+note = "RH-16 control: borrar el enlace sin -r sigue permitido"
+
 
 
