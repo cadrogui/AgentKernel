@@ -9,8 +9,9 @@
 //! - punta a punta: datos crudos de ejemplo → `baseline.toml` → reporte con diferencia.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -450,6 +451,43 @@ fn importer_handles_duplicates_subagents_truncation_and_leaks_no_text() {
     );
 }
 
+struct ProcessGroupGuard {
+    pgid: rustix::process::Pid,
+}
+
+impl ProcessGroupGuard {
+    fn new(child_pid: u32) -> Self {
+        Self {
+            pgid: rustix::process::Pid::from_raw(child_pid as i32).expect("pid válido"),
+        }
+    }
+
+    fn kill_group(&self) {
+        let _ = rustix::process::kill_process_group(self.pgid, rustix::process::Signal::KILL);
+    }
+
+    fn wait_empty(&self, timeout: Duration, context: &str) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if rustix::process::test_kill_process_group(self.pgid).is_err() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "quedaron procesos vivos en el grupo {:?} ({context})",
+                self.pgid
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
+}
+
 #[test]
 fn wrapper_preserves_stdout_exit_code_signals_and_survives_capture_failure() {
     let root = repo_root();
@@ -575,8 +613,10 @@ fn wrapper_preserves_stdout_exit_code_signals_and_survives_capture_failure() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .unwrap();
+    let _hang_guard = ProcessGroupGuard::new(child.id());
     let grandchild_file = hang_record.join("grandchild_pid");
     let ready_deadline = Instant::now() + Duration::from_secs(3);
     let grandchild_pid: i32 = loop {
@@ -636,8 +676,10 @@ fn wrapper_preserves_stdout_exit_code_signals_and_survives_capture_failure() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .unwrap();
+    let bg_guard = ProcessGroupGuard::new(bg_child.id());
     let bg_deadline = Instant::now() + Duration::from_secs(5);
     let bg_status = loop {
         if let Some(st) = bg_child.try_wait().unwrap() {
@@ -650,15 +692,16 @@ fn wrapper_preserves_stdout_exit_code_signals_and_survives_capture_failure() {
         std::thread::sleep(Duration::from_millis(25));
     };
     assert!(bg_status.success());
-    // Limpiar el nieto del escenario `background` antes de leer stdout (el nieto solo heredó el pipe del hijo, no el del envoltorio).
-    if let Ok(raw) = std::fs::read_to_string(bg_record.join("grandchild_pid"))
-        && let Ok(parsed) = raw.trim().parse::<i32>()
-        && let Some(p) = rustix::process::Pid::from_raw(parsed)
-    {
-        let _ = rustix::process::kill_process(p, rustix::process::Signal::TERM);
-    }
+    // Limpiar el grupo completo (subshell bash + bisnieto `sleep 60`) y comprobar que no sobreviven descendientes.
+    bg_guard.kill_group();
+    bg_guard.wait_empty(Duration::from_secs(2), "subtest background");
     let mut bg_stdout = Vec::new();
-    std::io::Read::read_to_end(bg_child.stdout.as_mut().unwrap(), &mut bg_stdout).unwrap();
+    bg_child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_to_end(&mut bg_stdout)
+        .unwrap();
     assert_eq!(bg_stdout, direct.stdout);
 
     // 7. Salida normal mayor que el buffer del pipe (~160 KiB) llega íntegra sin truncarse.
@@ -692,6 +735,176 @@ fn wrapper_preserves_stdout_exit_code_signals_and_survives_capture_failure() {
         .find(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
         .expect("falta .jsonl de salida grande");
     assert_eq!(std::fs::read(big_jsonl).unwrap(), big_direct.stdout);
+
+    // 8. Regresión B1.1: STDOUT con O_NONBLOCK y ráfaga > 64 KiB no trunca STDOUT ni `.jsonl`.
+    let nb_dir = tmp.path().join("nonblock-cap");
+    let mut nb_child = Command::new("perl")
+        .args([
+            "-e",
+            "use Fcntl qw(F_GETFL F_SETFL O_NONBLOCK); my $f = fcntl(STDOUT, F_GETFL, 0); die $! unless defined $f; fcntl(STDOUT, F_SETFL, $f | O_NONBLOCK) or die $!; exec @ARGV or exit 127;",
+            "--",
+        ])
+        .arg(&wrapper)
+        .args(["--output-format", "stream-json"])
+        .env("AK_BASELINE_REAL_CLAUDE", &big_script)
+        .env("AK_BASELINE_CAPTURE_DIR", &nb_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let _nb_guard = ProcessGroupGuard::new(nb_child.id());
+    let mut nb_stdout = Vec::new();
+    let mut nb_reader = nb_child.stdout.take().unwrap();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = nb_reader.read(&mut chunk).unwrap();
+        if n == 0 {
+            break;
+        }
+        nb_stdout.extend_from_slice(&chunk[..n]);
+        // Pausa breve para forzar presión de escritura (EAGAIN) en STDOUT no bloqueante.
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let nb_status = nb_child.wait().unwrap();
+    assert!(nb_status.success());
+    assert_eq!(
+        nb_stdout, big_direct.stdout,
+        "STDOUT no bloqueante truncó o alteró bytes"
+    );
+    let nb_jsonl = std::fs::read_dir(&nb_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .expect("falta .jsonl de STDOUT no bloqueante");
+    assert_eq!(std::fs::read(nb_jsonl).unwrap(), big_direct.stdout);
+
+    // 9. Regresión B1.2: SIGTERM con STDOUT bloqueante llena (> 64 KiB) sin lector se propaga a tiempo.
+    let full_script = tmp.path().join("full-stdout.sh");
+    std::fs::write(
+        &full_script,
+        "#!/bin/sh\nawk 'BEGIN { for (i = 0; i < 8192; i++) printf \"{\\\"i\\\":%04d,\\\"pad\\\":\\\"0123456789abcdef0123456789\\\"}\\n\", i }'\nsleep 60\n",
+    )
+    .unwrap();
+    let mut fp = std::fs::metadata(&full_script).unwrap().permissions();
+    fp.set_mode(0o755);
+    std::fs::set_permissions(&full_script, fp).unwrap();
+    let full_dir = tmp.path().join("full-cap");
+    let mut full_child = Command::new(&wrapper)
+        .args(["--output-format", "stream-json"])
+        .env("AK_BASELINE_REAL_CLAUDE", &full_script)
+        .env("AK_BASELINE_CAPTURE_DIR", &full_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let full_guard = ProcessGroupGuard::new(full_child.id());
+    // Esperar a que la captura supere 64 KiB (pipe de STDOUT lleno sin leer) antes de señalizar.
+    let fill_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let filled = std::fs::read_dir(&full_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+            .and_then(|p| std::fs::metadata(p).ok())
+            .is_some_and(|m| m.len() >= 65_536);
+        if filled {
+            break;
+        }
+        assert!(
+            Instant::now() < fill_deadline,
+            "full-stdout.sh no llenó el buffer de captura a tiempo"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let full_pid = rustix::process::Pid::from_raw(full_child.id() as i32).unwrap();
+    rustix::process::kill_process(full_pid, rustix::process::Signal::TERM).unwrap();
+    let full_deadline = Instant::now() + Duration::from_secs(5);
+    let full_status = loop {
+        if let Some(st) = full_child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            Instant::now() < full_deadline,
+            "el envoltorio quedó colgado ante SIGTERM con STDOUT llena sin leerse"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(
+        full_status.signal(),
+        Some(15),
+        "el envoltorio debía morir por SIGTERM con STDOUT llena (status={full_status:?})"
+    );
+    let full_meta = std::fs::read_dir(&full_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".meta.json"))
+        })
+        .expect("falta .meta.json tras SIGTERM con STDOUT llena");
+    let full_sidecar = load_sidecar(&full_meta).unwrap();
+    assert_eq!(full_sidecar.exit_code, Some(143));
+    assert!(full_sidecar.finished_at.is_some());
+    full_guard.wait_empty(Duration::from_secs(2), "subtest full stdout SIGTERM");
+
+    // 10. Regresión B1.3: cierre temprano del lector de STDOUT (EPIPE) no cuelga y conserva lo capturado.
+    let epipe_dir = tmp.path().join("epipe-cap");
+    let mut epipe_child = Command::new(&wrapper)
+        .args(["--output-format", "stream-json"])
+        .env("AK_BASELINE_REAL_CLAUDE", &full_script)
+        .env("AK_BASELINE_CAPTURE_DIR", &epipe_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let epipe_guard = ProcessGroupGuard::new(epipe_child.id());
+    let mut epipe_head = [0u8; 64];
+    let mut epipe_stdout = epipe_child.stdout.take().unwrap();
+    let head_n = epipe_stdout.read(&mut epipe_head).unwrap();
+    assert!(head_n > 0);
+    drop(epipe_stdout);
+    let epipe_deadline = Instant::now() + Duration::from_secs(5);
+    let epipe_status = loop {
+        if let Some(st) = epipe_child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            Instant::now() < epipe_deadline,
+            "el envoltorio quedó colgado tras cierre temprano de STDOUT (EPIPE)"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(
+        !epipe_status.success(),
+        "esperaba salida por señal/error tras EPIPE, obtuvo {epipe_status:?}"
+    );
+    let epipe_meta = std::fs::read_dir(&epipe_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".meta.json"))
+        })
+        .expect("falta .meta.json tras EPIPE");
+    assert!(load_sidecar(&epipe_meta).unwrap().finished_at.is_some());
+    let epipe_jsonl = std::fs::read_dir(&epipe_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .expect("falta .jsonl tras EPIPE");
+    assert!(std::fs::metadata(epipe_jsonl).unwrap().len() >= head_n as u64);
+    epipe_guard.wait_empty(Duration::from_secs(2), "subtest EPIPE");
 }
 
 #[test]

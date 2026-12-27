@@ -66,7 +66,7 @@ use strict;
 use warnings;
 use Fcntl qw(F_GETFL F_SETFL O_NONBLOCK O_WRONLY O_CREAT O_TRUNC);
 use POSIX qw(strftime :sys_wait_h);
-use Errno qw(EINTR EAGAIN EWOULDBLOCK);
+use Errno qw(EINTR EAGAIN EWOULDBLOCK EPIPE);
 
 my ($capture_dir, $real_claude, @cmd_args) = @ARGV;
 
@@ -177,7 +177,10 @@ sub descendants_of {
 
 pipe(my $rd, my $wr) or do {
   print STDERR "paperclip-claude-capture: aviso: pipe falló ($!); ejecutando directo\n";
-  close($cap_fh) if $cap_ok;
+  if ($cap_ok) {
+    close($cap_fh);
+    unlink($stream_path, $meta_path);
+  }
   exec($real_claude, @cmd_args) or exit 127;
 };
 
@@ -185,7 +188,10 @@ pipe(my $sig_rd, my $sig_wr) or do {
   print STDERR "paperclip-claude-capture: aviso: pipe de señales falló ($!); ejecutando directo\n";
   close($rd);
   close($wr);
-  close($cap_fh) if $cap_ok;
+  if ($cap_ok) {
+    close($cap_fh);
+    unlink($stream_path, $meta_path);
+  }
   exec($real_claude, @cmd_args) or exit 127;
 };
 set_nonblock($sig_rd);
@@ -194,6 +200,7 @@ set_nonblock($sig_wr);
 my @pending_sigs;
 my $pid;
 
+$SIG{PIPE} = "IGNORE";
 $SIG{CHLD} = sub {
   syswrite($sig_wr, "C", 1);
 };
@@ -207,17 +214,20 @@ for my $sig (qw(INT TERM HUP)) {
 $pid = fork();
 if (!defined $pid) {
   print STDERR "paperclip-claude-capture: aviso: fork falló ($!); ejecutando directo\n";
-  $SIG{$_} = "DEFAULT" for qw(INT TERM HUP CHLD);
+  $SIG{$_} = "DEFAULT" for qw(INT TERM HUP CHLD PIPE);
   close($rd);
   close($wr);
   close($sig_rd);
   close($sig_wr);
-  close($cap_fh) if $cap_ok;
+  if ($cap_ok) {
+    close($cap_fh);
+    unlink($stream_path, $meta_path);
+  }
   exec($real_claude, @cmd_args) or exit 127;
 }
 
 if ($pid == 0) {
-  $SIG{$_} = "DEFAULT" for qw(INT TERM HUP CHLD);
+  $SIG{$_} = "DEFAULT" for qw(INT TERM HUP CHLD PIPE);
   close($rd);
   close($sig_rd);
   close($sig_wr);
@@ -233,107 +243,112 @@ close($wr);
 binmode(STDOUT);
 set_nonblock($rd);
 
-sub forward_chunk {
+my $OUT_BUF_LIMIT = 65536;
+my $MAX_POST_EXIT_DRAIN = 1048576;
+my $STDOUT_CHUNK = (-p STDOUT) ? 512 : 8192;
+my $out_buf = "";
+my $stdout_closed = 0;
+my $child_done = 0;
+my $status = 0;
+my $rd_eof = 0;
+my $post_term_sig;
+
+sub write_capture {
   my ($buf_ref, $n) = @_;
-  my $off = 0;
-  while ($off < $n) {
-    my $w = syswrite(STDOUT, $$buf_ref, $n - $off, $off);
-    if (!defined $w) {
+  return unless $cap_ok;
+  my $coff = 0;
+  while ($coff < $n) {
+    my $cw = syswrite($cap_fh, $$buf_ref, $n - $coff, $coff);
+    if (!defined $cw) {
       next if $!{EINTR};
+      print STDERR "paperclip-claude-capture: aviso: error al escribir captura ($!); la corrida sigue\n";
+      close($cap_fh);
+      $cap_ok = 0;
       last;
     }
-    $off += $w;
+    $coff += $cw;
   }
+}
 
-  if ($cap_ok) {
-    my $coff = 0;
-    while ($coff < $n) {
-      my $cw = syswrite($cap_fh, $$buf_ref, $n - $coff, $coff);
-      if (!defined $cw) {
-        next if $!{EINTR};
-        print STDERR "paperclip-claude-capture: aviso: error al escribir captura ($!); la corrida sigue\n";
-        close($cap_fh);
-        $cap_ok = 0;
-        last;
-      }
-      $coff += $cw;
-    }
-  }
+sub signal_tree {
+  my ($sig) = @_;
+  my @desc = descendants_of($pid);
+  kill($sig, $pid, @desc);
+  my @desc2 = descendants_of($pid);
+  kill($sig, @desc2) if @desc2;
 }
 
 sub forward_pending_signals {
   while (@pending_sigs) {
     my $sig = shift @pending_sigs;
-    my @desc = descendants_of($pid);
-    kill($sig, @desc, $pid);
+    signal_tree($sig);
   }
+}
+
+sub drain_sig_pipe {
+  my $junk = "";
+  while (1) {
+    my $sn = sysread($sig_rd, $junk, 64);
+    last if !defined($sn) || $sn == 0;
+  }
+}
+
+sub flush_stdout_once {
+  return 0 if $stdout_closed || length($out_buf) == 0;
+  my $chunk_len = length($out_buf) < $STDOUT_CHUNK ? length($out_buf) : $STDOUT_CHUNK;
+  my $w = syswrite(STDOUT, $out_buf, $chunk_len);
+  if (!defined $w) {
+    return 0 if $!{EINTR} || $!{EAGAIN} || $!{EWOULDBLOCK};
+    $stdout_closed = 1;
+    $out_buf = "";
+    if ($!{EPIPE} && !$child_done) {
+      if (!$rd_eof) {
+        $rd_eof = 1;
+        close($rd) if defined fileno($rd);
+      }
+      signal_tree("PIPE");
+    }
+    return 0;
+  }
+  if ($w > 0) {
+    substr($out_buf, 0, $w, "");
+    return 1;
+  }
+  return 0;
+}
+
+sub flush_stdout_until_below {
+  my ($target_len) = @_;
+  while (!$stdout_closed && length($out_buf) >= $target_len) {
+    if (@pending_sigs) {
+      $post_term_sig = shift @pending_sigs;
+      return 0;
+    }
+    my $rin = "";
+    vec($rin, fileno($sig_rd), 1) = 1;
+    my $win = "";
+    vec($win, fileno(STDOUT), 1) = 1;
+    my $nf = select(my $rout = $rin, my $wout = $win, undef, 0.05);
+    if ($nf < 0) {
+      next if $!{EINTR};
+      return 0;
+    }
+    if (vec($rout, fileno($sig_rd), 1)) {
+      drain_sig_pipe();
+    }
+    if (@pending_sigs) {
+      $post_term_sig = shift @pending_sigs;
+      return 0;
+    }
+    if (vec($wout, fileno(STDOUT), 1)) {
+      flush_stdout_once();
+    }
+  }
+  return 1;
 }
 
 my $buf = "";
-my $child_done = 0;
-my $status = 0;
-my $rd_eof = 0;
 
-while (!$child_done && !$rd_eof) {
-  forward_pending_signals();
-
-  my $w = waitpid($pid, WNOHANG);
-  if ($w == $pid || $w == -1) {
-    $status = ($w == $pid) ? $? : 0;
-    $child_done = 1;
-    last;
-  }
-
-  my $rin = "";
-  vec($rin, fileno($rd), 1) = 1;
-  vec($rin, fileno($sig_rd), 1) = 1;
-  my $nfound = select(my $rout = $rin, undef, undef, undef);
-  if ($nfound < 0) {
-    next if $!{EINTR};
-    last;
-  }
-
-  if (vec($rout, fileno($sig_rd), 1)) {
-    my $junk = "";
-    while (1) {
-      my $sn = sysread($sig_rd, $junk, 64);
-      last if !defined($sn) || $sn == 0;
-    }
-  }
-
-  if (vec($rout, fileno($rd), 1)) {
-    while (1) {
-      my $n = sysread($rd, $buf, 8192);
-      if (!defined $n) {
-        next if $!{EINTR};
-        last if $!{EAGAIN} || $!{EWOULDBLOCK};
-        $rd_eof = 1;
-        last;
-      }
-      if ($n == 0) {
-        $rd_eof = 1;
-        last;
-      }
-      forward_chunk(\$buf, $n);
-    }
-  }
-}
-
-# Drenar cualquier byte ya encolado en el pipe tras la salida del hijo (sin bloquear si un nieto retiene stdout).
-if (!$rd_eof) {
-  while (1) {
-    my $n = sysread($rd, $buf, 8192);
-    if (!defined $n) {
-      next if $!{EINTR};
-      last if $!{EAGAIN} || $!{EWOULDBLOCK};
-      last;
-    }
-    last if $n == 0;
-    forward_chunk(\$buf, $n);
-  }
-}
-
-# Si el hijo cerró stdout antes de terminar, seguimos esperando su salida y propagando señales.
 while (!$child_done) {
   forward_pending_signals();
 
@@ -346,22 +361,96 @@ while (!$child_done) {
 
   my $rin = "";
   vec($rin, fileno($sig_rd), 1) = 1;
-  my $nfound = select(my $rout = $rin, undef, undef, undef);
+  my $want_read = !$rd_eof && ($stdout_closed || length($out_buf) < $OUT_BUF_LIMIT);
+  vec($rin, fileno($rd), 1) = 1 if $want_read;
+
+  my $win = "";
+  my $want_write = !$stdout_closed && length($out_buf) > 0;
+  vec($win, fileno(STDOUT), 1) = 1 if $want_write;
+
+  my $nfound = select(my $rout = $rin, my $wout = $win, undef, 0.05);
   if ($nfound < 0) {
     next if $!{EINTR};
     last;
   }
 
   if (vec($rout, fileno($sig_rd), 1)) {
-    my $junk = "";
-    while (1) {
-      my $sn = sysread($sig_rd, $junk, 64);
-      last if !defined($sn) || $sn == 0;
+    drain_sig_pipe();
+  }
+  forward_pending_signals();
+
+  if ($want_write && vec($wout, fileno(STDOUT), 1)) {
+    flush_stdout_once();
+  }
+
+  if ($want_read && vec($rout, fileno($rd), 1)) {
+    while (!$rd_eof && ($stdout_closed || length($out_buf) < $OUT_BUF_LIMIT)) {
+      my $n = sysread($rd, $buf, 8192);
+      if (!defined $n) {
+        next if $!{EINTR};
+        last if $!{EAGAIN} || $!{EWOULDBLOCK};
+        $rd_eof = 1;
+        last;
+      }
+      if ($n == 0) {
+        $rd_eof = 1;
+        last;
+      }
+      write_capture(\$buf, $n);
+      $out_buf .= substr($buf, 0, $n) unless $stdout_closed;
     }
   }
 }
 
-close($rd);
+if (!$child_done) {
+  my $w = waitpid($pid, 0);
+  $status = ($w == $pid) ? $? : 0;
+  $child_done = 1;
+}
+
+my $killed_by_sig = $status & 127;
+
+# Drenar cualquier byte ya encolado en el pipe tras la salida del hijo (sin bloquear si un nieto retiene stdout, y con tope).
+if (!$rd_eof) {
+  my $drained = 0;
+  while (!$rd_eof && $drained < $MAX_POST_EXIT_DRAIN) {
+    my $n = sysread($rd, $buf, 8192);
+    if (!defined $n) {
+      next if $!{EINTR};
+      last if $!{EAGAIN} || $!{EWOULDBLOCK};
+      $rd_eof = 1;
+      last;
+    }
+    if ($n == 0) {
+      $rd_eof = 1;
+      last;
+    }
+    $drained += $n;
+    write_capture(\$buf, $n);
+    $out_buf .= substr($buf, 0, $n) unless $stdout_closed;
+
+    if (!$killed_by_sig && !$stdout_closed && length($out_buf) >= $OUT_BUF_LIMIT) {
+      last unless flush_stdout_until_below($OUT_BUF_LIMIT / 2);
+    }
+  }
+}
+
+# Vaciar el buffer pendiente hacia STDOUT. Si el hijo murió por señal, no quedar bloqueado si STDOUT está lleno.
+if (!$stdout_closed && length($out_buf) > 0) {
+  if ($killed_by_sig) {
+    while (!$stdout_closed && length($out_buf) > 0) {
+      my $win = "";
+      vec($win, fileno(STDOUT), 1) = 1;
+      my $nf = select(undef, my $wout = $win, undef, 0);
+      last if !defined($nf) || $nf <= 0 || !vec($wout, fileno(STDOUT), 1);
+      last unless flush_stdout_once();
+    }
+  } else {
+    flush_stdout_until_below(1);
+  }
+}
+
+close($rd) if defined fileno($rd);
 close($sig_rd);
 close($sig_wr);
 if ($cap_ok) {
@@ -371,14 +460,15 @@ if ($cap_ok) {
 }
 
 my $finished_at = utc_now();
-my $exit_code = ($status & 127) ? (128 + ($status & 127)) : ($status >> 8);
+my %sig_num = (HUP => 1, INT => 2, TERM => 15);
+my $sig = ($status & 127) ? ($status & 127) : (defined $post_term_sig ? ($sig_num{$post_term_sig} // 15) : 0);
+my $exit_code = $sig ? (128 + $sig) : ($status >> 8);
 write_meta($meta_path, $started_at, $finished_at, $exit_code);
 
-if ($status & 127) {
-  my $sig = $status & 127;
-  $SIG{$_} = "DEFAULT" for qw(INT TERM HUP CHLD);
+if ($sig) {
+  $SIG{$_} = "DEFAULT" for qw(INT TERM HUP CHLD PIPE);
   kill($sig, $$);
   exit(128 + $sig);
 }
 exit($exit_code);
-' "$capture_dir" "$real_claude" "$@"
+' -- "$capture_dir" "$real_claude" "$@"
