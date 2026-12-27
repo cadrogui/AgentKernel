@@ -777,6 +777,7 @@ fn nested_cli_parsed_with_redirects(
                 piped_base: false,
                 in_background: false,
                 group: None,
+                cwd_group: None,
                 stage: None,
                 deferred_scope: None,
                 parent_builtin: None,

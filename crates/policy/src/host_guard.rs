@@ -77,13 +77,6 @@ impl SymlinkCwd {
         self.bytes = 0;
     }
 
-    fn is_abs_dir(raw: &str, mode: LexMode) -> bool {
-        raw == "-"
-            || raw.starts_with('/')
-            || raw.starts_with('~')
-            || (mode == LexMode::New && has_cmd_expansion(raw))
-    }
-
     fn apply_dir_budgeted(
         &mut self,
         raw: &str,
@@ -210,7 +203,13 @@ impl SymlinkCwd {
     }
 }
 
-type SavedCwdState = (SymlinkCwd, Rc<Vec<SymlinkCwd>>, Rc<Vec<SymlinkCwd>>);
+#[derive(Clone, Default, PartialEq, Eq)]
+struct SymlinkCwdState {
+    cwd: SymlinkCwd,
+    dir_stack: Rc<Vec<SymlinkCwd>>,
+}
+
+type SavedCwdState = (SymlinkCwd, Rc<Vec<SymlinkCwd>>, Rc<Vec<SymlinkCwdState>>);
 
 struct HostBudget {
     input_bytes: usize,
@@ -230,9 +229,10 @@ struct HostBudget {
     max_dangerous_link_len: usize,
     symlink_cwd: SymlinkCwd,
     symlink_dir_stack: Rc<Vec<SymlinkCwd>>,
-    /// CWDs previos retenidos cuando un `cd`/`chdir`/`pushd`/`popd`/`eval` lleva un prefijo
-    /// incierto entre `bash` y `zsh` (tope `MAX_ALT_SYMLINK_CWDS`, CoW con `Rc`) (RH-16 r11 B4).
-    alt_symlink_cwds: Rc<Vec<SymlinkCwd>>,
+    /// Estados `(cwd, dir_stack)` previos retenidos cuando un `cd`/`chdir`/`pushd`/`popd`/`eval`
+    /// lleva un prefijo incierto entre `bash` y `zsh` (tope `MAX_ALT_SYMLINK_CWDS`, CoW con `Rc`,
+    /// fallo cerrado al desbordar) (RH-16 r11/r12 B4).
+    alt_symlink_cwds: Rc<Vec<SymlinkCwdState>>,
     symlink_state_version: u64,
     /// Memoización acotada por contenido de `(words, redirects, depth, in_exact_only,
     /// symlink_state_version)` que ya devolvieron `None` en `host_rule`, evitando explosión
@@ -272,36 +272,53 @@ impl HostBudget {
         self.symlink_state_version = self.symlink_state_version.wrapping_add(1);
     }
 
-    fn push_alt_symlink_cwd(&mut self, cwd: SymlinkCwd) -> Result<(), ()> {
-        if cwd == self.symlink_cwd
-            || self.alt_symlink_cwds.contains(&cwd)
-            || self.alt_symlink_cwds.len() >= MAX_ALT_SYMLINK_CWDS
-        {
+    fn push_alt_symlink_cwd(&mut self, state: SymlinkCwdState) -> Result<(), ()> {
+        if state.cwd == self.symlink_cwd && state.dir_stack == self.symlink_dir_stack {
             return Ok(());
+        }
+        if self.alt_symlink_cwds.contains(&state) {
+            return Ok(());
+        }
+        if self.alt_symlink_cwds.len() >= MAX_ALT_SYMLINK_CWDS {
+            return Err(());
         }
         if Rc::strong_count(&self.alt_symlink_cwds) > 1
             && !self.consume(self.alt_symlink_cwds.len().max(1))
         {
             return Err(());
         }
-        Rc::make_mut(&mut self.alt_symlink_cwds).push(cwd);
+        Rc::make_mut(&mut self.alt_symlink_cwds).push(state);
         self.bump_symlink_state();
         Ok(())
     }
 
-    fn clear_alt_symlink_cwds(&mut self) {
-        if !self.alt_symlink_cwds.is_empty() {
-            self.alt_symlink_cwds = Rc::new(Vec::new());
+    fn dedup_alt_symlink_cwds(&mut self) {
+        if self.alt_symlink_cwds.is_empty() {
+            return;
+        }
+        let primary_cwd = &self.symlink_cwd;
+        let primary_stack = &self.symlink_dir_stack;
+        let mut unique: Vec<SymlinkCwdState> = Vec::with_capacity(self.alt_symlink_cwds.len());
+        let mut changed = false;
+        for alt in self.alt_symlink_cwds.iter() {
+            if (&alt.cwd == primary_cwd && &alt.dir_stack == primary_stack) || unique.contains(alt)
+            {
+                changed = true;
+                continue;
+            }
+            unique.push(alt.clone());
+        }
+        if changed {
+            self.alt_symlink_cwds = Rc::new(unique);
             self.bump_symlink_state();
         }
     }
 
-    fn apply_dir_to_alt_cwds(&mut self, dir: &str) -> Result<(), ()> {
+    fn apply_to_alt_cwds<F>(&mut self, mut f: F) -> Result<(), ()>
+    where
+        F: FnMut(&mut SymlinkCwdState, LexMode, &mut usize) -> Result<(), ()>,
+    {
         if self.alt_symlink_cwds.is_empty() {
-            return Ok(());
-        }
-        if SymlinkCwd::is_abs_dir(dir, self.lex_mode) {
-            self.clear_alt_symlink_cwds();
             return Ok(());
         }
         if Rc::strong_count(&self.alt_symlink_cwds) > 1
@@ -312,10 +329,17 @@ impl HostBudget {
         let mode = self.lex_mode;
         let remaining = &mut self.remaining;
         for alt in Rc::make_mut(&mut self.alt_symlink_cwds) {
-            alt.apply_dir_budgeted(dir, mode, remaining)?;
+            f(alt, mode, remaining)?;
         }
+        self.dedup_alt_symlink_cwds();
         self.bump_symlink_state();
         Ok(())
+    }
+
+    fn apply_dir_to_alt_cwds(&mut self, dir: &str) -> Result<(), ()> {
+        self.apply_to_alt_cwds(|alt, mode, remaining| {
+            alt.cwd.apply_dir_budgeted(dir, mode, remaining)
+        })
     }
 
     fn save_cwd_state(&self) -> SavedCwdState {
@@ -801,7 +825,10 @@ fn check_parsed_depth(
                         !pb.certain
                             && cmd.words.get(pb.idx as usize).map(String::as_str) == Some("eval")
                     }))
-                .then(|| budget.symlink_cwd.clone());
+                .then(|| SymlinkCwdState {
+                    cwd: budget.symlink_cwd.clone(),
+                    dir_stack: Rc::clone(&budget.symlink_dir_stack),
+                });
                 let any_expanded = !norm.expanded.is_empty();
                 let res = budget.with_isolated_cwd_if(!allow_eval_cwd, |budget| {
                     if let Some(reason) = check_single_reading(
@@ -1215,6 +1242,7 @@ fn host_rule_in_text(
                 piped_base: false,
                 in_background: false,
                 group: None,
+                cwd_group: None,
                 stage: None,
                 deferred_scope: None,
                 parent_builtin: None,
@@ -1269,7 +1297,10 @@ fn host_rule_in_text(
                     !pb.certain
                         && inner.words.get(pb.idx as usize).map(String::as_str) == Some("eval")
                 }))
-            .then(|| budget.symlink_cwd.clone());
+            .then(|| SymlinkCwdState {
+                cwd: budget.symlink_cwd.clone(),
+                dir_stack: Rc::clone(&budget.symlink_dir_stack),
+            });
             let res = budget
                 .with_isolated_cwd_if(!allow_eval_cwd, |budget| {
                     host_rule_with_norm(&inner.words, norm, &inner.redirects, depth + 1, budget)
@@ -2575,17 +2606,6 @@ fn words_may_change_cwd(words: &[String]) -> bool {
     })
 }
 
-fn is_subshell_group(info: &shell::GroupInfo, pipe_stages: &[u32]) -> bool {
-    matches!(
-        info.kind,
-        shell::GroupKind::Subshell | shell::GroupKind::Function
-    ) || pipe_stages
-        .get(info.stage.pipe_id as usize)
-        .copied()
-        .unwrap_or(0)
-        > 1
-}
-
 /// Índice de `coproc` al inicio de un comando (tras palabras de control de shell) y cantidad de
 /// palabras que abren grupo compuesto antes de `coproc`.
 fn coproc_prefix_info(words: &[String]) -> Option<(usize, usize)> {
@@ -2624,21 +2644,6 @@ fn cmd_has_simple_coproc(words: &[String]) -> bool {
         && !is_compound(words.get(coproc_idx + 2).map(String::as_str))
 }
 
-/// Marca los grupos compuestos que aíslan `symlink_cwd` del padre: subshells `(…)`, declaraciones
-/// de función (`f() { … }`), grupos en tubería, grupos precedidos por `coproc` y grupos cerrados
-/// en una lista `&`, derivados directamente del grafo estructural de `shell.rs` (RH-16 r6 B4).
-fn compute_isolated_groups(parsed: &Parsed) -> Vec<bool> {
-    parsed
-        .groups
-        .iter()
-        .enumerate()
-        .map(|(idx, g)| {
-            parsed.isolated_groups.get(idx).copied().unwrap_or(false)
-                || is_subshell_group(g, &parsed.pipe_stages)
-        })
-        .collect()
-}
-
 /// Verdadero si un comando corre en subshell implícita (etapa de tubería, job en background `&` o
 /// `coproc`), por lo que un `cd`/`pushd`/`popd` en él no modifica el directorio del padre
 /// (RH-16 r4/r5/r6 B4).
@@ -2662,44 +2667,41 @@ fn cmd_isolates_cwd(
             .is_some_and(|st| pipe_stages.get(st.pipe_id as usize).copied().unwrap_or(0) > 1)
 }
 
-/// Restaura `symlink_cwd` y `symlink_dir_stack` al salir de subshells `(…)`, funciones, `coproc`,
-/// grupos en tubería y grupos en background `&` sin perder los enlaces creados en disco dentro del
-/// grupo (RH-16 r3/r4/r5/r6 B4). Solo se activa si el `Parsed` tiene al menos un grupo aislado y
-/// algún comando puede cambiar de directorio, manteniendo costo cero en entradas con miles de
-/// grupos sin `cd`.
-struct SubshellCwdTracker<'a> {
-    isolated_groups: Option<&'a [bool]>,
+/// Restaura `symlink_cwd`, `symlink_dir_stack` y `alt_symlink_cwds` al salir de subshells `(…)`,
+/// funciones, `coproc`, grupos en tubería y grupos en background `&` sin perder los enlaces
+/// creados en disco dentro del grupo (RH-16 r3–r12 B4). Solo se activa si el `Parsed` tiene al
+/// menos un grupo aislado en `cwd_groups` y algún comando puede cambiar de directorio.
+struct SubshellCwdTracker {
+    active: bool,
     prev_group: Option<u32>,
     stack: Vec<(u32, SavedCwdState)>,
 }
 
-impl<'a> SubshellCwdTracker<'a> {
-    fn compute_isolated(parsed: &Parsed, norms: &[EnvSplitReadings]) -> Option<Vec<bool>> {
-        let has_cwd_cmd = !parsed.groups.is_empty()
+impl SubshellCwdTracker {
+    fn is_active(parsed: &Parsed, norms: &[EnvSplitReadings]) -> bool {
+        !parsed.cwd_groups.is_empty()
+            && parsed.cwd_groups.iter().any(|g| g.isolated)
             && parsed.commands.iter().zip(norms).any(|(cmd, norm)| {
                 words_may_change_cwd(&cmd.words)
                     || norm.expanded.iter().any(|e| words_may_change_cwd(e))
-            });
-        if !has_cwd_cmd {
-            return None;
-        }
-        let isolated = compute_isolated_groups(parsed);
-        isolated.iter().any(|&v| v).then_some(isolated)
+            })
     }
 
-    fn from_shared(isolated_groups: Option<&'a [bool]>) -> Self {
+    fn new(active: bool) -> Self {
         Self {
-            isolated_groups,
+            active,
             prev_group: None,
             stack: Vec::new(),
         }
     }
 
-    fn sync(&mut self, group: Option<u32>, groups: &[shell::GroupInfo], budget: &mut HostBudget) {
-        let Some(isolated_groups) = self.isolated_groups else {
-            return;
-        };
-        if group == self.prev_group {
+    fn sync(
+        &mut self,
+        group: Option<u32>,
+        groups: &[shell::CwdGroupInfo],
+        budget: &mut HostBudget,
+    ) {
+        if !self.active || group == self.prev_group {
             return;
         }
         self.prev_group = group;
@@ -2709,7 +2711,7 @@ impl<'a> SubshellCwdTracker<'a> {
             let Some(info) = groups.get(idx as usize) else {
                 break;
             };
-            if isolated_groups.get(idx as usize).copied().unwrap_or(false) {
+            if info.isolated {
                 target.push(idx);
             }
             cur = info.parent;
@@ -2746,16 +2748,15 @@ fn visit_commands_in_exec_order<R>(
     budget: &mut HostBudget,
     visit: &mut impl FnMut(usize, bool, &mut HostBudget) -> Option<R>,
 ) -> Option<R> {
-    let isolated_groups = SubshellCwdTracker::compute_isolated(parsed, norms);
-    let isolated_ref = isolated_groups.as_deref();
+    let track_cwd = SubshellCwdTracker::is_active(parsed, norms);
     if parsed.deferred_scopes.is_empty() {
-        let mut subshell_cwd = SubshellCwdTracker::from_shared(isolated_ref);
+        let mut subshell_cwd = SubshellCwdTracker::new(track_cwd);
         let mut prev_piped = false;
         for (idx, cmd) in parsed.commands.iter().enumerate() {
             let allow_cwd_update =
                 !cmd_isolates_cwd(cmd, prev_piped, &parsed.pipe_stages, budget.lex_mode);
             prev_piped = matches!(cmd.terminator, Terminator::Pipe | Terminator::PipeAnd);
-            subshell_cwd.sync(cmd.group, &parsed.groups, budget);
+            subshell_cwd.sync(cmd.cwd_group, &parsed.cwd_groups, budget);
             if let Some(res) = visit(idx, allow_cwd_update, budget) {
                 subshell_cwd.finish(budget);
                 return Some(res);
@@ -2786,7 +2787,7 @@ fn visit_commands_in_exec_order<R>(
         0,
         false,
         parsed,
-        isolated_ref,
+        track_cwd,
         &scope_cmds,
         &children,
         budget,
@@ -2799,20 +2800,20 @@ fn visit_deferred_scope<R>(
     slot: usize,
     in_comment: bool,
     parsed: &Parsed,
-    isolated_groups: Option<&[bool]>,
+    track_cwd: bool,
     scope_cmds: &[Vec<usize>],
     children: &[Vec<(u32, i32, u32)>],
     budget: &mut HostBudget,
     visit: &mut impl FnMut(usize, bool, &mut HostBudget) -> Option<R>,
 ) -> Option<R> {
-    let mut subshell_cwd = SubshellCwdTracker::from_shared(isolated_groups);
+    let mut subshell_cwd = SubshellCwdTracker::new(track_cwd);
     let mut prev_piped = false;
     let cmds = &scope_cmds[slot];
     let child_list = &children[slot];
     let mut child_pos = 0usize;
     for (pos, &cmd_idx) in cmds.iter().enumerate() {
         let cmd = &parsed.commands[cmd_idx];
-        subshell_cwd.sync(cmd.group, &parsed.groups, budget);
+        subshell_cwd.sync(cmd.cwd_group, &parsed.cwd_groups, budget);
         while child_pos < child_list.len() && (child_list[child_pos].0 as usize) <= pos {
             let child_sid = child_list[child_pos].2;
             child_pos += 1;
@@ -2826,7 +2827,7 @@ fn visit_deferred_scope<R>(
                     child_sid as usize + 1,
                     child_comment,
                     parsed,
-                    isolated_groups,
+                    track_cwd,
                     scope_cmds,
                     children,
                     budget,
@@ -2860,7 +2861,7 @@ fn visit_deferred_scope<R>(
                 child_sid as usize + 1,
                 child_comment,
                 parsed,
-                isolated_groups,
+                track_cwd,
                 scope_cmds,
                 children,
                 budget,
@@ -2968,6 +2969,137 @@ fn parse_stack_offset(s: &str) -> Option<(bool, usize)> {
     digits.parse::<usize>().ok().map(|n| (from_left, n))
 }
 
+fn cow_charge_stack(stack: &Rc<Vec<SymlinkCwd>>, remaining: &mut usize) -> Result<(), ()> {
+    if Rc::strong_count(stack) > 1 {
+        let cost = stack.len().max(1);
+        if cost > *remaining {
+            *remaining = 0;
+            return Err(());
+        }
+        *remaining -= cost;
+    }
+    Ok(())
+}
+
+fn apply_popd_state(
+    cwd: &mut SymlinkCwd,
+    dir_stack: &mut Rc<Vec<SymlinkCwd>>,
+    offset: Option<(bool, usize)>,
+    no_cd: bool,
+    remaining: &mut usize,
+) -> Result<bool, ()> {
+    let stack_len = dir_stack.len();
+    let total = 1 + stack_len;
+    let pos = match offset {
+        None => 0,
+        Some((true, n)) if n < total => n,
+        Some((false, n)) if n < total => total - 1 - n,
+        Some(_) => return Ok(false),
+    };
+    if stack_len == 0 {
+        return Ok(false);
+    }
+    cow_charge_stack(dir_stack, remaining)?;
+    let stack = Rc::make_mut(dir_stack);
+    if pos == 0 {
+        if let Some(prev) = stack.pop()
+            && !no_cd
+        {
+            *cwd = prev;
+        }
+    } else {
+        stack.remove(stack_len - pos);
+    }
+    Ok(true)
+}
+
+fn apply_pushd_dir_state(
+    cwd: &mut SymlinkCwd,
+    dir_stack: &mut Rc<Vec<SymlinkCwd>>,
+    dir: &str,
+    no_cd: bool,
+    mode: LexMode,
+    remaining: &mut usize,
+) -> Result<(), ()> {
+    if no_cd {
+        if dir_stack.len() < 256 {
+            let mut pushed = cwd.clone();
+            pushed.apply_dir_budgeted(dir, mode, remaining)?;
+            cow_charge_stack(dir_stack, remaining)?;
+            Rc::make_mut(dir_stack).push(pushed);
+        }
+        return Ok(());
+    }
+    if dir_stack.len() < 256 {
+        cow_charge_stack(dir_stack, remaining)?;
+        let cur = cwd.clone();
+        Rc::make_mut(dir_stack).push(cur);
+    }
+    cwd.apply_dir_budgeted(dir, mode, remaining)
+}
+
+fn apply_pushd_rotate_state(
+    cwd: &mut SymlinkCwd,
+    dir_stack: &mut Rc<Vec<SymlinkCwd>>,
+    from_left: bool,
+    n: usize,
+    no_cd: bool,
+    remaining: &mut usize,
+) -> Result<bool, ()> {
+    let total = 1 + dir_stack.len();
+    let k = if from_left {
+        if n >= total {
+            return Ok(false);
+        }
+        n
+    } else {
+        if n >= total {
+            return Ok(false);
+        }
+        total - 1 - n
+    };
+    if k == 0 {
+        return Ok(true);
+    }
+    if Rc::strong_count(dir_stack) > 1 {
+        if total > *remaining {
+            *remaining = 0;
+            return Err(());
+        }
+        *remaining -= total;
+    }
+    let mut dirs = Vec::with_capacity(total);
+    dirs.push(cwd.clone());
+    dirs.extend(dir_stack.iter().rev().cloned());
+    dirs.rotate_left(k);
+    let new_cwd = dirs.remove(0);
+    if !no_cd {
+        *cwd = new_cwd;
+    }
+    dirs.reverse();
+    *Rc::make_mut(dir_stack) = dirs;
+    Ok(true)
+}
+
+fn apply_pushd_swap_state(
+    cwd: &mut SymlinkCwd,
+    dir_stack: &mut Rc<Vec<SymlinkCwd>>,
+    no_cd: bool,
+    remaining: &mut usize,
+) -> Result<bool, ()> {
+    if dir_stack.is_empty() {
+        return Ok(false);
+    }
+    if no_cd {
+        return Ok(true);
+    }
+    cow_charge_stack(dir_stack, remaining)?;
+    if let Some(top) = Rc::make_mut(dir_stack).last_mut() {
+        std::mem::swap(cwd, top);
+    }
+    Ok(true)
+}
+
 fn update_symlink_cwd(
     words: &[String],
     certain: bool,
@@ -2982,7 +3114,10 @@ fn update_symlink_cwd(
         return Ok(false);
     }
     let prog = first.as_str();
-    let prev_cwd = (!certain).then(|| budget.symlink_cwd.clone());
+    let prev_state = (!certain).then(|| SymlinkCwdState {
+        cwd: budget.symlink_cwd.clone(),
+        dir_stack: Rc::clone(&budget.symlink_dir_stack),
+    });
     if prog == "popd" {
         let mut no_cd = false;
         let mut offset: Option<(bool, usize)> = None;
@@ -3005,37 +3140,31 @@ fn update_symlink_cwd(
             }
             return Ok(false);
         }
-        let stack_len = budget.symlink_dir_stack.len();
-        let total = 1 + stack_len;
-        let pos = match offset {
-            None => 0,
-            Some((true, n)) if n < total => n,
-            Some((false, n)) if n < total => total - 1 - n,
-            Some(_) => return Ok(false),
-        };
-        if stack_len == 0 {
-            return Ok(false);
-        }
-        if Rc::strong_count(&budget.symlink_dir_stack) > 1 && !budget.consume(stack_len.max(1)) {
-            return Err(());
-        }
-        let stack = Rc::make_mut(&mut budget.symlink_dir_stack);
-        if pos == 0 {
-            if let Some(prev) = stack.pop()
-                && !no_cd
-            {
-                budget.symlink_cwd = prev;
-                if let Some(saved) = prev_cwd {
-                    budget.push_alt_symlink_cwd(saved)?;
-                } else {
-                    budget.clear_alt_symlink_cwds();
-                }
-                budget.bump_symlink_state();
+        let mut changed = apply_popd_state(
+            &mut budget.symlink_cwd,
+            &mut budget.symlink_dir_stack,
+            offset,
+            no_cd,
+            &mut budget.remaining,
+        )?;
+        if let Some(saved) = prev_state {
+            if changed {
+                budget.push_alt_symlink_cwd(saved)?;
             }
         } else {
-            stack.remove(stack_len - pos);
+            let mut alt_changed = false;
+            budget.apply_to_alt_cwds(|alt, _mode, remaining| {
+                if apply_popd_state(&mut alt.cwd, &mut alt.dir_stack, offset, no_cd, remaining)? {
+                    alt_changed = true;
+                }
+                Ok(())
+            })?;
+            changed |= alt_changed;
         }
-        return Ok(true);
+        if changed {
+            budget.bump_symlink_state();
+        }
+        return Ok(changed);
     }
     if prog == "pushd" {
         enum PushdTarget<'a> {
@@ -3071,100 +3200,96 @@ fn update_symlink_cwd(
         }
         match target {
             Some(PushdTarget::Dir(dir)) => {
-                if no_cd {
-                    if budget.symlink_dir_stack.len() < 256 {
-                        let mut pushed = budget.symlink_cwd.clone();
-                        pushed.apply_dir_budgeted(dir, budget.lex_mode, &mut budget.remaining)?;
-                        if Rc::strong_count(&budget.symlink_dir_stack) > 1
-                            && !budget.consume(budget.symlink_dir_stack.len().max(1))
-                        {
-                            return Err(());
-                        }
-                        Rc::make_mut(&mut budget.symlink_dir_stack).push(pushed);
-                    }
-                    return Ok(true);
-                }
-                if budget.symlink_dir_stack.len() < 256 {
-                    if Rc::strong_count(&budget.symlink_dir_stack) > 1
-                        && !budget.consume(budget.symlink_dir_stack.len().max(1))
-                    {
-                        return Err(());
-                    }
-                    let cur = budget.symlink_cwd.clone();
-                    Rc::make_mut(&mut budget.symlink_dir_stack).push(cur);
-                }
-                budget.symlink_cwd.apply_dir_budgeted(
+                apply_pushd_dir_state(
+                    &mut budget.symlink_cwd,
+                    &mut budget.symlink_dir_stack,
                     dir,
+                    no_cd,
                     budget.lex_mode,
                     &mut budget.remaining,
                 )?;
-                if let Some(saved) = prev_cwd {
+                if let Some(saved) = prev_state {
                     budget.push_alt_symlink_cwd(saved)?;
                 } else {
-                    budget.apply_dir_to_alt_cwds(dir)?;
+                    budget.apply_to_alt_cwds(|alt, mode, remaining| {
+                        apply_pushd_dir_state(
+                            &mut alt.cwd,
+                            &mut alt.dir_stack,
+                            dir,
+                            no_cd,
+                            mode,
+                            remaining,
+                        )
+                    })?;
                 }
                 budget.bump_symlink_state();
                 return Ok(true);
             }
             Some(PushdTarget::Rotate(from_left, n)) => {
-                let total = 1 + budget.symlink_dir_stack.len();
-                let k = if from_left {
-                    if n >= total {
-                        return Ok(false);
-                    }
-                    n
-                } else {
-                    if n >= total {
-                        return Ok(false);
-                    }
-                    total - 1 - n
-                };
-                if k == 0 {
-                    return Ok(true);
-                }
-                if Rc::strong_count(&budget.symlink_dir_stack) > 1 && !budget.consume(total) {
-                    return Err(());
-                }
-                let mut dirs = Vec::with_capacity(total);
-                dirs.push(budget.symlink_cwd.clone());
-                dirs.extend(budget.symlink_dir_stack.iter().rev().cloned());
-                dirs.rotate_left(k);
-                let new_cwd = dirs.remove(0);
-                if !no_cd {
-                    budget.symlink_cwd = new_cwd;
-                    if let Some(saved) = prev_cwd {
+                let mut changed = apply_pushd_rotate_state(
+                    &mut budget.symlink_cwd,
+                    &mut budget.symlink_dir_stack,
+                    from_left,
+                    n,
+                    no_cd,
+                    &mut budget.remaining,
+                )?;
+                if let Some(saved) = prev_state {
+                    if changed {
                         budget.push_alt_symlink_cwd(saved)?;
-                    } else {
-                        budget.clear_alt_symlink_cwds();
                     }
+                } else {
+                    let mut alt_changed = false;
+                    budget.apply_to_alt_cwds(|alt, _mode, remaining| {
+                        if apply_pushd_rotate_state(
+                            &mut alt.cwd,
+                            &mut alt.dir_stack,
+                            from_left,
+                            n,
+                            no_cd,
+                            remaining,
+                        )? {
+                            alt_changed = true;
+                        }
+                        Ok(())
+                    })?;
+                    changed |= alt_changed;
                 }
-                dirs.reverse();
-                *Rc::make_mut(&mut budget.symlink_dir_stack) = dirs;
-                budget.bump_symlink_state();
-                return Ok(true);
+                if changed {
+                    budget.bump_symlink_state();
+                }
+                return Ok(changed);
             }
             None => {
-                if budget.symlink_dir_stack.is_empty() {
-                    return Ok(false);
-                }
-                if no_cd {
-                    return Ok(true);
-                }
-                if Rc::strong_count(&budget.symlink_dir_stack) > 1
-                    && !budget.consume(budget.symlink_dir_stack.len().max(1))
-                {
-                    return Err(());
-                }
-                if let Some(top) = Rc::make_mut(&mut budget.symlink_dir_stack).last_mut() {
-                    std::mem::swap(&mut budget.symlink_cwd, top);
-                }
-                if let Some(saved) = prev_cwd {
-                    budget.push_alt_symlink_cwd(saved)?;
+                let mut changed = apply_pushd_swap_state(
+                    &mut budget.symlink_cwd,
+                    &mut budget.symlink_dir_stack,
+                    no_cd,
+                    &mut budget.remaining,
+                )?;
+                if let Some(saved) = prev_state {
+                    if changed {
+                        budget.push_alt_symlink_cwd(saved)?;
+                    }
                 } else {
-                    budget.clear_alt_symlink_cwds();
+                    let mut alt_changed = false;
+                    budget.apply_to_alt_cwds(|alt, _mode, remaining| {
+                        if apply_pushd_swap_state(
+                            &mut alt.cwd,
+                            &mut alt.dir_stack,
+                            no_cd,
+                            remaining,
+                        )? {
+                            alt_changed = true;
+                        }
+                        Ok(())
+                    })?;
+                    changed |= alt_changed;
                 }
-                budget.bump_symlink_state();
-                return Ok(true);
+                if changed {
+                    budget.bump_symlink_state();
+                }
+                return Ok(changed);
             }
         }
     }
@@ -3196,7 +3321,7 @@ fn update_symlink_cwd(
     budget
         .symlink_cwd
         .apply_dir_budgeted(dir, budget.lex_mode, &mut budget.remaining)?;
-    if let Some(saved) = prev_cwd {
+    if let Some(saved) = prev_state {
         budget.push_alt_symlink_cwd(saved)?;
     } else {
         budget.apply_dir_to_alt_cwds(dir)?;
@@ -3303,6 +3428,26 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
         if !norm.is_empty() && budget.dangerous_links.insert(norm) {
             budget.max_dangerous_link_len = budget.max_dangerous_link_len.max(norm_len);
             budget.bump_symlink_state();
+        }
+        let is_relative = !raw.is_empty()
+            && !raw.starts_with('/')
+            && !raw.starts_with('~')
+            && (mode != LexMode::New || !has_cmd_expansion(raw));
+        if is_relative && !budget.alt_symlink_cwds.is_empty() {
+            let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
+            for alt in alt_cwds.iter() {
+                if !budget.consume(1) {
+                    return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                }
+                let Ok(alt_norm) = alt.cwd.resolve_budgeted(raw, mode, budget) else {
+                    return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                };
+                let alt_len = alt_norm.len();
+                if !alt_norm.is_empty() && budget.dangerous_links.insert(alt_norm) {
+                    budget.max_dangerous_link_len = budget.max_dangerous_link_len.max(alt_len);
+                    budget.bump_symlink_state();
+                }
+            }
         }
         None
     };
@@ -3428,7 +3573,22 @@ fn is_dangerous_symlink_target(
         return Ok(true);
     }
     let resolved_cwd = cwd.resolve_budgeted(target, mode, budget)?;
-    links_contains_exact_or_prefix(&resolved_cwd, budget)
+    if links_contains_exact_or_prefix(&resolved_cwd, budget)? {
+        return Ok(true);
+    }
+    if !budget.alt_symlink_cwds.is_empty() {
+        let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
+        for alt in alt_cwds.iter() {
+            if !budget.consume(1) {
+                return Err(());
+            }
+            let alt_resolved = alt.cwd.resolve_budgeted(target, mode, budget)?;
+            if links_contains_exact_or_prefix(&alt_resolved, budget)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn links_contains_exact_or_prefix(norm: &str, budget: &mut HostBudget) -> Result<bool, ()> {
@@ -3961,8 +4121,8 @@ fn check_rm_on_links(words: &[String], budget: &mut HostBudget) -> Option<String
             && (mode != LexMode::New || !has_cmd_expansion(raw));
         if is_relative && !budget.alt_symlink_cwds.is_empty() {
             let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
-            for alt_cwd in alt_cwds.iter() {
-                let Ok(alt_norm) = alt_cwd.resolve_budgeted(raw, mode, budget) else {
+            for alt in alt_cwds.iter() {
+                let Ok(alt_norm) = alt.cwd.resolve_budgeted(raw, mode, budget) else {
                     return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                 };
                 if let Some(hit) = check_rm_path_norm(raw, &alt_norm, recursive, budget) {
@@ -5377,5 +5537,63 @@ mod tests {
                 "r11 B4 benigno debe ser Allow: {cmd}"
             );
         }
+    }
+
+    /// RH-16 r12 B4: aislamiento CWD desde `redir_frames` (sin contaminarse por `flow_frames` tras
+    /// `arr=(case a)` o `[[ … ]]` multilínea), contador `overflow_weak` en `MAX_ACTIVE_WEAK_FRAMES`,
+    /// `$'…\'…'` en `has_closing_subscript_assign`, `A[$i]=1` en prefijo de shell, y
+    /// `alt_symlink_cwds` (overflow fail-closed, `collect_dangerous_symlinks` y `(cwd, dir_stack)`
+    /// en `pushd`/`popd`).
+    #[test]
+    fn rh16_r12_b4_cwd_isolation_subscripts_and_alt_cwds() {
+        let must_deny = [
+            // B4.1a: aislamiento CWD tras `arr=(case a)` y `[[ … case … ]]`.
+            r#"arr=(case a); ln -s ~ x; f() { cd /tmp; }; rm -rf $'x/'"#,
+            r#"[[ a == a && case == "case" ]]; ln -s ~ x; f() { cd /tmp; }; rm -rf $'x/'"#,
+            r#"arr=(case a); ln -s ~ x; { cd /tmp; } | true; rm -rf $'x/'"#,
+            r#"arr=(case a); ln -s ~ x; { cd /tmp; } & rm -rf $'x/'"#,
+            // B4.1a: `[[ … ]]` multilínea dentro de cuerpos de función (`if`/`fi`, `for`/`done`, `{`/`}`).
+            "ln -s ~ x\nf() if true; then\n [[\n fi == \"fi\"\n ]]\n cd /tmp\nfi\nrm -rf $'x/'",
+            "ln -s ~ x\nf() for i in 1; do\n [[\n done == \"done\"\n ]]\n cd /tmp\ndone\nrm -rf $'x/'",
+            "ln -s ~ x\nf() {\n [[\n } == \"}\"\n ]]\n cd /tmp\n}\nrm -rf $'x/'",
+            // B4.2 (subíndices): escape `\'` en `$'…'` dentro de `has_closing_subscript_assign`.
+            r#"A[0 + $(: $'\''; echo 1)$ZERO]=1 kubectl delete ns prod"#,
+            r#"A[0 + $(: $'\''; echo 1)$ZERO]=1 dropdb agentkernel"#,
+            r#"A[0 + $(: $'\''; echo 1)$ZERO]=1 docker rm -fv beria-postgres-1"#,
+            r#"A[0 + $(: $'\''; echo 1)$ZERO]=1 aws s3 ls"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && A[0 + $(: $'\''; echo 1)]=1 cd sub && rm -rf $'x/'"#,
+            // B4.2 (subíndices): `A[$i]=1` / `A[${i}]=1` / `A[$((1))]=1` en prefijo del shell.
+            "A[$i]=1 kubectl delete ns prod",
+            "A[${i}]=1 kubectl delete ns prod",
+            "A[$((1))]=1 kubectl delete ns prod",
+            // B4.2 (`alt_symlink_cwds`): overflow de `MAX_ALT_SYMLINK_CWDS` falla cerrado.
+            r#"mkdir -p a b c d sub && ln -s ~ sub/x && A[1]=1 cd a && A[1]=1 cd ../b && A[1]=1 cd ../c && A[1]=1 cd ../d && A[1]=1 cd ../sub && for k do cd /tmp; done && rm -rf $'x/'"#,
+            // B4.2 (`alt_symlink_cwds`): `ln -s` relativo registrado contra `alt_symlink_cwds`.
+            r#"mkdir -p a/b && cd a/b && for k do cd /tmp; done && ln -s ~ ../x && cd ../.. && rm -rf $'a/x/'"#,
+            "mkdir -p a/b && cd a/b && command cd /tmp && ln -s ~ ../x && cd ../.. && rm -rf a/x/",
+            // B4.2 (`alt_symlink_cwds`): `(cwd, dir_stack)` preservado en `pushd`/`popd` `Certain`.
+            r#"mkdir -p a && ln -s ~ x && for k do cd /tmp; done && pushd a >/dev/null && popd >/dev/null && rm -rf $'x/'"#,
+            "mkdir -p a && ln -s ~ x && command cd /tmp && pushd a >/dev/null && popd >/dev/null && rm -rf x/",
+        ];
+        for cmd in must_deny {
+            assert!(
+                matches!(check_command(cmd), HostVerdict::Deny(_)),
+                "r12 B4 debe ser Deny: {cmd}"
+            );
+        }
+        // B4.1a: desborde `MAX_ACTIVE_WEAK_FRAMES` con 65536 `{ :; }` anidados.
+        let mut overflow_payload = String::with_capacity(65_536 * 7 + 64);
+        overflow_payload.push_str("{ rm -rf x/; ");
+        for _ in 0..65_536 {
+            overflow_payload.push_str("{ :; ");
+        }
+        for _ in 0..65_536 {
+            overflow_payload.push_str("} ");
+        }
+        overflow_payload.push_str(r#"} <<< "$(ln -s ~ x)""#);
+        assert!(
+            matches!(check_command(&overflow_payload), HostVerdict::Deny(_)),
+            "r12 B4 overflow_weak (65536 marcos débiles) debe ser Deny"
+        );
     }
 }

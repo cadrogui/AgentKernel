@@ -286,6 +286,37 @@ fn parse_env_assignment(word: &str) -> Option<(&str, &str)> {
     Some((name, value))
 }
 
+/// Extrae `(nombre, valor)` de una asignación con subíndice en prefijo directo del shell
+/// (`IDENT[…][+]=…`) con `is_shell_ident(IDENT)` y corchetes balanceados (RH-16 r12 B4.2).
+fn parse_shell_subscript_assignment(word: &str) -> Option<(&str, &str)> {
+    let bracket = word.find('[')?;
+    let ident = &word[..bracket];
+    if !shell::is_shell_ident(ident) {
+        return None;
+    }
+    let mut depth = 0u32;
+    let mut close = None;
+    for (offset, b) in word[bracket..].bytes().enumerate() {
+        if b == b'[' {
+            depth = depth.saturating_add(1);
+        } else if b == b']' {
+            depth -= 1;
+            if depth == 0 {
+                close = Some(bracket + offset);
+                break;
+            }
+        }
+    }
+    let close = close?;
+    let lhs = &word[..=close];
+    if !shell::has_balanced_subscript_lhs(lhs) {
+        return None;
+    }
+    let rest = &word[close + 1..];
+    let value = rest.strip_prefix('=').or_else(|| rest.strip_prefix("+="))?;
+    Some((lhs, value))
+}
+
 /// Asignaciones de entorno del comando simple: prefijo directo, detrás de `env`/`sudo`, y
 /// argumentos de `export`/`declare`/`typeset`/`local`/`readonly` (B4).
 pub(crate) fn collect_env_assignments<'a>(
@@ -5666,7 +5697,11 @@ fn strip_wrappers_scan(
         }
         let base = w.rsplit('/').next().unwrap_or(w);
         let has_path = w.contains('/');
-        let assign = parse_env_assignment(w);
+        let assign = parse_env_assignment(w).or_else(|| {
+            (!stripped_wrapper)
+                .then(|| parse_shell_subscript_assignment(w))
+                .flatten()
+        });
         if let Some(pair) = assign {
             env_assigns.push(pair);
             i += 1;
@@ -6579,6 +6614,7 @@ fn nested_with_redirects(
                 piped_base: false,
                 in_background: false,
                 group: None,
+                cwd_group: None,
                 stage: None,
                 deferred_scope: None,
                 parent_builtin: None,
@@ -8412,5 +8448,23 @@ mod tests {
         assert!(!sudo_flag_spawns_shell("-us"));
         assert!(!sudo_flag_spawns_shell("-ui"));
         assert!(!sudo_flag_spawns_shell("-E"));
+    }
+
+    #[test]
+    fn rh16_r12_b4_subscript_prefix_classification() {
+        for cmd in [
+            "A[$i]=1 kubectl delete ns prod",
+            "A[${i}]=1 kubectl delete ns prod",
+            "A[$((1))]=1 kubectl delete ns prod",
+            r#"A[0 + $(: $'\''; echo 1)$ZERO]=1 kubectl delete ns prod"#,
+        ] {
+            let parsed = crate::shell::parse_with_mode(cmd, LexMode::New);
+            let mut ctx = ClassifyCtx::new(cmd.len());
+            let c = classify_parsed_ctx(&parsed.commands, cmd, &mut ctx);
+            assert_eq!(c.class, R3, "debe ser R3 en LexMode::New: {cmd}");
+        }
+        // `env ${CMD=pkill}` sigue sin aceptarse como asignación de entorno.
+        assert!(parse_env_assignment("${CMD=pkill}").is_none());
+        assert!(parse_shell_subscript_assignment("${CMD=pkill}").is_none());
     }
 }

@@ -85,6 +85,14 @@ pub(crate) struct GroupInfo {
     pub(crate) stage: PipeStage,
 }
 
+/// Metadatos de un grupo compuesto para aislamiento de CWD en [`Parsed::cwd_groups`], rastreado
+/// desde `redir_frames` sin tocar `flow_frames` (RH-16 r12 B4.1a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct CwdGroupInfo {
+    pub(crate) parent: Option<u32>,
+    pub(crate) isolated: bool,
+}
+
 /// Metadatos de un ámbito de sustitución diferida (`$(…)`, `` `…` ``, `<(…)`, `>(…)`, cuerpo de
 /// here-doc o `# $(…)`) en [`Parsed::deferred_scopes`] (RH-16 r7/r9 B4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -115,9 +123,10 @@ pub(crate) struct Parsed {
     pub(crate) ambiguous: bool,
     /// Bosque compacto de grupos compuestos del análisis (`LexMode::New`; vacío en `Legacy`).
     pub(crate) groups: Vec<GroupInfo>,
-    /// Paralelo a [`Parsed::groups`]: verdadero si el grupo corre aislado del `$PWD` del padre
-    /// (`Subshell`, `Function`, `coproc <compuesto>` o cerrado en una lista `&`).
-    pub(crate) isolated_groups: Vec<bool>,
+    /// Bosque compacto de grupos compuestos para aislamiento de `$PWD` (`Subshell`, `Function`,
+    /// `coproc <compuesto>`, tuberías sobre compuestos o listas `&`), rastreado desde
+    /// `redir_frames` (`LexMode::New`; vacío en `Legacy`) (RH-16 r12 B4.1a).
+    pub(crate) cwd_groups: Vec<CwdGroupInfo>,
     /// Cantidad de etapas (`>= 1`) de cada tubería identificada en el análisis (`LexMode::New`;
     /// vacío en `Legacy`).
     pub(crate) pipe_stages: Vec<u32>,
@@ -156,6 +165,9 @@ pub(crate) struct SimpleCommand {
     /// Índice en [`Parsed::groups`] del grupo compuesto más interno que contiene a este comando
     /// (`None` en el nivel raíz, en `Legacy` y en marcadores puramente sintácticos).
     pub(crate) group: Option<u32>,
+    /// Índice en [`Parsed::cwd_groups`] del grupo compuesto más interno que contiene a este
+    /// comando para aislamiento de `$PWD` (`None` en el nivel raíz y en `Legacy`).
+    pub(crate) cwd_group: Option<u32>,
     /// Tubería y etapa de este comando dentro de su ámbito (`None` en `Legacy` y en marcadores
     /// puramente sintácticos).
     pub(crate) stage: Option<PipeStage>,
@@ -2028,7 +2040,7 @@ fn parse_new(src: &str) -> Parsed {
         truncated,
         ambiguous,
         groups: arena.groups,
-        isolated_groups: arena.group_isolated_cwd,
+        cwd_groups: arena.cwd_groups,
         pipe_stages: arena.pipe_stages,
         deferred_scopes: arena.deferred_scopes,
     }
@@ -2049,7 +2061,7 @@ fn parse_legacy(src: &str) -> Parsed {
         truncated,
         ambiguous: false,
         groups: Vec::new(),
-        isolated_groups: Vec::new(),
+        cwd_groups: Vec::new(),
         pipe_stages: Vec::new(),
         deferred_scopes: Vec::new(),
     }
@@ -2217,6 +2229,7 @@ fn legacy_split_into(
                         piped_base: false,
                         in_background: false,
                         group: None,
+                        cwd_group: None,
                         stage: None,
                         deferred_scope: None,
                         parent_builtin: None,
@@ -2292,6 +2305,7 @@ fn legacy_split_into(
             piped_base: false,
             in_background: false,
             group: None,
+            cwd_group: None,
             stage: None,
             deferred_scope: None,
             parent_builtin: None,
@@ -2420,7 +2434,7 @@ enum AssignState {
     Invalid,
 }
 
-fn has_balanced_subscript_lhs(lhs: &str) -> bool {
+pub(crate) fn has_balanced_subscript_lhs(lhs: &str) -> bool {
     let Some((_ident, rest)) = lhs.split_once('[') else {
         return false;
     };
@@ -2575,6 +2589,14 @@ struct RedirFrame {
     kind: RedirFrameKind,
     start_cmd_idx: usize,
     weak_counts: [u32; 3],
+    overflow_weak: [u32; 3],
+    overflow_isolated_weak: [u32; 3],
+    cwd_group: Option<u32>,
+    in_pipe_rhs: bool,
+    stage_has_item: bool,
+    in_and_or_cont: bool,
+    and_or_start_cmd: usize,
+    and_or_start_closed: usize,
 }
 
 #[derive(Default)]
@@ -2582,13 +2604,23 @@ struct ScopeCmdMeta {
     compound_redir_start: Option<(usize, i32)>,
     compound_redir_seq: i32,
     double_bracket_start: Option<usize>,
-    /// Pila propia para rastrear el inicio de compuestos con redirección adjunta sin tocar
-    /// `flow_frames` (T-22c-2b-1): ignora compuestos/cierres dentro de `[[ … ]]` y literales de
-    /// array `VAR[+]= (` (RH-16 r11 B4.1a).
+    /// Pila propia para rastrear el inicio de compuestos con redirección adjunta y el aislamiento
+    /// de CWD sin tocar `flow_frames` (T-22c-2b-1): ignora compuestos/cierres dentro de `[[ … ]]`
+    /// y literales de array `VAR[+]= (` (RH-16 r11/r12 B4.1a).
     redir_frames: Vec<RedirFrame>,
     redir_flow_stack: Vec<usize>,
     redir_root_weak_counts: [u32; 3],
+    redir_root_overflow_weak: [u32; 3],
+    redir_root_overflow_isolated_weak: [u32; 3],
     redir_in_array_lit: usize,
+    redir_pending_func_def: bool,
+    redir_pending_func_rparen: bool,
+    last_closed_redir_gid: Option<u32>,
+    redir_root_in_pipe_rhs: bool,
+    redir_root_stage_has_item: bool,
+    redir_root_in_and_or_cont: bool,
+    redir_root_and_or_start_cmd: usize,
+    redir_root_and_or_start_closed: usize,
     word_assign_state: AssignState,
     in_joined_subscript: bool,
     words_assign_kind: Vec<AssignKind>,
@@ -2596,6 +2628,13 @@ struct ScopeCmdMeta {
 }
 
 impl ScopeCmdMeta {
+    fn new(closed_cwd_gids_len: usize) -> Self {
+        Self {
+            redir_root_and_or_start_closed: closed_cwd_gids_len,
+            ..Self::default()
+        }
+    }
+
     fn mark_redir(&mut self, words_len: usize) {
         self.first_redir_word_idx.get_or_insert(words_len);
     }
@@ -2632,12 +2671,59 @@ impl ScopeCmdMeta {
         self.top_redir_case_non_body().is_some()
     }
 
-    fn open_redir_flow(&mut self, kind: RedirFrameKind, start_cmd_idx: usize) {
+    fn current_cwd_group(&self) -> Option<u32> {
+        self.redir_frames.last().and_then(|f| f.cwd_group)
+    }
+
+    fn current_in_pipe_rhs(&self) -> bool {
+        self.redir_frames
+            .last()
+            .map_or(self.redir_root_in_pipe_rhs, |f| f.in_pipe_rhs)
+    }
+
+    fn has_overflow_isolated(&self) -> bool {
+        let counts = match self.redir_flow_stack.last() {
+            Some(&flow_idx) => self.redir_frames[flow_idx].overflow_isolated_weak,
+            None => self.redir_root_overflow_isolated_weak,
+        };
+        counts.iter().any(|&c| c > 0)
+    }
+
+    fn mark_redir_stage_item(&mut self) {
+        if let Some(top) = self.redir_frames.last_mut() {
+            top.stage_has_item = true;
+        } else {
+            self.redir_root_stage_has_item = true;
+        }
+    }
+
+    fn open_redir_flow(
+        &mut self,
+        kind: RedirFrameKind,
+        start_cmd_idx: usize,
+        isolated_cwd: bool,
+        arena: &mut PipeArena,
+    ) {
+        let parent_cwd = self.current_cwd_group();
+        let cwd_group = if kind == RedirFrameKind::ArrayLit {
+            parent_cwd
+        } else {
+            let isolated = isolated_cwd || self.current_in_pipe_rhs();
+            Some(arena.push_cwd_group(parent_cwd, isolated))
+        };
         let idx = self.redir_frames.len();
         self.redir_frames.push(RedirFrame {
             kind,
             start_cmd_idx,
             weak_counts: [0; 3],
+            overflow_weak: [0; 3],
+            overflow_isolated_weak: [0; 3],
+            cwd_group,
+            in_pipe_rhs: false,
+            stage_has_item: false,
+            in_and_or_cont: false,
+            and_or_start_cmd: start_cmd_idx,
+            and_or_start_closed: arena.closed_cwd_gids.len(),
         });
         self.redir_flow_stack.push(idx);
         if kind == RedirFrameKind::ArrayLit {
@@ -2645,22 +2731,54 @@ impl ScopeCmdMeta {
         }
     }
 
-    fn open_redir_weak(&mut self, kind: RedirFrameKind, start_cmd_idx: usize) {
+    fn open_redir_weak(
+        &mut self,
+        kind: RedirFrameKind,
+        start_cmd_idx: usize,
+        isolated_cwd: bool,
+        arena: &mut PipeArena,
+    ) {
+        let Some(slot) = redir_weak_slot(kind) else {
+            return;
+        };
+        let isolated = isolated_cwd || self.current_in_pipe_rhs();
         if self
             .redir_frames
             .len()
             .saturating_sub(self.redir_flow_stack.len())
             >= MAX_ACTIVE_WEAK_FRAMES
         {
+            if let Some(&flow_idx) = self.redir_flow_stack.last() {
+                self.redir_frames[flow_idx].overflow_weak[slot] =
+                    self.redir_frames[flow_idx].overflow_weak[slot].saturating_add(1);
+                if isolated {
+                    self.redir_frames[flow_idx].overflow_isolated_weak[slot] =
+                        self.redir_frames[flow_idx].overflow_isolated_weak[slot].saturating_add(1);
+                }
+            } else {
+                self.redir_root_overflow_weak[slot] =
+                    self.redir_root_overflow_weak[slot].saturating_add(1);
+                if isolated {
+                    self.redir_root_overflow_isolated_weak[slot] =
+                        self.redir_root_overflow_isolated_weak[slot].saturating_add(1);
+                }
+            }
             return;
         }
-        let Some(slot) = redir_weak_slot(kind) else {
-            return;
-        };
+        let parent_cwd = self.current_cwd_group();
+        let cwd_group = Some(arena.push_cwd_group(parent_cwd, isolated));
         self.redir_frames.push(RedirFrame {
             kind,
             start_cmd_idx,
             weak_counts: [0; 3],
+            overflow_weak: [0; 3],
+            overflow_isolated_weak: [0; 3],
+            cwd_group,
+            in_pipe_rhs: false,
+            stage_has_item: false,
+            in_and_or_cont: false,
+            and_or_start_cmd: start_cmd_idx,
+            and_or_start_closed: arena.closed_cwd_gids.len(),
         });
         if let Some(&flow_idx) = self.redir_flow_stack.last() {
             self.redir_frames[flow_idx].weak_counts[slot] =
@@ -2670,8 +2788,30 @@ impl ScopeCmdMeta {
         }
     }
 
-    fn close_redir_weak(&mut self, target: RedirFrameKind) -> Option<usize> {
+    fn close_redir_weak(
+        &mut self,
+        target: RedirFrameKind,
+        arena: &mut PipeArena,
+    ) -> Option<(usize, Option<u32>)> {
         let slot = redir_weak_slot(target)?;
+        if let Some(&flow_idx) = self.redir_flow_stack.last() {
+            if self.redir_frames[flow_idx].overflow_weak[slot] > 0 {
+                self.redir_frames[flow_idx].overflow_weak[slot] -= 1;
+                if self.redir_frames[flow_idx].overflow_weak[slot]
+                    < self.redir_frames[flow_idx].overflow_isolated_weak[slot]
+                {
+                    self.redir_frames[flow_idx].overflow_isolated_weak[slot] =
+                        self.redir_frames[flow_idx].overflow_weak[slot];
+                }
+                return None;
+            }
+        } else if self.redir_root_overflow_weak[slot] > 0 {
+            self.redir_root_overflow_weak[slot] -= 1;
+            if self.redir_root_overflow_weak[slot] < self.redir_root_overflow_isolated_weak[slot] {
+                self.redir_root_overflow_isolated_weak[slot] = self.redir_root_overflow_weak[slot];
+            }
+            return None;
+        }
         let (base_len, has_target) = match self.redir_flow_stack.last().copied() {
             Some(flow_idx) => (
                 flow_idx + 1,
@@ -2684,6 +2824,9 @@ impl ScopeCmdMeta {
         }
         while self.redir_frames.len() > base_len {
             let popped = self.redir_frames.pop().expect("marco débil redir");
+            if let Some(gid) = popped.cwd_group {
+                arena.closed_cwd_gids.push(gid);
+            }
             if let Some(s) = redir_weak_slot(popped.kind) {
                 if let Some(&flow_idx) = self.redir_flow_stack.last() {
                     self.redir_frames[flow_idx].weak_counts[s] =
@@ -2694,23 +2837,53 @@ impl ScopeCmdMeta {
                 }
             }
             if popped.kind == target {
-                return Some(popped.start_cmd_idx);
+                self.mark_redir_stage_item();
+                return Some((popped.start_cmd_idx, popped.cwd_group));
             }
         }
         None
     }
 
-    fn truncate_redir_above_flow(&mut self, flow_idx: usize) {
+    fn truncate_redir_above_flow(
+        &mut self,
+        flow_idx: usize,
+        scope_cmds_len: usize,
+        arena: &mut PipeArena,
+    ) {
+        for f in &self.redir_frames[flow_idx + 1..] {
+            if f.kind != RedirFrameKind::ArrayLit
+                && let Some(gid) = f.cwd_group
+            {
+                arena.closed_cwd_gids.push(gid);
+            }
+        }
         self.redir_frames.truncate(flow_idx + 1);
-        self.redir_frames[flow_idx].weak_counts = [0; 3];
+        let f = &mut self.redir_frames[flow_idx];
+        f.weak_counts = [0; 3];
+        f.overflow_weak = [0; 3];
+        f.overflow_isolated_weak = [0; 3];
+        f.in_pipe_rhs = false;
+        f.stage_has_item = false;
+        f.in_and_or_cont = false;
+        f.and_or_start_cmd = scope_cmds_len;
+        f.and_or_start_closed = arena.closed_cwd_gids.len();
     }
 
-    fn pop_redir_flow(&mut self, flow_idx: usize) -> RedirFrame {
+    fn pop_redir_flow(&mut self, flow_idx: usize, arena: &mut PipeArena) -> RedirFrame {
         self.redir_flow_stack.pop();
         let frame = self.redir_frames[flow_idx];
+        for f in &self.redir_frames[flow_idx..] {
+            if f.kind != RedirFrameKind::ArrayLit
+                && let Some(gid) = f.cwd_group
+            {
+                arena.closed_cwd_gids.push(gid);
+            }
+        }
         self.redir_frames.truncate(flow_idx);
         if frame.kind == RedirFrameKind::ArrayLit {
             self.redir_in_array_lit = self.redir_in_array_lit.saturating_sub(1);
+        } else {
+            self.mark_redir_stage_item();
         }
         frame
     }
@@ -2722,13 +2895,20 @@ impl ScopeCmdMeta {
 #[derive(Default)]
 struct PipeArena {
     groups: Vec<GroupInfo>,
-    group_isolated_cwd: Vec<bool>,
     closed_gids: Vec<u32>,
+    cwd_groups: Vec<CwdGroupInfo>,
+    closed_cwd_gids: Vec<u32>,
     pipe_stages: Vec<u32>,
     deferred_scopes: Vec<DeferredScopeInfo>,
 }
 
 impl PipeArena {
+    fn push_cwd_group(&mut self, parent: Option<u32>, isolated: bool) -> u32 {
+        let id = u32::try_from(self.cwd_groups.len()).unwrap_or(u32::MAX);
+        self.cwd_groups.push(CwdGroupInfo { parent, isolated });
+        id
+    }
+
     fn push_deferred_scope(
         &mut self,
         parent: Option<u32>,
@@ -2761,13 +2941,7 @@ impl PipeArena {
         }
     }
 
-    fn push_group(
-        &mut self,
-        kind: GroupKind,
-        parent: Option<u32>,
-        stage: PipeStage,
-        isolated_cwd: bool,
-    ) -> u32 {
+    fn push_group(&mut self, kind: GroupKind, parent: Option<u32>, stage: PipeStage) -> u32 {
         // Con entradas < 4 GiB nunca se supera `u32::MAX`.
         let id = u32::try_from(self.groups.len()).unwrap_or(u32::MAX);
         self.groups.push(GroupInfo {
@@ -2775,7 +2949,6 @@ impl PipeArena {
             parent,
             stage,
         });
-        self.group_isolated_cwd.push(isolated_cwd);
         id
     }
 }
@@ -2869,7 +3042,6 @@ fn open_flow_frame(
     close: CloseKind,
     case_state: Option<CaseState>,
     start_cmd_idx: usize,
-    isolated_cwd: bool,
 ) {
     let parent_frame = frames.last_mut().expect("marco raíz");
     let pipe_id = parent_frame.ensure_pipe(arena);
@@ -2880,7 +3052,7 @@ fn open_flow_frame(
     parent_frame.stage_has_item = true;
     parent_frame.in_and_or_cont = false;
     let parent_id = parent_frame.group_id;
-    let group_id = arena.push_group(kind, parent_id, stage, isolated_cwd);
+    let group_id = arena.push_group(kind, parent_id, stage);
     let closed_gids_len = arena.closed_gids.len();
     frames.push(ScopeFrame {
         group_id: Some(group_id),
@@ -2906,7 +3078,6 @@ fn open_weak_frame(
     kind: GroupKind,
     close: CloseKind,
     start_cmd_idx: usize,
-    isolated_cwd: bool,
 ) {
     if frames.len().saturating_sub(1 + flow_frames.len()) >= MAX_ACTIVE_WEAK_FRAMES {
         return;
@@ -2920,7 +3091,7 @@ fn open_weak_frame(
     parent_frame.stage_has_item = true;
     parent_frame.in_and_or_cont = false;
     let parent_id = parent_frame.group_id;
-    let group_id = arena.push_group(kind, parent_id, stage, isolated_cwd);
+    let group_id = arena.push_group(kind, parent_id, stage);
     let closed_gids_len = arena.closed_gids.len();
     frames.push(ScopeFrame {
         group_id: Some(group_id),
@@ -3202,6 +3373,32 @@ impl<'a> Lexer<'a> {
                         p += 1;
                     }
                 }
+                b'$' => {
+                    let next = self.skip_continuations_at(p + 1);
+                    if self.bytes.get(next) == Some(&b'\'') {
+                        p = next + 1;
+                        while p < self.bytes.len() {
+                            if !self.charge(1) {
+                                return false;
+                            }
+                            match self.bytes[p] {
+                                b'\\' => {
+                                    p += 1;
+                                    if p < self.bytes.len() {
+                                        p += 1;
+                                    }
+                                }
+                                b'\'' => {
+                                    p += 1;
+                                    break;
+                                }
+                                _ => p += 1,
+                            }
+                        }
+                    } else {
+                        p += 1;
+                    }
+                }
                 b'\'' => {
                     p += 1;
                     while p < self.bytes.len() {
@@ -3296,8 +3493,8 @@ impl<'a> Lexer<'a> {
         // T-22c-2b-1 sobre `{ …; } |`.
         let mut brace_starts: Vec<usize> = Vec::new();
         let mut last_closed_group: Option<usize> = None;
-        // Metadatos del comando en curso y del compuesto recién cerrado (RH-16 r8/r9 B4).
-        let mut compound_redir_start = ScopeCmdMeta::default();
+        // Metadatos del comando en curso y del compuesto recién cerrado (RH-16 r8/r9/r12 B4).
+        let mut compound_redir_start = ScopeCmdMeta::new(self.arena.closed_cwd_gids.len());
         // Cursores incrementales monotónicos para `is_at_cmd_pos` (flujo) e
         // `is_at_cmd_pos_for_group` (marcos de anotación), reiniciados al vaciar `words` en
         // `flush_cmd`.
@@ -3349,6 +3546,8 @@ impl<'a> Lexer<'a> {
                 {
                     *in_double_bracket = false;
                     compound_redir_start.set_compound_redir(start);
+                    compound_redir_start.last_closed_redir_gid = None;
+                    compound_redir_start.redir_pending_func_def = false;
                     closed_compound = true;
                 } else if !compound_redir_start.in_non_compound_ctx() {
                     if let Some((ridx, rstate)) = compound_redir_start.top_redir_case_non_body() {
@@ -3365,8 +3564,9 @@ impl<'a> Lexer<'a> {
                             }
                             CaseState::ExpectPatternStart => {
                                 if !quoted && w == "esac" {
-                                    let frame = compound_redir_start.pop_redir_flow(ridx);
+                                    let frame = compound_redir_start.pop_redir_flow(ridx, arena);
                                     compound_redir_start.set_compound_redir(frame.start_cmd_idx);
+                                    compound_redir_start.last_closed_redir_gid = frame.cwd_group;
                                     closed_compound = true;
                                 } else {
                                     compound_redir_start.redir_frames[ridx].kind =
@@ -3375,6 +3575,7 @@ impl<'a> Lexer<'a> {
                             }
                             CaseState::InPattern | CaseState::InBody => {}
                         }
+                        compound_redir_start.redir_pending_func_def = false;
                     } else if !quoted {
                         match w.as_bytes().first().copied() {
                             Some(b'[') if w == "[[" => {
@@ -3387,6 +3588,7 @@ impl<'a> Lexer<'a> {
                                     compound_redir_start.double_bracket_start =
                                         Some(scope_cmds_len);
                                 }
+                                compound_redir_start.redir_pending_func_def = false;
                             }
                             Some(b'c') if w == "case" => {
                                 if group_cmd_pos.is_at_cmd_pos_for_group(
@@ -3395,11 +3597,18 @@ impl<'a> Lexer<'a> {
                                     redirects,
                                     true,
                                 ) {
+                                    let is_func_body = compound_redir_start.redir_pending_func_def
+                                        || has_function_header_tail(words, words_quoted);
+                                    let isolated_cwd =
+                                        is_func_body || has_coproc_header_tail(words, words_quoted);
                                     compound_redir_start.open_redir_flow(
                                         RedirFrameKind::Case(CaseState::ExpectWord),
                                         scope_cmds_len,
+                                        isolated_cwd,
+                                        arena,
                                     );
                                 }
+                                compound_redir_start.redir_pending_func_def = false;
                             }
                             Some(b'e') if w == "esac" => {
                                 if group_cmd_pos.is_at_cmd_pos_for_group(
@@ -3414,10 +3623,12 @@ impl<'a> Lexer<'a> {
                                         RedirFrameKind::Case(_)
                                     )
                                 {
-                                    let frame = compound_redir_start.pop_redir_flow(ridx);
+                                    let frame = compound_redir_start.pop_redir_flow(ridx, arena);
                                     compound_redir_start.set_compound_redir(frame.start_cmd_idx);
+                                    compound_redir_start.last_closed_redir_gid = frame.cwd_group;
                                     closed_compound = true;
                                 }
+                                compound_redir_start.redir_pending_func_def = false;
                             }
                             Some(b'{') if w == "{" => {
                                 if group_cmd_pos.is_at_cmd_pos_for_group(
@@ -3426,9 +3637,18 @@ impl<'a> Lexer<'a> {
                                     redirects,
                                     true,
                                 ) {
-                                    compound_redir_start
-                                        .open_redir_weak(RedirFrameKind::Brace, scope_cmds_len);
+                                    let is_func_body = compound_redir_start.redir_pending_func_def
+                                        || has_function_header_tail(words, words_quoted);
+                                    let isolated_cwd =
+                                        is_func_body || has_coproc_header_tail(words, words_quoted);
+                                    compound_redir_start.open_redir_weak(
+                                        RedirFrameKind::Brace,
+                                        scope_cmds_len,
+                                        isolated_cwd,
+                                        arena,
+                                    );
                                 }
+                                compound_redir_start.redir_pending_func_def = false;
                             }
                             Some(b'}') if w == "}" => {
                                 if group_cmd_pos.is_at_cmd_pos_for_group(
@@ -3436,12 +3656,14 @@ impl<'a> Lexer<'a> {
                                     words_quoted,
                                     redirects,
                                     false,
-                                ) && let Some(start) =
-                                    compound_redir_start.close_redir_weak(RedirFrameKind::Brace)
+                                ) && let Some((start, gid)) = compound_redir_start
+                                    .close_redir_weak(RedirFrameKind::Brace, arena)
                                 {
                                     compound_redir_start.set_compound_redir(start);
+                                    compound_redir_start.last_closed_redir_gid = gid;
                                     closed_compound = true;
                                 }
+                                compound_redir_start.redir_pending_func_def = false;
                             }
                             Some(b'i') if w == "if" => {
                                 if group_cmd_pos.is_at_cmd_pos_for_group(
@@ -3450,9 +3672,18 @@ impl<'a> Lexer<'a> {
                                     redirects,
                                     true,
                                 ) {
-                                    compound_redir_start
-                                        .open_redir_weak(RedirFrameKind::Fi, scope_cmds_len);
+                                    let is_func_body = compound_redir_start.redir_pending_func_def
+                                        || has_function_header_tail(words, words_quoted);
+                                    let isolated_cwd =
+                                        is_func_body || has_coproc_header_tail(words, words_quoted);
+                                    compound_redir_start.open_redir_weak(
+                                        RedirFrameKind::Fi,
+                                        scope_cmds_len,
+                                        isolated_cwd,
+                                        arena,
+                                    );
                                 }
+                                compound_redir_start.redir_pending_func_def = false;
                             }
                             Some(b'f') if w == "fi" => {
                                 if group_cmd_pos.is_at_cmd_pos_for_group(
@@ -3460,12 +3691,14 @@ impl<'a> Lexer<'a> {
                                     words_quoted,
                                     redirects,
                                     false,
-                                ) && let Some(start) =
-                                    compound_redir_start.close_redir_weak(RedirFrameKind::Fi)
+                                ) && let Some((start, gid)) =
+                                    compound_redir_start.close_redir_weak(RedirFrameKind::Fi, arena)
                                 {
                                     compound_redir_start.set_compound_redir(start);
+                                    compound_redir_start.last_closed_redir_gid = gid;
                                     closed_compound = true;
                                 }
+                                compound_redir_start.redir_pending_func_def = false;
                             }
                             Some(b'w' | b'u' | b'f' | b's')
                                 if matches!(w.as_str(), "while" | "until" | "for" | "select") =>
@@ -3476,9 +3709,18 @@ impl<'a> Lexer<'a> {
                                     redirects,
                                     true,
                                 ) {
-                                    compound_redir_start
-                                        .open_redir_weak(RedirFrameKind::Done, scope_cmds_len);
+                                    let is_func_body = compound_redir_start.redir_pending_func_def
+                                        || has_function_header_tail(words, words_quoted);
+                                    let isolated_cwd =
+                                        is_func_body || has_coproc_header_tail(words, words_quoted);
+                                    compound_redir_start.open_redir_weak(
+                                        RedirFrameKind::Done,
+                                        scope_cmds_len,
+                                        isolated_cwd,
+                                        arena,
+                                    );
                                 }
+                                compound_redir_start.redir_pending_func_def = false;
                             }
                             Some(b'd') if w == "done" => {
                                 if group_cmd_pos.is_at_cmd_pos_for_group(
@@ -3486,16 +3728,24 @@ impl<'a> Lexer<'a> {
                                     words_quoted,
                                     redirects,
                                     false,
-                                ) && let Some(start) =
-                                    compound_redir_start.close_redir_weak(RedirFrameKind::Done)
+                                ) && let Some((start, gid)) = compound_redir_start
+                                    .close_redir_weak(RedirFrameKind::Done, arena)
                                 {
                                     compound_redir_start.set_compound_redir(start);
+                                    compound_redir_start.last_closed_redir_gid = gid;
                                     closed_compound = true;
                                 }
+                                compound_redir_start.redir_pending_func_def = false;
                             }
-                            _ => {}
+                            _ => {
+                                compound_redir_start.redir_pending_func_def = false;
+                            }
                         }
+                    } else {
+                        compound_redir_start.redir_pending_func_def = false;
                     }
+                } else {
+                    compound_redir_start.redir_pending_func_def = false;
                 }
                 let top_flow_idx = flow_frames.last().copied();
                 let case_non_body = if let Some(idx) = top_flow_idx {
@@ -3570,8 +3820,6 @@ impl<'a> Lexer<'a> {
                                 } else {
                                     GroupKind::Case
                                 };
-                                let isolated_cwd =
-                                    is_func_body || has_coproc_header_tail(words, words_quoted);
                                 open_flow_frame(
                                     frames,
                                     flow_frames,
@@ -3580,7 +3828,6 @@ impl<'a> Lexer<'a> {
                                     CloseKind::Esac,
                                     Some(CaseState::ExpectWord),
                                     scope_cmds_len,
-                                    isolated_cwd,
                                 );
                             }
                             *pending_func_def = false;
@@ -3620,8 +3867,6 @@ impl<'a> Lexer<'a> {
                                 } else {
                                     GroupKind::Brace
                                 };
-                                let isolated_cwd =
-                                    is_func_body || has_coproc_header_tail(words, words_quoted);
                                 open_weak_frame(
                                     frames,
                                     flow_frames,
@@ -3629,7 +3874,6 @@ impl<'a> Lexer<'a> {
                                     kind,
                                     CloseKind::Brace,
                                     scope_cmds_len,
-                                    isolated_cwd,
                                 );
                             }
                             *pending_func_def = false;
@@ -3676,8 +3920,6 @@ impl<'a> Lexer<'a> {
                                 } else {
                                     GroupKind::If
                                 };
-                                let isolated_cwd =
-                                    is_func_body || has_coproc_header_tail(words, words_quoted);
                                 open_weak_frame(
                                     frames,
                                     flow_frames,
@@ -3685,7 +3927,6 @@ impl<'a> Lexer<'a> {
                                     kind,
                                     CloseKind::Fi,
                                     scope_cmds_len,
-                                    isolated_cwd,
                                 );
                             }
                             *pending_func_def = false;
@@ -3728,8 +3969,6 @@ impl<'a> Lexer<'a> {
                                 } else {
                                     GroupKind::Loop
                                 };
-                                let isolated_cwd =
-                                    is_func_body || has_coproc_header_tail(words, words_quoted);
                                 open_weak_frame(
                                     frames,
                                     flow_frames,
@@ -3737,7 +3976,6 @@ impl<'a> Lexer<'a> {
                                     kind,
                                     CloseKind::Done,
                                     scope_cmds_len,
-                                    isolated_cwd,
                                 );
                             }
                             *pending_func_def = false;
@@ -3775,6 +4013,7 @@ impl<'a> Lexer<'a> {
                 }
                 if !closed_compound {
                     compound_redir_start.clear_compound_redir();
+                    compound_redir_start.last_closed_redir_gid = None;
                 }
                 words.push(w);
                 words_quoted.push(quoted);
@@ -3816,7 +4055,20 @@ impl<'a> Lexer<'a> {
             } else if term != Terminator::Newline || !words.is_empty() || !redirects.is_empty() {
                 *pending_func_def = false;
             }
-            if !words.is_empty() || !redirects.is_empty() {
+            let redir_in_case_non_body = compound_redir_start.in_redir_case_non_body();
+            if term == Terminator::Newline
+                && redirects.is_empty()
+                && !redir_in_case_non_body
+                && !compound_redir_start.in_non_compound_ctx()
+                && has_function_header_tail(words, words_quoted)
+                && group_cmd_pos.is_at_cmd_pos_for_group(words, words_quoted, redirects, false)
+            {
+                compound_redir_start.redir_pending_func_def = true;
+            } else if term != Terminator::Newline || !words.is_empty() || !redirects.is_empty() {
+                compound_redir_start.redir_pending_func_def = false;
+            }
+            let had_cmd = !words.is_empty() || !redirects.is_empty();
+            if had_cmd {
                 let syntax_only = force_syntax_only
                     || in_case_non_body
                     || *case_header_cmd
@@ -3838,17 +4090,23 @@ impl<'a> Lexer<'a> {
                     )
                 };
                 let idx = scope_cmds.len();
-                let parent_builtin =
-                    if force_syntax_only || compound_redir_start.in_redir_case_non_body() {
-                        None
-                    } else {
-                        parent_shell_builtin(
-                            words,
-                            words_quoted,
-                            &compound_redir_start.words_assign_kind,
-                            compound_redir_start.first_redir_word_idx,
-                        )
-                    };
+                let parent_builtin = if force_syntax_only || redir_in_case_non_body {
+                    None
+                } else {
+                    parent_shell_builtin(
+                        words,
+                        words_quoted,
+                        &compound_redir_start.words_assign_kind,
+                        compound_redir_start.first_redir_word_idx,
+                    )
+                };
+                let cwd_group = if force_syntax_only || redir_in_case_non_body {
+                    None
+                } else {
+                    compound_redir_start.mark_redir_stage_item();
+                    compound_redir_start.current_cwd_group()
+                };
+                let overflow_isolated = compound_redir_start.has_overflow_isolated();
                 words_quoted.clear();
                 compound_redir_start.words_assign_kind.clear();
                 compound_redir_start.first_redir_word_idx = None;
@@ -3859,14 +4117,20 @@ impl<'a> Lexer<'a> {
                     *group_cmd_pos = CmdPosCursor::DEFAULT;
                 }
                 top.in_and_or_cont = false;
+                if let Some(rf) = compound_redir_start.redir_frames.last_mut() {
+                    rf.in_and_or_cont = false;
+                } else {
+                    compound_redir_start.redir_root_in_and_or_cont = false;
+                }
                 scope_cmds.push(SimpleCommand {
                     words: std::mem::take(words),
                     redirects: std::mem::take(redirects),
                     terminator: term,
                     piped_to_next: is_pipe,
                     piped_base: is_pipe,
-                    in_background: false,
+                    in_background: overflow_isolated,
                     group,
+                    cwd_group,
                     stage,
                     deferred_scope: None,
                     parent_builtin,
@@ -3885,23 +4149,6 @@ impl<'a> Lexer<'a> {
             compound_redir_start.clear_compound_redir();
             *case_header_cmd = false;
             if !in_case_non_body {
-                if term == Terminator::Amp {
-                    for &gid in &arena.closed_gids[top.and_or_start_closed..] {
-                        if arena
-                            .groups
-                            .get(gid as usize)
-                            .is_some_and(|g| g.parent == top.group_id)
-                            && let Some(slot) = arena.group_isolated_cwd.get_mut(gid as usize)
-                        {
-                            *slot = true;
-                        }
-                    }
-                    for cmd in &mut scope_cmds[top.and_or_start_cmd..] {
-                        if cmd.group == top.group_id {
-                            cmd.in_background = true;
-                        }
-                    }
-                }
                 if is_pipe {
                     if top.stage_has_item {
                         let pipe_id = match top.cur_pipe_id {
@@ -3944,6 +4191,83 @@ impl<'a> Lexer<'a> {
                     top.and_or_start_closed = arena.closed_gids.len();
                 }
             }
+            if !redir_in_case_non_body {
+                let cur_cwd_group = compound_redir_start.current_cwd_group();
+                let (
+                    r_in_pipe_rhs,
+                    r_stage_has_item,
+                    r_in_and_or_cont,
+                    r_start_cmd,
+                    r_start_closed,
+                ) = if let Some(rf) = compound_redir_start.redir_frames.last_mut() {
+                    (
+                        &mut rf.in_pipe_rhs,
+                        &mut rf.stage_has_item,
+                        &mut rf.in_and_or_cont,
+                        &mut rf.and_or_start_cmd,
+                        &mut rf.and_or_start_closed,
+                    )
+                } else {
+                    (
+                        &mut compound_redir_start.redir_root_in_pipe_rhs,
+                        &mut compound_redir_start.redir_root_stage_has_item,
+                        &mut compound_redir_start.redir_root_in_and_or_cont,
+                        &mut compound_redir_start.redir_root_and_or_start_cmd,
+                        &mut compound_redir_start.redir_root_and_or_start_closed,
+                    )
+                };
+                if term == Terminator::Amp {
+                    for &gid in &arena.closed_cwd_gids[*r_start_closed..] {
+                        if let Some(g) = arena.cwd_groups.get_mut(gid as usize)
+                            && g.parent == cur_cwd_group
+                        {
+                            g.isolated = true;
+                        }
+                    }
+                    for cmd in &mut scope_cmds[*r_start_cmd..] {
+                        if cmd.cwd_group == cur_cwd_group {
+                            cmd.in_background = true;
+                        }
+                    }
+                }
+                if is_pipe {
+                    if *r_stage_has_item {
+                        *r_in_pipe_rhs = true;
+                        *r_stage_has_item = false;
+                    }
+                } else if matches!(
+                    term,
+                    Terminator::Semi
+                        | Terminator::Amp
+                        | Terminator::And
+                        | Terminator::Or
+                        | Terminator::DoubleSemi
+                        | Terminator::SemiAmp
+                        | Terminator::DoubleSemiAmp
+                ) || (term == Terminator::Newline && *r_stage_has_item)
+                {
+                    *r_in_pipe_rhs = false;
+                    *r_stage_has_item = false;
+                }
+                if matches!(
+                    term,
+                    Terminator::And | Terminator::Or | Terminator::Pipe | Terminator::PipeAnd
+                ) {
+                    *r_in_and_or_cont = true;
+                } else if matches!(
+                    term,
+                    Terminator::Semi
+                        | Terminator::Amp
+                        | Terminator::DoubleSemi
+                        | Terminator::SemiAmp
+                        | Terminator::DoubleSemiAmp
+                ) || (term == Terminator::Newline && !*r_in_and_or_cont)
+                {
+                    *r_in_and_or_cont = false;
+                    *r_start_cmd = scope_cmds.len();
+                    *r_start_closed = arena.closed_cwd_gids.len();
+                }
+            }
             if is_pipe {
                 if let Some(start_idx) = last_closed_group.take() {
                     for cmd in &mut scope_cmds[start_idx..] {
@@ -3951,8 +4275,16 @@ impl<'a> Lexer<'a> {
                         cmd.piped_base = true;
                     }
                 }
-            } else if term != Terminator::RParen {
-                *last_closed_group = None;
+                if let Some(gid) = compound_redir_start.last_closed_redir_gid.take()
+                    && let Some(g) = arena.cwd_groups.get_mut(gid as usize)
+                {
+                    g.isolated = true;
+                }
+            } else {
+                if term != Terminator::RParen {
+                    *last_closed_group = None;
+                }
+                compound_redir_start.last_closed_redir_gid = None;
             }
         };
 
@@ -4207,7 +4539,11 @@ impl<'a> Lexer<'a> {
                             && compound_redir_start.redir_frames[ridx].kind
                                 == RedirFrameKind::Case(CaseState::InBody)
                         {
-                            compound_redir_start.truncate_redir_above_flow(ridx);
+                            compound_redir_start.truncate_redir_above_flow(
+                                ridx,
+                                scope_cmds.len(),
+                                self.arena,
+                            );
                             compound_redir_start.redir_frames[ridx].kind =
                                 RedirFrameKind::Case(CaseState::ExpectPatternStart);
                         }
@@ -4452,9 +4788,7 @@ impl<'a> Lexer<'a> {
                         .is_some_and(|&idx| frames[idx].in_case_non_body());
                     // Encabezado de función `<nombre>()` o `function <nombre>()`: no apila una
                     // subshell vacía y marca el cuerpo siguiente como `GroupKind::Function`.
-                    let is_func_parens = !is_extglob
-                        && !in_case_non_body
-                        && !in_double_bracket
+                    let func_parens_shape = !is_extglob
                         && redirects.is_empty()
                         && self.peek_empty_parens()
                         && !words.is_empty()
@@ -4473,6 +4807,11 @@ impl<'a> Lexer<'a> {
                                     &redirects,
                                     false,
                                 )));
+                    let redir_is_func_parens = func_parens_shape
+                        && !compound_redir_start.in_non_compound_ctx()
+                        && !compound_redir_start.in_redir_case_non_body();
+                    let is_func_parens =
+                        func_parens_shape && !in_case_non_body && !in_double_bracket;
                     if is_func_parens {
                         self.pos += 1;
                         flush_cmd(
@@ -4496,6 +4835,10 @@ impl<'a> Lexer<'a> {
                         );
                         pending_func_def = true;
                         pending_func_rparen = true;
+                        if redir_is_func_parens {
+                            compound_redir_start.redir_pending_func_def = true;
+                            compound_redir_start.redir_pending_func_rparen = true;
+                        }
                         continue;
                     }
                     if is_extglob {
@@ -4557,18 +4900,28 @@ impl<'a> Lexer<'a> {
                         CloseKind::RParen,
                         None,
                         scope_cmds.len(),
-                        true,
                     );
                     if compound_redir_start.double_bracket_start.is_none() {
-                        if let Some(ridx) = redir_case_pat_open {
+                        if redir_is_func_parens {
+                            compound_redir_start.redir_pending_func_def = true;
+                            compound_redir_start.redir_pending_func_rparen = true;
+                        } else if let Some(ridx) = redir_case_pat_open {
                             compound_redir_start.redir_frames[ridx].kind =
                                 RedirFrameKind::Case(CaseState::InPattern);
                         } else if compound_redir_start.redir_in_array_lit > 0 || is_array_lit_open {
-                            compound_redir_start
-                                .open_redir_flow(RedirFrameKind::ArrayLit, scope_cmds.len());
+                            compound_redir_start.open_redir_flow(
+                                RedirFrameKind::ArrayLit,
+                                scope_cmds.len(),
+                                false,
+                                self.arena,
+                            );
                         } else if !is_extglob && !compound_redir_start.in_redir_case_non_body() {
-                            compound_redir_start
-                                .open_redir_flow(RedirFrameKind::RParen, scope_cmds.len());
+                            compound_redir_start.open_redir_flow(
+                                RedirFrameKind::RParen,
+                                scope_cmds.len(),
+                                true,
+                                self.arena,
+                            );
                         }
                     }
                 }
@@ -4620,6 +4973,10 @@ impl<'a> Lexer<'a> {
                             self.arena,
                         );
                         pending_func_def = true;
+                        if compound_redir_start.redir_pending_func_rparen {
+                            compound_redir_start.redir_pending_func_rparen = false;
+                            compound_redir_start.redir_pending_func_def = true;
+                        }
                         continue;
                     }
                     if let Some(&flow_idx) = flow_frames.last()
@@ -4744,23 +5101,35 @@ impl<'a> Lexer<'a> {
                         );
                     }
                     // Actualizar `redir_frames` tras `)` (independiente de `flow_frames`).
-                    if compound_redir_start.double_bracket_start.is_none()
+                    if compound_redir_start.redir_pending_func_rparen {
+                        compound_redir_start.redir_pending_func_rparen = false;
+                        compound_redir_start.redir_pending_func_def = true;
+                        compound_redir_start.clear_compound_redir();
+                        compound_redir_start.last_closed_redir_gid = None;
+                    } else if compound_redir_start.double_bracket_start.is_none()
                         && let Some(&ridx) = compound_redir_start.redir_flow_stack.last()
                     {
                         match compound_redir_start.redir_frames[ridx].kind {
                             RedirFrameKind::ArrayLit => {
-                                let _ = compound_redir_start.pop_redir_flow(ridx);
+                                let _ = compound_redir_start.pop_redir_flow(ridx, self.arena);
                                 compound_redir_start.clear_compound_redir();
+                                compound_redir_start.last_closed_redir_gid = None;
                             }
                             RedirFrameKind::Case(CaseState::InPattern) => {
-                                compound_redir_start.truncate_redir_above_flow(ridx);
+                                compound_redir_start.truncate_redir_above_flow(
+                                    ridx,
+                                    scope_cmds.len(),
+                                    self.arena,
+                                );
                                 compound_redir_start.redir_frames[ridx].kind =
                                     RedirFrameKind::Case(CaseState::InBody);
                                 compound_redir_start.clear_compound_redir();
+                                compound_redir_start.last_closed_redir_gid = None;
                             }
                             RedirFrameKind::RParen => {
-                                let frame = compound_redir_start.pop_redir_flow(ridx);
+                                let frame = compound_redir_start.pop_redir_flow(ridx, self.arena);
                                 compound_redir_start.set_compound_redir(frame.start_cmd_idx);
+                                compound_redir_start.last_closed_redir_gid = frame.cwd_group;
                             }
                             _ => {}
                         }
@@ -6256,7 +6625,7 @@ impl<'a> Lexer<'a> {
     }
 }
 
-fn is_shell_ident(word: &str) -> bool {
+pub(crate) fn is_shell_ident(word: &str) -> bool {
     let bytes = word.as_bytes();
     !bytes.is_empty()
         && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
