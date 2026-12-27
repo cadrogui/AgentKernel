@@ -177,6 +177,15 @@ async fn db_now(pool: &PgPool) -> DateTime<Utc> {
 }
 
 async fn new_issue(pool: &PgPool, tenant: TenantId, title: &str) -> IssueRecord {
+    new_issue_with_repo(pool, tenant, title, None).await
+}
+
+async fn new_issue_with_repo(
+    pool: &PgPool,
+    tenant: TenantId,
+    title: &str,
+    repo: Option<&str>,
+) -> IssueRecord {
     let mut tx = pool.begin().await.unwrap();
     let issue = issues::request(
         &mut tx,
@@ -190,7 +199,7 @@ async fn new_issue(pool: &PgPool, tenant: TenantId, title: &str) -> IssueRecord 
             max_pending_reentries: 3,
             priority: 0,
             objective_id: None,
-            repo: None,
+            repo: repo.map(str::to_owned),
             channel: "test",
             requested_by: "test".into(),
             event_id: EventId::from_uuid(Uuid::now_v7()),
@@ -219,7 +228,16 @@ async fn leased_with_run(
     tenant: TenantId,
     title: &str,
 ) -> (IssueRecord, Uuid, Uuid) {
-    let issue = new_issue(pool, tenant, title).await;
+    leased_with_run_in_repo(pool, tenant, title, None).await
+}
+
+async fn leased_with_run_in_repo(
+    pool: &PgPool,
+    tenant: TenantId,
+    title: &str,
+    repo: Option<&str>,
+) -> (IssueRecord, Uuid, Uuid) {
+    let issue = new_issue_with_repo(pool, tenant, title, repo).await;
     let mut conn = pool.acquire().await.unwrap();
     issues::apply(&mut conn, issue.id, IssueEvent::MarkActionable)
         .await
@@ -320,11 +338,15 @@ async fn memory_entry(api: &Api, run: RunId, project: &str, title: &str, slot: &
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn memory_purge_is_human_audited_and_keeps_the_row(pool: PgPool) {
     let api = Api::new(&pool).await;
-    let (issue, run_id, _) = leased_with_run(&pool, api.tenant, "memoria").await;
+    let (issue, run_id, _) =
+        leased_with_run_in_repo(&pool, api.tenant, "memoria", Some("org/r")).await;
     let run = RunId::from_uuid(run_id);
+    let (_, other_run_id, _) =
+        leased_with_run_in_repo(&pool, api.tenant, "memoria otro", Some("org/otro")).await;
+    let other_run = RunId::from_uuid(other_run_id);
     let a = memory_entry(&api, run, "org/r", "primera", "note:1").await;
     let b = memory_entry(&api, run, "org/r", "segunda", "note:2").await;
-    let other = memory_entry(&api, run, "org/otro", "otro proyecto", "note:3").await;
+    let other = memory_entry(&api, other_run, "org/otro", "otro proyecto", "note:3").await;
     let row: (Uuid, String, Uuid, i64) = sqlx::query_as(
         "SELECT tenant_id, role, source_issue_id,
                 extract(day FROM expires_at - created_at)::bigint
@@ -415,6 +437,30 @@ async fn memory_purge_is_human_audited_and_keeps_the_row(pool: PgPool) {
         .unwrap();
     assert_eq!(purged["purged_by"], "ana");
     assert!(purged["purged_at"].is_string());
+    // RH-23: la purga borra el cuerpo; ni con `include_inactive=true` ni en la fila queda texto.
+    assert_eq!(purged["body"], "");
+    assert!(!purged.to_string().contains("cuerpo de primera"));
+    let db_body: String = sqlx::query_scalar("SELECT body FROM memory_entries WHERE id = $1")
+        .bind(a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(db_body, "");
+    let (_, by_body) = api
+        .call(
+            Method::GET,
+            "/v1/memory?role=dev&project=org/r&q=cuerpo&include_inactive=true",
+            Some(&read),
+            None,
+        )
+        .await;
+    let matched_ids: Vec<_> = by_body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].clone())
+        .collect();
+    assert!(!matched_ids.contains(&json!(a)), "{matched_ids:?}");
 
     let (human, ids): (String, Value) = sqlx::query_as(
         "SELECT payload->>'human', payload->'ids' FROM events WHERE kind = 'memory.purged'",
@@ -1575,7 +1621,8 @@ type Case<'a> = (Method, &'a str, String, Option<&'a str>, Option<Value>, u16);
 async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
     let api = Api::new(&pool).await;
     let spec: Value = serde_json::from_str(&ak_api::openapi_json()).unwrap();
-    let (issue, run_id, _) = leased_with_run(&pool, api.tenant, "con corrida").await;
+    let (issue, run_id, _) =
+        leased_with_run_in_repo(&pool, api.tenant, "con corrida", Some("org/r")).await;
     let blocked = blocked_issue(&pool, api.tenant).await;
     let event_id: Uuid = sqlx::query_scalar("SELECT id FROM events ORDER BY seq LIMIT 1")
         .fetch_one(&pool)
