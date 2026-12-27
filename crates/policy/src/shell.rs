@@ -86,7 +86,7 @@ pub(crate) struct GroupInfo {
 }
 
 /// Metadatos de un ámbito de sustitución diferida (`$(…)`, `` `…` ``, `<(…)`, `>(…)`, cuerpo de
-/// here-doc o `# $(…)`) en [`Parsed::deferred_scopes`] (RH-16 r7 B4).
+/// here-doc o `# $(…)`) en [`Parsed::deferred_scopes`] (RH-16 r7/r9 B4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct DeferredScopeInfo {
     /// Índice del ámbito padre en [`Parsed::deferred_scopes`] (`None` si es el ámbito raíz).
@@ -94,6 +94,12 @@ pub(crate) struct DeferredScopeInfo {
     /// Posición (0-based) dentro de los comandos propios del ámbito padre antes de la cual se
     /// evalúa esta sustitución.
     pub(crate) before_cmd_idx: u32,
+    /// Clave de desempate dentro del mismo `before_cmd_idx` (RH-16 r9 B4):
+    /// - `< 0` (`-seq`): redirecciones/here-docs adjuntos a comandos compuestos (exteriores con
+    ///   `-seq` menor corren antes que interiores y antes que el cuerpo).
+    /// - `0`: sustituciones en palabras normales del comando / cuerpo de `((…))` y `[[…]]`.
+    /// - `1`: redirecciones/here-docs de comandos simples (se evalúan tras expandir palabras).
+    pub(crate) order_key: i32,
     /// Verdadero si proviene de un comentario `# …` (no debe mutar el CWD ni siquiera dentro de
     /// su propio ámbito).
     pub(crate) from_comment: bool,
@@ -145,6 +151,10 @@ pub(crate) struct SimpleCommand {
     /// Índice en [`Parsed::deferred_scopes`] del ámbito diferido al que pertenece este comando
     /// (`None` en el ámbito raíz y en `Legacy`).
     pub(crate) deferred_scope: Option<u32>,
+    /// Índice en `words` del builtin del shell padre (`cd`/`chdir`/`pushd`/`popd`/`eval`) cuando
+    /// los prefijos anteriores cumplen la gramática estricta sin comillas del shell padre
+    /// (`LexMode::New`; `None` en otro caso o en `Legacy`) (RH-16 r9 B4).
+    pub(crate) parent_builtin_idx: Option<u32>,
 }
 
 impl SimpleCommand {
@@ -2198,6 +2208,7 @@ fn legacy_split_into(
                         group: None,
                         stage: None,
                         deferred_scope: None,
+                        parent_builtin_idx: None,
                     });
                 }
                 i += 1;
@@ -2272,6 +2283,7 @@ fn legacy_split_into(
             group: None,
             stage: None,
             deferred_scope: None,
+            parent_builtin_idx: None,
         });
     }
 }
@@ -2358,10 +2370,40 @@ pub fn simple_commands(src: &str) -> Vec<Vec<String>> {
 
 struct PendingHereDoc {
     cmd_idx: Option<usize>,
+    before_cmd_idx: Option<usize>,
+    order_key: i32,
     redir_idx: usize,
     delim: String,
     strip_tabs: bool,
     quoted: bool,
+}
+
+#[derive(Default)]
+struct ScopeCmdMeta {
+    compound_redir_start: Option<(usize, i32)>,
+    compound_redir_seq: i32,
+    double_bracket_start: Option<usize>,
+    word_assign_unquoted: bool,
+    words_assign_unquoted: Vec<bool>,
+    had_prefix_redir: bool,
+}
+
+impl ScopeCmdMeta {
+    fn set_compound_redir(&mut self, start: usize) {
+        self.compound_redir_seq = self.compound_redir_seq.saturating_add(1);
+        self.compound_redir_start = Some((start, self.compound_redir_seq));
+    }
+
+    fn clear_compound_redir(&mut self) {
+        self.compound_redir_start = None;
+    }
+
+    fn redir_target(&self, default_cmd_idx: usize) -> (usize, i32) {
+        match self.compound_redir_start {
+            Some((start, seq)) => (start, -seq),
+            None => (default_cmd_idx, 1),
+        }
+    }
 }
 
 /// Arena compartida entre todos los ámbitos de un mismo análisis `LexMode::New` (incluidas
@@ -2381,12 +2423,14 @@ impl PipeArena {
         &mut self,
         parent: Option<u32>,
         before_cmd_idx: u32,
+        order_key: i32,
         from_comment: bool,
     ) -> u32 {
         let id = u32::try_from(self.deferred_scopes.len()).unwrap_or(u32::MAX);
         self.deferred_scopes.push(DeferredScopeInfo {
             parent,
             before_cmd_idx,
+            order_key,
             from_comment,
         });
         id
@@ -2688,10 +2732,11 @@ struct Lexer<'a> {
     /// de `$((`, para no reintentarla y evitar retrocesos repetidos.
     failed_arith: HashSet<(usize, bool)>,
     /// Ámbito diferido actual (`None` en la raíz) y posición del próximo comando propio del
-    /// ámbito, usados para anotar `DeferredScopeInfo` (RH-16 r7 B4).
+    /// ámbito, usados para anotar `DeferredScopeInfo` (RH-16 r7/r9 B4).
     current_scope: Option<u32>,
     scope_cmd_count: u32,
     scope_cmd_base: u32,
+    scope_redir_order: i32,
     in_comment: bool,
 }
 
@@ -2725,6 +2770,7 @@ impl<'a> Lexer<'a> {
             current_scope: None,
             scope_cmd_count: 0,
             scope_cmd_base: 0,
+            scope_redir_order: 0,
             in_comment: false,
         }
     }
@@ -2853,10 +2899,8 @@ impl<'a> Lexer<'a> {
         // T-22c-2b-1 sobre `{ …; } |`.
         let mut brace_starts: Vec<usize> = Vec::new();
         let mut last_closed_group: Option<usize> = None;
-        // Inicio del comando compuesto no-función recién cerrado (`)`, `}`, `fi`, `done`, `esac`),
-        // para que sus redirecciones posteriores (`<<<`, `< <(…)`, `<<EOF`) se evalúen antes del
-        // cuerpo del compuesto (RH-16 r8 B4).
-        let mut compound_redir_start: Option<usize> = None;
+        // Metadatos del comando en curso y del compuesto recién cerrado (RH-16 r8/r9 B4).
+        let mut compound_redir_start = ScopeCmdMeta::default();
         // Cursores incrementales monotónicos para `is_at_cmd_pos` (flujo) e
         // `is_at_cmd_pos_for_group` (marcos de anotación), reiniciados al vaciar `words` en
         // `flush_cmd`.
@@ -2882,7 +2926,7 @@ impl<'a> Lexer<'a> {
                           group_ranges: &mut Vec<(u32, usize, usize)>,
                           brace_starts: &mut Vec<usize>,
                           last_closed_group: &mut Option<usize>,
-                          compound_redir_start: &mut Option<usize>,
+                          compound_redir_start: &mut ScopeCmdMeta,
                           flow_cmd_pos: &mut CmdPosCursor,
                           group_cmd_pos: &mut CmdPosCursor,
                           case_header_cmd: &mut bool,
@@ -2891,8 +2935,10 @@ impl<'a> Lexer<'a> {
             if *in_word {
                 let w = std::mem::take(word);
                 let quoted = *word_quoted;
+                let assign_unquoted = compound_redir_start.word_assign_unquoted;
                 *in_word = false;
                 *word_quoted = false;
+                compound_redir_start.word_assign_unquoted = false;
                 let mut closed_brace = false;
                 let mut closed_compound = false;
                 let top_flow_idx = flow_frames.last().copied();
@@ -2928,8 +2974,12 @@ impl<'a> Lexer<'a> {
                                     group_ranges,
                                     arena,
                                 );
-                                *compound_redir_start = closed_redir;
-                                closed_compound = closed_redir.is_some();
+                                if let Some(start) = closed_redir {
+                                    compound_redir_start.set_compound_redir(start);
+                                    closed_compound = true;
+                                } else {
+                                    compound_redir_start.clear_compound_redir();
+                                }
                             } else {
                                 frames[flow_idx].case_state = Some(CaseState::InPattern);
                             }
@@ -2945,12 +2995,19 @@ impl<'a> Lexer<'a> {
                         Some(b'[') if w == "[[" => {
                             if flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects) {
                                 *in_double_bracket = true;
+                                compound_redir_start.double_bracket_start = Some(scope_cmds_len);
                             }
                             *pending_func_def = false;
                         }
                         Some(b']') if w == "]]" => {
                             if *in_double_bracket {
                                 *in_double_bracket = false;
+                                if let Some(start) =
+                                    compound_redir_start.double_bracket_start.take()
+                                {
+                                    compound_redir_start.set_compound_redir(start);
+                                    closed_compound = true;
+                                }
                             }
                             *pending_func_def = false;
                         }
@@ -3002,8 +3059,12 @@ impl<'a> Lexer<'a> {
                                     group_ranges,
                                     arena,
                                 );
-                                *compound_redir_start = closed_redir;
-                                closed_compound = closed_redir.is_some();
+                                if let Some(start) = closed_redir {
+                                    compound_redir_start.set_compound_redir(start);
+                                    closed_compound = true;
+                                } else {
+                                    compound_redir_start.clear_compound_redir();
+                                }
                             }
                             *pending_func_def = false;
                         }
@@ -3057,7 +3118,7 @@ impl<'a> Lexer<'a> {
                                     arena,
                                 )
                             {
-                                *compound_redir_start = Some(start);
+                                compound_redir_start.set_compound_redir(start);
                                 closed_compound = true;
                             }
                             if flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects)
@@ -3115,7 +3176,7 @@ impl<'a> Lexer<'a> {
                                     arena,
                                 )
                             {
-                                *compound_redir_start = Some(start);
+                                compound_redir_start.set_compound_redir(start);
                                 closed_compound = true;
                             }
                             *pending_func_def = false;
@@ -3169,7 +3230,7 @@ impl<'a> Lexer<'a> {
                                     arena,
                                 )
                             {
-                                *compound_redir_start = Some(start);
+                                compound_redir_start.set_compound_redir(start);
                                 closed_compound = true;
                             }
                             *pending_func_def = false;
@@ -3186,10 +3247,13 @@ impl<'a> Lexer<'a> {
                     *last_closed_group = None;
                 }
                 if !closed_compound {
-                    *compound_redir_start = None;
+                    compound_redir_start.clear_compound_redir();
                 }
                 words.push(w);
                 words_quoted.push(quoted);
+                compound_redir_start
+                    .words_assign_unquoted
+                    .push(assign_unquoted);
             }
         };
 
@@ -3203,7 +3267,7 @@ impl<'a> Lexer<'a> {
                          pending_heredocs: &mut Vec<PendingHereDoc>,
                          pending_heredoc_assigned: &mut usize,
                          last_closed_group: &mut Option<usize>,
-                         compound_redir_start: &mut Option<usize>,
+                         compound_redir_start: &mut ScopeCmdMeta,
                          flow_cmd_pos: &mut CmdPosCursor,
                          group_cmd_pos: &mut CmdPosCursor,
                          case_header_cmd: &mut bool,
@@ -3249,7 +3313,19 @@ impl<'a> Lexer<'a> {
                     )
                 };
                 let idx = scope_cmds.len();
+                let parent_builtin_idx = if syntax_only {
+                    None
+                } else {
+                    parent_shell_builtin_idx(
+                        words,
+                        words_quoted,
+                        &compound_redir_start.words_assign_unquoted,
+                        compound_redir_start.had_prefix_redir,
+                    )
+                };
                 words_quoted.clear();
+                compound_redir_start.words_assign_unquoted.clear();
+                compound_redir_start.had_prefix_redir = false;
                 if flow_cmd_pos.idx != 0 || flow_cmd_pos.in_time_opts || flow_cmd_pos.dead {
                     *flow_cmd_pos = CmdPosCursor::DEFAULT;
                 }
@@ -3267,14 +3343,20 @@ impl<'a> Lexer<'a> {
                     group,
                     stage,
                     deferred_scope: None,
+                    parent_builtin_idx,
                 });
-                let heredoc_idx = compound_redir_start.unwrap_or(idx);
+                let (heredoc_before_idx, heredoc_order) = compound_redir_start.redir_target(idx);
                 for ph in &mut pending_heredocs[*pending_heredoc_assigned..] {
-                    ph.cmd_idx = Some(heredoc_idx);
+                    ph.cmd_idx = Some(idx);
+                    ph.before_cmd_idx = Some(heredoc_before_idx);
+                    ph.order_key = heredoc_order;
                 }
                 *pending_heredoc_assigned = pending_heredocs.len();
+            } else {
+                compound_redir_start.words_assign_unquoted.clear();
+                compound_redir_start.had_prefix_redir = false;
             }
-            *compound_redir_start = None;
+            compound_redir_start.clear_compound_redir();
             *case_header_cmd = false;
             if !in_case_non_body {
                 if term == Terminator::Amp {
@@ -3349,11 +3431,12 @@ impl<'a> Lexer<'a> {
         };
 
         let saved_scope_cmd_count = self.scope_cmd_count;
+        let saved_scope_redir_order = self.scope_redir_order;
         self.scope_cmd_count = self.scope_cmd_base;
+        self.scope_redir_order = 0;
         while !*self.truncated {
-            self.scope_cmd_count = self
-                .scope_cmd_base
-                .saturating_add(compound_redir_start.unwrap_or(scope_cmds.len()) as u32);
+            self.scope_cmd_count = self.scope_cmd_base.saturating_add(scope_cmds.len() as u32);
+            self.scope_redir_order = 0;
             self.skip_continuations();
             if *self.truncated || self.pos >= self.bytes.len() {
                 break;
@@ -3431,6 +3514,7 @@ impl<'a> Lexer<'a> {
                         self.arena,
                     );
                     in_double_bracket = false;
+                    compound_redir_start.double_bracket_start = None;
                     extglob_depth = 0;
                     self.pos += 1;
                     if !pending_heredocs.is_empty() {
@@ -3515,6 +3599,7 @@ impl<'a> Lexer<'a> {
                     );
                     let term = self.read_semi_op();
                     in_double_bracket = false;
+                    compound_redir_start.double_bracket_start = None;
                     flush_cmd(
                         term,
                         false,
@@ -3629,10 +3714,14 @@ impl<'a> Lexer<'a> {
                         } else {
                             RedirectOp::AndOut
                         };
+                        if words.is_empty() {
+                            compound_redir_start.had_prefix_redir = true;
+                        }
+                        let (redir_cmd_idx, redir_order) =
+                            compound_redir_start.redir_target(scope_cmds.len());
                         self.scope_cmd_count =
-                            self.scope_cmd_base.saturating_add(
-                                compound_redir_start.unwrap_or(scope_cmds.len()) as u32,
-                            );
+                            self.scope_cmd_base.saturating_add(redir_cmd_idx as u32);
+                        self.scope_redir_order = redir_order;
                         self.read_redirect(
                             None,
                             op,
@@ -3640,6 +3729,7 @@ impl<'a> Lexer<'a> {
                             &mut pending_heredocs,
                             &mut deferred_cmds,
                         );
+                        self.scope_redir_order = 0;
                     } else {
                         let term = self.read_amp_op();
                         flush_cmd(
@@ -3704,6 +3794,11 @@ impl<'a> Lexer<'a> {
                         let next = self.skip_continuations_at(self.pos + 1);
                         if self.bytes.get(next) == Some(&b'(') {
                             let saved = self.pos;
+                            let arith_start_idx = scope_cmds.len();
+                            compound_redir_start.clear_compound_redir();
+                            self.scope_cmd_count =
+                                self.scope_cmd_base.saturating_add(arith_start_idx as u32);
+                            self.scope_redir_order = 0;
                             self.pos = next + 1;
                             if self.try_read_arith_command(&mut deferred_cmds) {
                                 // D8: al cerrarse `((…))` termina el comando.
@@ -3726,6 +3821,7 @@ impl<'a> Lexer<'a> {
                                     &flow_frames,
                                     self.arena,
                                 );
+                                compound_redir_start.set_compound_redir(arith_start_idx);
                                 continue;
                             }
                             if *self.truncated {
@@ -3997,7 +4093,11 @@ impl<'a> Lexer<'a> {
                         if start_cmd_idx < scope_cmds.len() {
                             last_closed_group = Some(start_cmd_idx);
                         }
-                        compound_redir_start = closed_redir;
+                        if let Some(start) = closed_redir {
+                            compound_redir_start.set_compound_redir(start);
+                        } else {
+                            compound_redir_start.clear_compound_redir();
+                        }
                     } else if stop_on_rparen && flow_frames.is_empty() {
                         flush_cmd(
                             Terminator::End,
@@ -4118,6 +4218,7 @@ impl<'a> Lexer<'a> {
                     let fd = if in_word && !word_quoted && is_redirect_fd(&word) {
                         in_word = false;
                         word_quoted = false;
+                        compound_redir_start.word_assign_unquoted = false;
                         Some(std::mem::take(&mut word))
                     } else {
                         flush_word(
@@ -4144,9 +4245,13 @@ impl<'a> Lexer<'a> {
                         None
                     };
                     let op = self.read_redirect_op(b);
-                    self.scope_cmd_count = self
-                        .scope_cmd_base
-                        .saturating_add(compound_redir_start.unwrap_or(scope_cmds.len()) as u32);
+                    if words.is_empty() {
+                        compound_redir_start.had_prefix_redir = true;
+                    }
+                    let (redir_cmd_idx, redir_order) =
+                        compound_redir_start.redir_target(scope_cmds.len());
+                    self.scope_cmd_count = self.scope_cmd_base.saturating_add(redir_cmd_idx as u32);
+                    self.scope_redir_order = redir_order;
                     self.read_redirect(
                         fd,
                         op,
@@ -4154,10 +4259,18 @@ impl<'a> Lexer<'a> {
                         &mut pending_heredocs,
                         &mut deferred_cmds,
                     );
+                    self.scope_redir_order = 0;
                 }
                 // Cualquier otro carácter de palabra (incluidos `\r`, `\v`, `\f` y espacios Unicode).
                 _ => {
                     in_word = true;
+                    if b == b'='
+                        && !word_quoted
+                        && !compound_redir_start.word_assign_unquoted
+                        && is_shell_ident(&word)
+                    {
+                        compound_redir_start.word_assign_unquoted = true;
+                    }
                     if b.is_ascii() {
                         word.push(b as char);
                         self.pos += 1;
@@ -4275,6 +4388,7 @@ impl<'a> Lexer<'a> {
             cmd.deferred_scope = self.current_scope;
         }
         self.scope_cmd_count = saved_scope_cmd_count;
+        self.scope_redir_order = saved_scope_redir_order;
         out.extend(scope_cmds);
         out.extend(deferred_cmds);
         closed_rparen
@@ -4410,6 +4524,8 @@ impl<'a> Lexer<'a> {
             });
             pending_heredocs.push(PendingHereDoc {
                 cmd_idx: None,
+                before_cmd_idx: None,
+                order_key: self.scope_redir_order,
                 redir_idx,
                 delim,
                 strip_tabs: op == RedirectOp::HereDocStrip,
@@ -4909,23 +5025,27 @@ impl<'a> Lexer<'a> {
         let new_scope = self.arena.push_deferred_scope(
             self.current_scope,
             self.scope_cmd_count,
+            self.scope_redir_order,
             self.in_comment,
         );
         let saved_depth = self.depth;
         let saved_comments = self.comments_enabled;
         let saved_scope = self.current_scope;
         let saved_base = self.scope_cmd_base;
+        let saved_redir_order = self.scope_redir_order;
         let saved_in_comment = self.in_comment;
         self.depth = next_depth;
         self.comments_enabled = true;
         self.current_scope = Some(new_scope);
         self.scope_cmd_base = 0;
+        self.scope_redir_order = 0;
         self.in_comment = false;
         self.parse_scope(true, deferred_cmds);
         self.depth = saved_depth;
         self.comments_enabled = saved_comments;
         self.current_scope = saved_scope;
         self.scope_cmd_base = saved_base;
+        self.scope_redir_order = saved_redir_order;
         self.in_comment = saved_in_comment;
         word.push_str("$(...)");
     }
@@ -4980,6 +5100,7 @@ impl<'a> Lexer<'a> {
         let new_scope = self.arena.push_deferred_scope(
             self.current_scope,
             self.scope_cmd_count,
+            self.scope_redir_order,
             self.in_comment,
         );
         let mut sub = Lexer::new(
@@ -5269,14 +5390,18 @@ impl<'a> Lexer<'a> {
             // UNA sola vez por contexto `(start, in_double_quotes)` aunque la encuentren varias
             // lecturas (con `#`, sin `#` y cruda).
             let mut seen_subs: HashMap<SeenSubKey, usize> = HashMap::new();
-            let before_idx = self
-                .scope_cmd_base
-                .saturating_add(ph.cmd_idx.unwrap_or(scope_cmds.len()) as u32);
+            let before_idx =
+                self.scope_cmd_base.saturating_add(
+                    ph.before_cmd_idx.or(ph.cmd_idx).unwrap_or(scope_cmds.len()) as u32,
+                );
             // Lectura 1 (con comentarios `#`, por si el cuerpo va a un shell).
             {
-                let scope1 = self
-                    .arena
-                    .push_deferred_scope(self.current_scope, before_idx, false);
+                let scope1 = self.arena.push_deferred_scope(
+                    self.current_scope,
+                    before_idx,
+                    ph.order_key,
+                    false,
+                );
                 let mut sub = Lexer::new(
                     &body,
                     next_depth,
@@ -5294,9 +5419,12 @@ impl<'a> Lexer<'a> {
             // Punto 6c: lectura 2 con `#` como carácter cualquiera (por si va a `psql`, `lua`,
             // `python3`…); solo necesaria cuando el cuerpo contiene `#`.
             if !*self.truncated && body.contains('#') {
-                let scope2 = self
-                    .arena
-                    .push_deferred_scope(self.current_scope, before_idx, false);
+                let scope2 = self.arena.push_deferred_scope(
+                    self.current_scope,
+                    before_idx,
+                    ph.order_key,
+                    false,
+                );
                 let mut sub = Lexer::new(
                     &body,
                     next_depth,
@@ -5328,6 +5456,7 @@ impl<'a> Lexer<'a> {
                 );
                 sub.current_scope = self.current_scope;
                 sub.scope_cmd_count = before_idx;
+                sub.scope_redir_order = ph.order_key;
                 sub.scan_raw_substitutions_range(0, body.len(), deferred_cmds);
             }
             if let Some(cmd_idx) = ph.cmd_idx
@@ -5852,6 +5981,81 @@ fn is_syntax_only_cmd(words: &[String], words_quoted: &[bool]) -> bool {
         }
     }
     true
+}
+
+/// Valida la gramática estricta de prefijos del shell padre para decidir si un comando ejecuta
+/// realmente los builtins `cd`/`chdir`/`pushd`/`popd`/`eval` en el shell actual (RH-16 r9 B4):
+/// `[keywords sin comillas | time sin comillas [-p]* [--]?]*` (solo sin redirección prefija) →
+/// `[VAR=val con nombre/= sin comillas]*` → `[builtin [--] | command [-p]* [--]]*` → builtin
+/// exacto (`cd`/`chdir`/`pushd`/`popd`/`eval` sin `'/'`).
+fn parent_shell_builtin_idx(
+    words: &[String],
+    words_quoted: &[bool],
+    words_assign_unquoted: &[bool],
+    had_prefix_redir: bool,
+) -> Option<u32> {
+    let is_unquoted = |idx: usize| !words_quoted.get(idx).copied().unwrap_or(false);
+    let mut i = 0usize;
+    if !had_prefix_redir {
+        while i < words.len() {
+            if !is_unquoted(i) {
+                break;
+            }
+            match words[i].as_str() {
+                "if" | "elif" | "while" | "until" | "then" | "do" | "else" | "!" | "{" | "}"
+                | "fi" | "done" | "esac" => {
+                    i += 1;
+                }
+                "time" => {
+                    i += 1;
+                    while i < words.len() && is_unquoted(i) {
+                        match words[i].as_str() {
+                            "-p" => i += 1,
+                            "--" => {
+                                i += 1;
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+    while i < words.len() && words_assign_unquoted.get(i).copied().unwrap_or(false) {
+        i += 1;
+    }
+    while i < words.len() {
+        match words[i].as_str() {
+            "builtin" => {
+                i += 1;
+                if words.get(i).map(String::as_str) == Some("--") {
+                    i += 1;
+                }
+            }
+            "command" => {
+                i += 1;
+                while let Some(w) = words.get(i).map(String::as_str) {
+                    if w == "-p" {
+                        i += 1;
+                    } else if w == "--" {
+                        i += 1;
+                        break;
+                    } else if w.starts_with('-') {
+                        return None;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    match words.get(i).map(String::as_str) {
+        Some("cd" | "chdir" | "pushd" | "popd" | "eval") => u32::try_from(i).ok(),
+        _ => None,
+    }
 }
 
 /// Regla exacta de T-22c-2b-1 para el flujo (`[[`, `case`, `esac`, `brace_starts`): verdadero si

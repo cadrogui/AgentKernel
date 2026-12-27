@@ -6585,6 +6585,7 @@ fn nested_with_redirects(
                 group: None,
                 stage: None,
                 deferred_scope: None,
+                parent_builtin_idx: None,
             });
         } else {
             for cmd in &mut parsed.commands {
