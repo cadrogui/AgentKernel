@@ -34,6 +34,14 @@ fn docker_config(scenario: &str, memory: &str) -> (common::Setup, WorkerConfig) 
     let s = setup(scenario, None);
     let mut config = s.config.clone();
     config.claude_bin = FAKE.into();
+    // `common::setup` usa 30 s (modo host); en Docker el arranque del contenedor bajo carga puede
+    // superar 30 s. 180 s es holgado y queda por debajo del menor `ttl_secs` de los catálogos de
+    // este archivo (600 s en `gh-docker-pub`; 900 s en `policies/credentials.toml`, H18).
+    config.default_run_timeout = Duration::from_secs(180);
+    // `common::setup` usa 10 s (modo host); en Docker cada verificador (y `DiffCheck::pin_base`)
+    // levanta contenedores `ak-verify-*` que bajo carga superan 10 s. Los tests que prueban el
+    // vencimiento del verificador declaran un `timeout_secs` corto explícito en su rol.
+    config.verify_timeout = Duration::from_secs(90);
     config.sandbox = SandboxMode::Docker(DockerSettings {
         image: image(),
         cpus: "1".into(),
@@ -550,8 +558,9 @@ async fn oom_run_ends_failed_with_reason_oom(pool: PgPool) {
 
 fn spawn_docker_worker(s: &common::Setup, config: &WorkerConfig, pool: &PgPool, id: &str) -> Child {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ak-worker"));
-    cmd.arg("--until-idle")
-        .env_clear()
+    // Sin `--until-idle`: los cinco workers arrancan en paralelo y siguen sondeando si otro aún
+    // está creando los jobs; el test los mata con `kill_all` apenas los cinco dejan su hito.
+    cmd.env_clear()
         .env("AK_APP_DATABASE_URL", app_url_for(pool))
         .env("AK_CLAUDE_BIN", FAKE)
         .env("AK_ROLES_DIR", s.roles.path())
@@ -573,7 +582,7 @@ fn spawn_docker_worker(s: &common::Setup, config: &WorkerConfig, pool: &PgPool, 
             "AK_AGENT_ENV",
             "FAKE_CLAUDE_SCENARIO,FAKE_CLAUDE_RECORD,FAKE_CLAUDE_AUTH,CLAUDE_CODE_OAUTH_TOKEN",
         )
-        .env("FAKE_CLAUDE_SCENARIO", "hang")
+        .env("FAKE_CLAUDE_SCENARIO", "hang_until_killed")
         .env("FAKE_CLAUDE_RECORD", "/workspace/.record")
         .env("FAKE_CLAUDE_AUTH", "oauth_token")
         .env(
@@ -634,8 +643,9 @@ async fn five_killed_workers_leave_containers_the_reconciler_removes(pool: PgPoo
     for n in 0..5 {
         new_issue(&pool, &format!("Colgada {n}"), None, 3).await;
     }
-    // Uno por vez: `--until-idle` de un worker que arranca mientras otro está creando los jobs
-    // puede no ver ninguno y terminar (carrera del esqueleto, ajena al sandbox).
+    // Los cinco workers arrancan en paralelo (sin `--until-idle`), así sus sondas de inicio en
+    // Docker (`check_hook`, `check_cli_non_dumpable`, `health_check`) se solapan en vez de sumar
+    // ~30 `docker run` en serie.
     let owner = owner_of(&s);
     let _cleanup = Cleanup(owner.clone());
     let mut children = Children(Vec::new());
@@ -646,27 +656,51 @@ async fn five_killed_workers_leave_containers_the_reconciler_removes(pool: PgPoo
             &pool,
             &format!("muerto-{n}"),
         ));
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let recorded = count(
-                &pool,
-                "SELECT count(*) FROM runs WHERE sandbox_container IS NOT NULL AND ended_at IS NULL",
-            )
-            .await;
-            let running = docker().owned(&owner).unwrap().len();
-            if recorded == n + 1 && running == usize::try_from(n + 1).unwrap() {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "no arrancó la corrida {n} ({recorded}, {running})"
-            );
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
     }
-    // kill -9 de los cinco workers: los contenedores siguen vivos.
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let active_runs: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT id FROM runs WHERE sandbox_container IS NOT NULL AND ended_at IS NULL",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let owned = docker().owned(&owner).unwrap();
+        let ready_count = active_runs
+            .iter()
+            .filter(|run_id| {
+                let record_ready = s
+                    .workspaces
+                    .path()
+                    .join(run_id.to_string())
+                    .join(".record/usage_emitted")
+                    .is_file();
+                let stream_path = s
+                    .workspaces
+                    .path()
+                    .join(".spool")
+                    .join(run_id.to_string())
+                    .join("stream.jsonl");
+                let stream_ready = std::fs::metadata(&stream_path)
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false);
+                record_ready && stream_ready
+            })
+            .count();
+        let all_run_containers = owned.len() == 5 && owned.iter().all(|c| c.run_id.is_some());
+        if active_runs.len() == 5 && ready_count == 5 && all_run_containers {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no arrancaron las 5 corridas con hito (activas={}, listas={ready_count}, contenedores={})",
+            active_runs.len(),
+            owned.len()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // kill -9 de los cinco workers: con `hang_until_killed` los contenedores siguen vivos.
     children.kill_all();
-    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(docker().owned(&owner).unwrap().len(), 5);
 
     // Otro worker arranca: el reconciliador elimina los cinco en menos de 2 minutos.
@@ -698,6 +732,7 @@ async fn five_killed_workers_leave_containers_the_reconciler_removes(pool: PgPoo
         .await,
         0
     );
+    assert_eq!(count(&pool, "SELECT count(*) FROM runs").await, 5);
     assert_eq!(
         count(&pool, "SELECT count(DISTINCT run_id) FROM ledger_entries").await,
         5
@@ -1399,9 +1434,31 @@ async fn the_agent_cannot_disable_the_pep(pool: PgPool) {
 #[ignore = "requiere Docker y ak-sandbox-test:dev (just test-sandbox)"]
 fn the_pep_fails_closed_inside_the_image() {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // Plazo de lectura de stdin en `crates/policy/src/bin/ak-pep.rs:17` (`STDIN_TIMEOUT`).
+    const HOOK_STDIN_TIMEOUT: Duration = Duration::from_secs(2);
+    // Margen explícito sobre `HOOK_STDIN_TIMEOUT` para absorber la variación de `docker run`
+    // entre el arranque medido y la llamada con stdin abierto, sin ocultar un hook que no corta.
+    const MARGIN: Duration = Duration::from_secs(20);
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let owner = format!(
+        "pep-fails-closed-{nanos}-{}",
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let _cleanup = Cleanup(owner.clone());
+
     // Configuración válida apuntando a un directorio de políticas que no existe.
     let config = r#"{"role":"dev","env":"dev","tenant":"internal","policies_dir":"/no/existe","cwd":"/workspace","log_file":"/tmp/pep.jsonl"}"#;
-    let hook = |config_path: &str, stdin: Option<&[u8]>| {
+    let hook = |config_path: &str, stdin: Option<&[u8]>, hard_limit: Option<Duration>| {
+        let name = format!(
+            "ak-test-pep-{nanos}-{}",
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
         let script = format!(
             "printf '%s' '{config}' > /tmp/pep.json && {}",
             ak_supervisor::pep::hook_command(config_path)
@@ -1411,6 +1468,10 @@ fn the_pep_fails_closed_inside_the_image() {
                 "run",
                 "--rm",
                 "-i",
+                "--name",
+                &name,
+                "--label",
+                &format!("ak.owner={owner}"),
                 "--network",
                 "none",
                 "--entrypoint",
@@ -1431,6 +1492,23 @@ fn the_pep_fails_closed_inside_the_image() {
             drop(pipe);
         }
         // Sin `drop(pipe)` el stdin queda abierto: el hook no puede quedarse esperando.
+        if let Some(limit) = hard_limit {
+            loop {
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                if start.elapsed() >= limit {
+                    let _ = docker().remove(&name);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!(
+                        "el hook con stdin abierto no cortó dentro de {limit:?} \
+                         (STDIN_TIMEOUT={HOOK_STDIN_TIMEOUT:?}, margen={MARGIN:?})"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         let out = child.wait_with_output().unwrap();
         (
             out.status.code(),
@@ -1439,16 +1517,23 @@ fn the_pep_fails_closed_inside_the_image() {
         )
     };
     let event = br#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#;
-    let (code, err, _) = hook("/no/existe.json", Some(event));
+    let (code, err, t_missing) = hook("/no/existe.json", Some(event), None);
     assert_eq!(code, Some(2), "{err}");
     assert!(err.contains("configuración ilegible"), "{err}");
-    let (code, err, _) = hook("/tmp/pep.json", Some(event));
+    let (code, err, t_bad_policy) = hook("/tmp/pep.json", Some(event), None);
     assert_eq!(code, Some(2), "{err}");
     assert!(err.contains("no se pudo evaluar la política"), "{err}");
-    let (code, err, took) = hook("/tmp/pep.json", None);
+    let startup = t_missing.max(t_bad_policy);
+    let max_delta = HOOK_STDIN_TIMEOUT + MARGIN;
+    let hard_limit = startup + max_delta;
+    let (code, err, took) = hook("/tmp/pep.json", None, Some(hard_limit));
     assert_eq!(code, Some(2), "{err}");
     assert!(err.contains("no llegó a tiempo"), "{err}");
-    assert!(took < Duration::from_secs(20), "{took:?}");
+    let wait_delta = took.saturating_sub(startup);
+    assert!(
+        wait_delta < max_delta,
+        "el hook tardó demasiado sobre el arranque medido: took={took:?}, startup={startup:?}, delta={wait_delta:?}, tope={max_delta:?}"
+    );
 }
 
 /// QA de E8-S7: un verificador cuyo tope vence antes de que exista su contenedor (el
@@ -1674,7 +1759,7 @@ async fn a_long_tool_runs_after_the_run_and_its_result_wakes_the_agent(pool: PgP
     assert!(run.trace.contains(&job_ref), "el agente recibió el job_ref");
     // La corrida terminó y su contenedor ya no está; el comando sigue en el suyo.
     let name = ak_supervisor::tool_container_name(ak_domain::ToolJobId::from_uuid(tool_job));
-    let until = Instant::now() + Duration::from_secs(15);
+    let until = Instant::now() + Duration::from_secs(60);
     let running = loop {
         // El contenedor arranca en segundo plano (la tarea de la herramienta).
         tokio::time::sleep(Duration::from_millis(200)).await;

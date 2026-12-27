@@ -283,7 +283,17 @@ fn timeout_kills_the_container() {
         launcher(&owner, settings("256m", "none", None)),
         "oauth_token",
     );
-    let r = run("hang", &[], Duration::from_secs(3));
+    // Mide el arranque real de un contenedor en esta corrida para fijar un tope holgado que
+    // garantice que `hang` emite uso antes de vencer, sin depender de cuánto tarde `docker run`,
+    // y siempre muy por debajo de los 60 s que duerme `hang`.
+    let probe = run("success", &[], Duration::from_secs(60));
+    let probe_started = Instant::now();
+    let probe_result = first(&role).run(&probe.request);
+    assert_eq!(probe_result.outcome, RunOutcome::Completed);
+    let startup = probe_started.elapsed();
+    let timeout = (startup * 3).clamp(Duration::from_secs(10), Duration::from_secs(25));
+
+    let r = run("hang", &[], timeout);
     let started = Instant::now();
 
     let result = first(&role).run(&r.request);
@@ -296,7 +306,13 @@ fn timeout_kills_the_container() {
         "{:?}",
         result.outcome
     );
-    assert!(started.elapsed() < Duration::from_secs(20));
+    // Cota superior contra el tope elegido (máx. 45 s < 60 s de `hang`): falla si no mata el
+    // contenedor al vencer.
+    assert!(
+        started.elapsed() < timeout + Duration::from_secs(20),
+        "tardó {:?} con timeout={timeout:?} (arranque medido={startup:?})",
+        started.elapsed()
+    );
     assert!(result.usage.turn_total().input > 0);
     assert!(!client().exists(&r.container()).unwrap());
 }
