@@ -82,6 +82,7 @@ fn neither_an_approval_nor_the_pep_open_it() {
         log_file: "/dev/null".into(),
         approvals: Vec::new(),
         long_tools: Vec::new(),
+        r3_credential: false,
     };
     let event = serde_json::json!({ "tool_name": "Read", "tool_input": input }).to_string();
     let r = decide_hook(&config, event.as_bytes());
@@ -144,6 +145,7 @@ fn neither_an_approval_nor_the_pep_open_nested_cli() {
         log_file: "/dev/null".into(),
         approvals: Vec::new(),
         long_tools: Vec::new(),
+        r3_credential: false,
     };
     let event = serde_json::json!({ "tool_name": "Bash", "tool_input": input }).to_string();
     let r = decide_hook(&config, event.as_bytes());

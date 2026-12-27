@@ -77,6 +77,7 @@ fn run_request() -> Run {
             .to_string(),
         approvals: Vec::new(),
         long_tools: Vec::new(),
+        r3_credential: false,
     };
     let request = RunRequest {
         run_id: RunId::from_uuid(Uuid::from_u128(0xE11)),

@@ -1410,6 +1410,7 @@ max_turns = 5
             .to_string(),
         approvals: Vec::new(),
         long_tools: Vec::new(),
+        r3_credential: false,
     });
     s_own.request.env = base_env()
         .with(ak_drivers::OAUTH_TOKEN_ENV, OAUTH_VAL)

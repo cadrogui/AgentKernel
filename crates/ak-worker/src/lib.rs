@@ -99,7 +99,10 @@ impl Drop for AbortOnDrop {
 
 /// Resultado de pedir al broker las credenciales de una corrida.
 enum IssuedCredentials {
-    Issued(SandboxEnv),
+    Issued {
+        env: SandboxEnv,
+        has_r3: bool,
+    },
     Denied(String),
     /// El broker rechazó por parada de emergencia (`reason == "platform_halted"`): no bloquea el
     /// issue con `CredentialDenied` sino que difiere con `PlatformHalted` (ADR-0075 §4).
@@ -2565,6 +2568,7 @@ impl Worker {
         // `platform_halted` que difiere la corrida (ADR-0075 §4). Antes del heartbeat: un error de
         // la base sale con `?` sin dejar el lease sostenido.
         let mut broker_halted = false;
+        let mut has_r3_credential = false;
         let credentials = if prompt.is_err() {
             Ok(SandboxEnv::new())
         } else if let Some(reason) = failover_mismatch {
@@ -2576,7 +2580,10 @@ impl Worker {
                 .issue_credentials(&role, &profile_name, &lease, claimed.first())
                 .await?
             {
-                IssuedCredentials::Issued(env) => Ok(env),
+                IssuedCredentials::Issued { env, has_r3 } => {
+                    has_r3_credential = has_r3;
+                    Ok(env)
+                }
                 IssuedCredentials::Denied(reason) => Err(reason),
                 IssuedCredentials::PlatformHalted => {
                     broker_halted = true;
@@ -2774,6 +2781,7 @@ impl Worker {
                         run_cancel.clone(),
                         Grants {
                             credentials,
+                            has_r3_credential,
                             approved: &approved,
                             recall_db,
                             tool_plan: &tool_plan,
@@ -6138,10 +6146,11 @@ impl Worker {
         claimed: Option<&approvals::ApprovalRecord>,
     ) -> Result<IssuedCredentials, WorkerError> {
         let mut env = SandboxEnv::new();
+        let mut has_r3 = false;
         // La clave de la API (E4-S7, ADR-0059) solo en corridas del perfil API.
         let api_key = api_key_credential(role, profile_name);
         if role.credentials.is_empty() && api_key.is_none() {
-            return Ok(IssuedCredentials::Issued(env));
+            return Ok(IssuedCredentials::Issued { env, has_r3 });
         }
         let Some(broker) = &self.broker else {
             return Ok(IssuedCredentials::Denied(
@@ -6209,6 +6218,9 @@ impl Worker {
                     )));
                 }
                 Ok(issued) => {
+                    if r3.is_some() {
+                        has_r3 = true;
+                    }
                     // La clave de la API va con el nombre que lee la CLI; el catálogo no puede
                     // nombrar `ANTHROPIC_*` (ADR-0048) y el proveedor la admite solo a ella.
                     let env_var = if is_api_key {
@@ -6245,7 +6257,7 @@ impl Worker {
                 }
             }
         }
-        Ok(IssuedCredentials::Issued(env))
+        Ok(IssuedCredentials::Issued { env, has_r3 })
     }
 
     /// Revoca en la base y en el proveedor lo emitido para la corrida. Un fallo se registra:
@@ -6286,6 +6298,7 @@ impl Worker {
     ) -> Result<RunRequest, WorkerError> {
         let Grants {
             credentials,
+            has_r3_credential,
             approved,
             recall_db,
             tool_plan,
@@ -6344,7 +6357,8 @@ impl Worker {
         let settings_text = match &self.config.sandbox {
             SandboxMode::Host => {
                 if own_loop {
-                    pep_config = Some(self.prepare_pep(role, lease, paths, approved)?);
+                    pep_config =
+                        Some(self.prepare_pep(role, lease, paths, approved, has_r3_credential)?);
                 }
                 "{}\n".to_owned()
             }
@@ -6364,7 +6378,8 @@ impl Worker {
                 // Guarda de lecturas grandes (E3-S6, ADR-0046): el ejecutable viene en la imagen.
                 let base = read_guard::add_to_settings(&base, role.max_read_lines)
                     .map_err(settings_err)?;
-                pep_config = Some(self.prepare_pep(role, lease, paths, approved)?);
+                pep_config =
+                    Some(self.prepare_pep(role, lease, paths, approved, has_r3_credential)?);
                 pep::add_to_settings(&base, &format!("{CONTAINER_INPUT}/{}", pep::CONFIG_FILE))
                     .map_err(settings_err)?
             }
@@ -6475,6 +6490,7 @@ impl Worker {
         lease: &Lease,
         paths: &RunPaths,
         approved: &[ak_policy::pep::ApprovedArtifact],
+        r3_credential: bool,
     ) -> Result<ak_policy::pep::PepConfig, WorkerError> {
         let io = |path: &Path, e: std::io::Error| WorkerError::Workspace {
             path: path.display().to_string(),
@@ -6507,6 +6523,7 @@ impl Worker {
             // Las escribe el worker desde `approvals`; `/ak` es de solo lectura para el agente.
             approvals: approved.to_vec(),
             long_tools: self.config.tools.long_tools.for_role(role.name.as_str()),
+            r3_credential,
         };
         let path = paths.input.join(pep::CONFIG_FILE);
         let text = serde_json::to_string_pretty(&config).map_err(|e| WorkerError::Workspace {
@@ -6514,11 +6531,19 @@ impl Worker {
             message: e.to_string(),
         })?;
         std::fs::write(&path, text).map_err(|e| io(&path, e))?;
-        // `agent` (otro uid en Linux) escribe el log por el montaje.
+        // `agent` (otro uid en Linux) escribe el log por el montaje. El archivo se inicializa acá
+        // con su encabezado para que un log borrado o truncado falle cerrado en `ak-pep` (RH-18).
         let log = paths.spool.join(pep::LOG_DIR);
         std::fs::create_dir(&log).map_err(|e| io(&log, e))?;
         std::fs::set_permissions(&log, std::os::unix::fs::PermissionsExt::from_mode(0o777))
             .map_err(|e| io(&log, e))?;
+        let log_file = log.join(pep::LOG_FILE);
+        ak_policy::pep::init_log(&log_file).map_err(|e| io(&log_file, e))?;
+        std::fs::set_permissions(
+            &log_file,
+            std::os::unix::fs::PermissionsExt::from_mode(0o666),
+        )
+        .map_err(|e| io(&log_file, e))?;
         Ok(config)
     }
 
@@ -8058,6 +8083,7 @@ struct WakeExtras<'a> {
 
 struct Grants<'a> {
     credentials: SandboxEnv,
+    has_r3_credential: bool,
     approved: &'a [ak_policy::pep::ApprovedArtifact],
     /// Base de `rtk recall` de la herramienta larga que despertó esta corrida (E3-S4): se monta
     /// en la ruta por defecto de la imagen (solo en docker).
