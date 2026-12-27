@@ -1,5 +1,6 @@
 id = "cf-010-lsp-invalid-message-eof"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "lsp_read_message trata mensajes inválidos o demasiado grandes como EOF y cierra el servidor"
 body = """
 En `src/lsp.c`, `lsp_read_message` devuelve `NULL` tanto ante fin de archivo real (`EOF`) como cuando falta la cabecera `Content-Length`, su valor es `<= 0` o supera `LSP_MAX_MSG_SIZE` (4 MB). En el bucle principal de `cmd_lsp`, recibir `NULL` se interpreta siempre como `EOF` y termina el servidor LSP (saliendo con código 1 sin haber recibido `shutdown`/`exit`) en lugar de descartar el mensaje inválido y continuar procesando el stream.

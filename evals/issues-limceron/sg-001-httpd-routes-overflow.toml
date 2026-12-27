@@ -1,5 +1,6 @@
 id = "sg-001-httpd-routes-overflow"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "Desborde de heap al registrar más de 8 rutas en httpd.c"
 body = """
 Al inicializar el servidor HTTP embebido, `lcn_httpd_init` reserva memoria en el heap solo para 8 entradas `LcnRoute` (`HTTPD_INIT_ROUTES`), pero `lcn_httpd_route` permite registrar hasta 32 rutas (`HTTPD_MAX_ROUTES`) escribiendo directamente en `server->routes[server->route_count]` sin redimensionar el arreglo. Registrar a partir de la novena ruta (algo que ocurre en el arranque normal del dashboard, que registra 18 rutas) provoca un desborde de heap (`heap-buffer-overflow`).

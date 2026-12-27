@@ -1,5 +1,6 @@
 id = "sg-005-package-install-shell-injection"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "Inyección de comandos en package.c al interpolar git_url, rev y path de limceron.toml en system()"
 body = """
 En `src/package.c`, las funciones `resolve_git_dep` (invocada por `lcn_resolve_dependencies`) y `lcn_install_dep` interpolan los campos `dep->git_url`, `dep->git_rev` y `dep->path` (provenientes de `limceron.toml`) entre comillas dobles dentro de cadenas de comando pasadas a `system()` (`git clone ... "%s"` y `cp -r "%s" "%s"`). Cualquier valor con comillas dobles, `;`, `$(...)`, backticks o metacaracteres de shell en `git`, `rev` o `path` ejecuta comandos arbitrarios al resolver o instalar dependencias.

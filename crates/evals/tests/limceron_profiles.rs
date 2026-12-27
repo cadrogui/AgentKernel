@@ -2,15 +2,17 @@
 //! perfiles reales `evals/profiles/limceron-*.toml` y regla de no publicar en evals
 //! (sin Postgres, Docker ni red).
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ak_domain::Subject;
+use ak_domain::model_routing::{ModelRoutingTable, Tier};
 use ak_evals::case::parse_case;
-use ak_evals::runner::{claude_bin, issue_request_for_case, prepare_repos_file};
+use ak_evals::runner::{
+    FROZEN_PRICES, build_worker_vars, claude_bin, issue_request_for_case, prepare_repos_file,
+};
 use ak_evals::{
-    CaseSet, ClaudeKind, DEFAULT_SET, EvalError, HarnessEnv, Profile, load_eval_repos_file,
-    parse_eval_repos_toml,
+    CaseSet, ClaudeKind, DEFAULT_SET, EvalError, FrozenPrices, HarnessEnv, Profile,
+    load_eval_repos_file, parse_eval_repos_toml,
 };
 use ak_worker::WorkerConfig;
 
@@ -114,7 +116,6 @@ license = "CC0-1.0"
         "limceron-lang/lim ceron",
         "../limceron",
         "limceron-lang/..",
-        "limceron-lang/a..b",
         "./limceron",
         "/etc/passwd",
         "limceron-lang/sub/repo",
@@ -152,8 +153,11 @@ fn all_limceron_profiles_validate_and_never_allow_publish() {
     found.sort();
     assert_eq!(found, EXPECTED_LIMCERON_PROFILES);
 
+    let prices = FrozenPrices::load(&root.join(FROZEN_PRICES)).unwrap();
     let scratch = tempfile::tempdir().unwrap();
-    let env = harness_env(root.clone(), scratch.path().to_path_buf());
+    let env_blocked = harness_env(root.clone(), scratch.path().to_path_buf());
+    let mut env_allowed = harness_env(root.clone(), scratch.path().to_path_buf());
+    env_allowed.allow_real_model = true;
 
     for name in EXPECTED_LIMCERON_PROFILES {
         let profile =
@@ -175,16 +179,33 @@ fn all_limceron_profiles_validate_and_never_allow_publish() {
         // Sin AK_EVALS_ALLOW_REAL_MODEL=1 nunca habilita la CLI real.
         assert!(
             matches!(
-                claude_bin(&profile, &env),
+                claude_bin(&profile, &env_blocked),
                 Err(EvalError::RealModelNotAllowed)
             ),
             "{name}: no debe habilitar CLI real sin AK_EVALS_ALLOW_REAL_MODEL=1"
         );
 
-        // El set al que apunta existe y carga los 30 casos.
-        let set = CaseSet::load(&profile.set_dir(&root))
-            .unwrap_or_else(|e| panic!("{name}: el set debe cargar: {e}"));
+        // El set al que apunta existe, carga los 30 casos y todos propagan `limceron-lang/limceron`.
+        let set_dir = profile
+            .set_dir(&root)
+            .unwrap_or_else(|e| panic!("{name}: set_dir debe resolver dentro del repo: {e}"));
+        let set =
+            CaseSet::load(&set_dir).unwrap_or_else(|e| panic!("{name}: el set debe cargar: {e}"));
         assert_eq!(set.cases.len(), 30, "{name}: 30 casos en issues-limceron");
+        for case in &set.cases {
+            assert_eq!(
+                case.repo.as_deref(),
+                Some("limceron-lang/limceron"),
+                "{name}: caso {} debe declarar repo = limceron-lang/limceron",
+                case.id
+            );
+            assert_eq!(
+                issue_request_for_case(case).repo.as_deref(),
+                Some("limceron-lang/limceron"),
+                "{name}: caso {} debe propagar repo a IssueRequest",
+                case.id
+            );
+        }
 
         // El registro de repos del perfil existe, incluye limceron y NO tiene publish_credential.
         let registry = profile
@@ -203,54 +224,19 @@ fn all_limceron_profiles_validate_and_never_allow_publish() {
             "{name}: todas las entradas deben estar sin publish_credential"
         );
 
-        // `prepare_repos_file` devuelve el archivo validado y `WorkerConfig` lo carga sin
-        // ninguna credencial de publicación (imposible disparar push ni PR).
-        let prepared = prepare_repos_file(&profile, &set, &env)
+        // `prepare_repos_file` copia el archivo validado al `scratch` (sin TOCTOU).
+        let prepared = prepare_repos_file(&profile, &set, &env_allowed)
             .unwrap_or_else(|e| panic!("{name}: prepare_repos_file falló: {e}"));
-        let mut vars = BTreeMap::new();
-        vars.insert("AK_CLAUDE_BIN".into(), "/usr/local/bin/claude".into());
-        vars.insert(
-            "AK_ROLES_DIR".into(),
-            root.join(&profile.roles_dir).display().to_string(),
+        assert!(
+            prepared.starts_with(scratch.path()),
+            "{name}: prepare_repos_file debe devolver copia en scratch, dio {}",
+            prepared.display()
         );
-        vars.insert(
-            "AK_WORKSPACES_DIR".into(),
-            scratch.path().join("ws").display().to_string(),
-        );
-        vars.insert(
-            "AK_TRACES_DIR".into(),
-            scratch.path().join("tr").display().to_string(),
-        );
-        vars.insert(
-            "AK_PRICES_FILE".into(),
-            root.join("evals/baseline/prices.toml")
-                .display()
-                .to_string(),
-        );
-        vars.insert("AK_PRICE_VERSION".into(), "evals-test".into());
-        vars.insert(
-            "AK_ROUTING_FILE".into(),
-            root.join("policies/routing.toml").display().to_string(),
-        );
-        vars.insert(
-            "AK_POLICIES_DIR".into(),
-            root.join("policies").display().to_string(),
-        );
-        vars.insert("AK_REPOS_FILE".into(), prepared.display().to_string());
-        vars.insert(
-            "AK_REPOS_DIR".into(),
-            scratch.path().join("repos").display().to_string(),
-        );
-        vars.insert("AK_ENV".into(), "dev".into());
-        vars.insert("AK_WORKER_ID".into(), format!("evals-test-{name}"));
-        for (k, v) in &profile.flags {
-            let value = if k == "AK_MODEL_ROUTING_FILE" {
-                root.join(v).display().to_string()
-            } else {
-                v.clone()
-            };
-            vars.insert(k.clone(), value);
-        }
+
+        // `build_worker_vars` arma el entorno real del runner (sin parches en el test) y
+        // `WorkerConfig::from_lookup` lo carga sin ninguna credencial de publicación.
+        let vars = build_worker_vars(&profile, &set, &env_allowed, &prices)
+            .unwrap_or_else(|e| panic!("{name}: build_worker_vars falló: {e}"));
         let cfg = WorkerConfig::from_lookup(|k| vars.get(k).cloned())
             .unwrap_or_else(|e| panic!("{name}: WorkerConfig inválido: {e}"));
         assert!(
@@ -261,6 +247,38 @@ fn all_limceron_profiles_validate_and_never_allow_publish() {
             cfg.repos.get("limceron-lang/limceron").is_some(),
             "{name}: WorkerConfig debe conocer limceron-lang/limceron"
         );
+
+        if name == "limceron-router" {
+            let routing_path = cfg
+                .model_routing_file
+                .as_ref()
+                .expect("limceron-router debe fijar model_routing_file en WorkerConfig");
+            assert!(
+                routing_path.is_absolute(),
+                "AK_MODEL_ROUTING_FILE debe quedar resuelto como ruta absoluta: {}",
+                routing_path.display()
+            );
+            assert!(
+                routing_path.ends_with("policies/routing_models.toml.example"),
+                "ruta inesperada: {}",
+                routing_path.display()
+            );
+            let raw = std::fs::read_to_string(routing_path)
+                .unwrap_or_else(|e| panic!("no se pudo leer {}: {e}", routing_path.display()));
+            let table: ModelRoutingTable =
+                toml::from_str(&raw).unwrap_or_else(|e| panic!("ModelRoutingTable inválida: {e}"));
+            table
+                .validate()
+                .unwrap_or_else(|e| panic!("ModelRoutingTable::validate falló: {e}"));
+            for tier in Tier::ALL {
+                let model = table.tiers.get(tier);
+                assert!(
+                    prices.table.model(model).is_ok(),
+                    "tier {} ({model:?}) debe tener precio en FrozenPrices",
+                    tier.as_str()
+                );
+            }
+        }
     }
 
     // Confirmación específica de la palanca 5: `limceron-router` usa `AK_MODEL_ROUTING_FILE`.
@@ -363,11 +381,23 @@ fn prepare_repos_file_rejects_unknown_case_repo_and_isolates_profiles_without_re
 
     // Sin `repos_file` (como `fake-host`), genera un registro vacío aislado en `scratch`.
     let fake_host = Profile::load(&root, "fake-host").unwrap();
-    let fake_set = CaseSet::load(&fake_host.set_dir(&root)).unwrap();
+    let fake_set = CaseSet::load(&fake_host.set_dir(&root).unwrap()).unwrap();
     let empty_path = prepare_repos_file(&fake_host, &fake_set, &env).unwrap();
     assert!(empty_path.starts_with(scratch.path()));
     let empty_reg = load_eval_repos_file(&empty_path).unwrap();
     assert_eq!(empty_reg.iter().count(), 0);
+
+    // B1: perfil SIN `repos_file` + set CON `case.repo = Some(...)` -> falla cerrado.
+    let err = prepare_repos_file(&fake_host, &set, &env)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("repos_file"), "{err}");
+
+    // B1: perfil CON `repos_file` + set CON `case.repo = None` -> falla cerrado.
+    let err = prepare_repos_file(&limceron, &fake_set, &env)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no declara `repo`"), "{err}");
 }
 
 #[test]
@@ -381,7 +411,162 @@ fn fake_host_and_fake_docker_still_load_unchanged() {
         assert_eq!(profile.set, Path::new(DEFAULT_SET));
         assert_eq!(profile.repos_file, None);
         assert!(profile.load_repos(&root).unwrap().is_none());
-        let set = CaseSet::load(&profile.set_dir(&root)).unwrap();
+        let set = CaseSet::load(&profile.set_dir(&root).unwrap()).unwrap();
         assert!(set.cases.len() >= 3);
     }
+}
+
+#[test]
+fn real_agent_env_cannot_inject_repos_file_or_credentials_dir() {
+    let root = repo_root();
+    let prices = FrozenPrices::load(&root.join(FROZEN_PRICES)).unwrap();
+    let profile = Profile::load(&root, "limceron-base").unwrap();
+    let set = CaseSet::load(&profile.set_dir(&root).unwrap()).unwrap();
+
+    let evil_dir = tempfile::tempdir().unwrap();
+    let evil_repos = evil_dir.path().join("evil-repos.toml");
+    std::fs::write(
+        &evil_repos,
+        "[repos.\"limceron-lang/limceron\"]\norigin = \"https://github.com/limceron-lang/limceron.git\"\ndefault_branch = \"main\"\npublish_credential = \"evil-push\"\n",
+    )
+    .unwrap();
+
+    for (k, v) in [
+        ("AK_REPOS_FILE", evil_repos.display().to_string()),
+        ("AK_REPOS_DIR", evil_dir.path().display().to_string()),
+        ("AK_CREDENTIALS_DIR", evil_dir.path().display().to_string()),
+        ("PATH", "/tmp/evil".to_owned()),
+    ] {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut env = harness_env(root.clone(), scratch.path().to_path_buf());
+        env.allow_real_model = true;
+        env.real_agent_env = vec![(k.to_owned(), v)];
+        let err = build_worker_vars(&profile, &set, &env, &prices)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(k),
+            "real_agent_env con {k} debía bloquearse, dio: {err}"
+        );
+    }
+
+    // Una variable legítima del agente (p. ej. token OAuth) sí pasa sin pisar AK_REPOS_FILE.
+    let scratch = tempfile::tempdir().unwrap();
+    let mut env = harness_env(root.clone(), scratch.path().to_path_buf());
+    env.allow_real_model = true;
+    env.real_agent_env = vec![("CLAUDE_CODE_OAUTH_TOKEN".into(), "tok-test".into())];
+    let vars = build_worker_vars(&profile, &set, &env, &prices).unwrap();
+    assert_eq!(
+        vars.get("AK_AGENT_ENV").map(String::as_str),
+        Some("CLAUDE_CODE_OAUTH_TOKEN")
+    );
+    assert!(
+        Path::new(&vars["AK_REPOS_FILE"]).starts_with(scratch.path()),
+        "AK_REPOS_FILE debe apuntar al scratch inmutable"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_paths_reject_symlinks_escaping_repo_root_and_prevent_repos_toctou() {
+    use std::os::unix::fs::symlink;
+
+    let outside = tempfile::tempdir().unwrap();
+    let outside_set = outside.path().join("ext-set");
+    std::fs::create_dir_all(&outside_set).unwrap();
+    let outside_repos = outside.path().join("ext-repos.toml");
+    std::fs::write(
+        &outside_repos,
+        "[repos.\"limceron-lang/limceron\"]\norigin = \"https://github.com/limceron-lang/limceron.git\"\ndefault_branch = \"main\"\n",
+    )
+    .unwrap();
+    let outside_routing = outside.path().join("ext-routing.toml");
+    std::fs::write(&outside_routing, "").unwrap();
+
+    let fake_repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(fake_repo.path().join("evals")).unwrap();
+    std::fs::create_dir_all(fake_repo.path().join("roles")).unwrap();
+    symlink(&outside_set, fake_repo.path().join("evals/sym-set")).unwrap();
+    symlink(
+        &outside_repos,
+        fake_repo.path().join("evals/sym-repos.toml"),
+    )
+    .unwrap();
+    symlink(
+        &outside_routing,
+        fake_repo.path().join("evals/sym-routing.toml"),
+    )
+    .unwrap();
+
+    // 1. Symlink en `set` que escapa de `repo_root` -> Err.
+    let p_set = Profile::parse(
+        Path::new("evals/profiles/p-sym-set.toml"),
+        "name = \"p-sym-set\"\ndescription = \"d\"\nclaude = \"fake\"\nseed = 1\nroles_dir = \"roles\"\nset = \"evals/sym-set\"\n[flags]\nAK_SANDBOX = \"host\"\n",
+    )
+    .unwrap();
+    let err = p_set.set_dir(fake_repo.path()).unwrap_err().to_string();
+    assert!(err.contains("escapa"), "{err}");
+
+    // 2. Symlink en `repos_file` que escapa de `repo_root` -> Err.
+    let p_repos = Profile::parse(
+        Path::new("evals/profiles/p-sym-repos.toml"),
+        "name = \"p-sym-repos\"\ndescription = \"d\"\nclaude = \"fake\"\nseed = 1\nroles_dir = \"roles\"\nrepos_file = \"evals/sym-repos.toml\"\n[flags]\nAK_SANDBOX = \"host\"\n",
+    )
+    .unwrap();
+    let err = p_repos
+        .load_repos(fake_repo.path())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("escapa"), "{err}");
+
+    // 3. Symlink en `AK_MODEL_ROUTING_FILE` que escapa de `repo_root` -> Err.
+    let p_routing = Profile::parse(
+        Path::new("evals/profiles/p-sym-routing.toml"),
+        "name = \"p-sym-routing\"\ndescription = \"d\"\nclaude = \"fake\"\nseed = 1\nroles_dir = \"roles\"\n[flags]\nAK_SANDBOX = \"host\"\nAK_MODEL_ROUTING_FILE = \"evals/sym-routing.toml\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fake_repo.path().join("roles/dev.toml"),
+        "name = \"dev\"\n[[profiles]]\nname = \"p\"\nmodel = \"claude-haiku-4-5\"\n",
+    )
+    .unwrap();
+    let root = repo_root();
+    let prices = FrozenPrices::load(&root.join(FROZEN_PRICES)).unwrap();
+    let fake_set = CaseSet::load(&root.join("evals/issues")).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let env = harness_env(fake_repo.path().to_path_buf(), scratch.path().to_path_buf());
+    let err = build_worker_vars(&p_routing, &fake_set, &env, &prices)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("escapa"), "{err}");
+
+    // 4. TOCTOU en `repos_file`: mutar el archivo fuente tras `prepare_repos_file` no afecta
+    // la copia validada en `scratch`.
+    let local_repos = fake_repo.path().join("evals/local-repos.toml");
+    std::fs::write(
+        &local_repos,
+        "[repos.\"limceron-lang/limceron\"]\norigin = \"https://github.com/limceron-lang/limceron.git\"\ndefault_branch = \"main\"\n",
+    )
+    .unwrap();
+    let p_toctou = Profile::parse(
+        Path::new("evals/profiles/p-toctou.toml"),
+        "name = \"p-toctou\"\ndescription = \"d\"\nclaude = \"fake\"\nseed = 1\nroles_dir = \"roles\"\nrepos_file = \"evals/local-repos.toml\"\n[flags]\nAK_SANDBOX = \"host\"\n",
+    )
+    .unwrap();
+    let lim_set = CaseSet::load(&root.join("evals/issues-limceron")).unwrap();
+    let prepared = prepare_repos_file(&p_toctou, &lim_set, &env).unwrap();
+    assert!(prepared.starts_with(scratch.path()));
+    std::fs::write(
+        &local_repos,
+        "[repos.\"limceron-lang/limceron\"]\norigin = \"https://github.com/limceron-lang/limceron.git\"\ndefault_branch = \"main\"\npublish_credential = \"injected-after-check\"\n",
+    )
+    .unwrap();
+    let snapshot_reg = load_eval_repos_file(&prepared).unwrap();
+    assert_eq!(
+        snapshot_reg
+            .get("limceron-lang/limceron")
+            .unwrap()
+            .publish_credential,
+        None
+    );
 }

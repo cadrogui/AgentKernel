@@ -1,5 +1,6 @@
 id = "cf-001-format-diagnostic-overflow"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "format_diagnostic desborda el buffer de pila tmp[2048] con líneas largas"
 body = """
 La función pública `format_diagnostic` acumula directamente el valor devuelto por `snprintf` sobre un buffer local `tmp[2048]` sin acotar la posición al tamaño del buffer. Cuando la línea de código fuente que se formatea supera aproximadamente 2000 bytes, `pos` excede la capacidad, `(size_t)(cap - pos)` se envuelve a un entero sin signo enorme y las escrituras posteriores (incluyendo `tmp[pos] = '\\0'`) corrompen la pila.

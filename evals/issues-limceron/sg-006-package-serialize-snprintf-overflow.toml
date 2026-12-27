@@ -1,5 +1,6 @@
 id = "sg-006-package-serialize-snprintf-overflow"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "lcn_package_serialize y lcn_lock_serialize avanzan con el retorno de snprintf sin acotar y desbordan buffers de pila"
 body = """
 En `src/package.c`, `lcn_lock_serialize` y `lcn_package_serialize` acumulan el desplazamiento de escritura con `n += snprintf(buf + n, bufsize - (size_t)n, ...)` sin verificar si `snprintf` truncó. Cuando el contenido supera `bufsize`, `n` excede `bufsize`, la siguiente llamada calcula `bufsize - (size_t)n` con subdesbordamiento de `size_t` y escribe fuera de los límites del buffer. Tanto `lcn_lock_save` (`buf[16384]`, hasta 128 entradas) como `lcn_package_save` (`buf[8192]`, hasta 64 dependencias con URLs/rutas de hasta 512 bytes) quedan expuestos a desborde de pila.

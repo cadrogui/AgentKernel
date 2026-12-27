@@ -542,10 +542,7 @@ async fn run_eval(args: EvalArgs) -> Result<ExitCode, Box<dyn Error>> {
         return Err("correr desde la raíz del repo (no hay evals/)".into());
     }
     let profile = Profile::load(&repo_root, &args.profile)?;
-    let set = CaseSet::load(&profile.set_dir(&repo_root))?;
-    // Validar `repos_file` (si lo declara) antes de tocar la base: falla cerrado ante
-    // cualquier `publish_credential`.
-    let _ = profile.load_repos(&repo_root)?;
+    let set = CaseSet::load(&profile.set_dir(&repo_root)?)?;
     let prices = FrozenPrices::load(&repo_root.join(ak_evals::runner::FROZEN_PRICES))?;
     let baseline_path = args
         .baseline
@@ -554,8 +551,10 @@ async fn run_eval(args: EvalArgs) -> Result<ExitCode, Box<dyn Error>> {
     let loaded = LoadedBaseline::load(&baseline_path)?;
     let scratch = tempfile::Builder::new().prefix("ak-evals.").tempdir()?;
     let env = HarnessEnv::from_process(repo_root.clone(), scratch.path().to_path_buf());
-    // Antes de tocar la base: el perfil real sin las dos llaves no arranca.
-    ak_evals::runner::claude_bin(&profile, &env)?;
+    // Preflight antes de tocar Postgres: valida CLI real, contención de rutas, `repos_file`
+    // (sin `publish_credential`, `origin` local existente y pertenencia de cada `case.repo`),
+    // `real_agent_env`, roles y flags de archivo como `AK_MODEL_ROUTING_FILE`.
+    let _ = ak_evals::runner::build_worker_vars(&profile, &set, &env, &prices)?;
 
     let owner_url = std::env::var("DATABASE_URL").map_err(|_| "falta DATABASE_URL (dueño)")?;
     let owner: PgConnectOptions = owner_url.parse()?;

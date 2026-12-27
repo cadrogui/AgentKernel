@@ -1,5 +1,6 @@
 id = "tb-013-ir-pipeline-assemble-assert"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "ir_compile_pipeline solo ensambla en aarch64 e ignora el fallo de cc"
 body = """
 En `test/test_ir.c`, la prueba `ir_compile_pipeline` ensambla el archivo `.s` generado con `cc -c` únicamente bajo `#if defined(__aarch64__) || defined(__arm64__)` y, además, descarta el resultado de `system(cmd)`: si `rc != 0` simplemente omite `remove(tmp_o)` sin hacer `ASSERT(rc == 0)`. Como consecuencia, un ensamblador inválido o un fallo de `cc` nunca hace fallar la prueba, y en `x86_64` el código generado ni siquiera se ensambla.

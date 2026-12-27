@@ -1,5 +1,6 @@
 id = "cf-003-intern-table-exit"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "La tabla de internado termina el proceso con exit(1) al superar 65 536 cadenas"
 body = """
 La tabla de internado de cadenas tiene una capacidad fija de `STRING_INTERN_CAP` (65 536 entradas) y, al llenarse, `intern_get` imprime un mensaje fatal y corta el proceso con `exit(1)`. Esto hace imposible compilar o analizar archivos grandes con muchos identificadores o literales distintos, y además mata procesos de larga vida como el servidor LSP sin devolver control ni diagnóstico.

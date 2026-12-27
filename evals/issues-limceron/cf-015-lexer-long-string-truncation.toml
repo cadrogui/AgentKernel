@@ -1,5 +1,6 @@
 id = "cf-015-lexer-long-string-truncation"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "El lexer trunca en silencio los literales de cadena mayores de 8191 bytes"
 body = """
 Al lexar literales de cadena entre comillas dobles, el lexer acumula los caracteres en un buffer fijo `char str_buf[8192]` y descarta en silencio todo carácter a partir del byte 8191 sin emitir ningún diagnóstico. El token resultante `TOK_STRING_LIT` queda truncado silenciosamente, perdiendo contenido en cadenas largas (como plantillas o prompts embebidos).

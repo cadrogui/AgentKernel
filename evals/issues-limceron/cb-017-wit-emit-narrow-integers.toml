@@ -1,5 +1,6 @@
 id = "cb-017-wit-emit-narrow-integers"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "wit_emit degrada en silencio los enteros estrechos (u8, i8, u16, i16, usize) a string"
 body = """
 En `src/wit_emit.c`, la tabla de traducción `named_to_wit` solo reconoce `int`, `i64`, `i32`, `u64`, `u32`, `float`, `f64`, `f32`, `bool`, `string`, `char` y `void`. Los tipos enteros estrechos `u8`, `i8`, `u16`, `i16` y `usize` devuelven `NULL` y `wit_type_str` los degrada silenciosamente a `string`, generando contratos `.wit` incorrectos para cualquier método de agente que los use en parámetros o valores de retorno.

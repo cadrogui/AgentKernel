@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-use ak_policy::repos::RepoRegistry;
+use ak_policy::repos::{RepoOrigin, RepoRegistry};
 use serde::{Deserialize, Serialize};
 
 use crate::EvalError;
@@ -19,7 +19,7 @@ const MAX_NAME_LEN: usize = 30;
 
 /// Variables del worker que fija el harness: un perfil no puede pisarlas (binario, roles,
 /// precios congelados, tope diario, directorios, registro de repos y entorno del agente).
-const RESERVED_FLAGS: [&str; 19] = [
+pub(crate) const RESERVED_FLAGS: [&str; 19] = [
     "AK_CLAUDE_BIN",
     "AK_ROLES_DIR",
     "AK_WORKSPACES_DIR",
@@ -182,6 +182,11 @@ impl Profile {
             if value.contains('\n') {
                 return Err(bad(format!("flag {name:?}: valor de una sola línea")));
             }
+            if is_path_flag(name) && !is_repo_relative_path(Path::new(value)) {
+                return Err(bad(format!(
+                    "flag {name:?}: debe ser una ruta relativa dentro de la raíz del repo"
+                )));
+            }
         }
         if profile.role_profile.max_turns == Some(0) {
             return Err(bad("`role_profile.max_turns` debe ser > 0".into()));
@@ -208,18 +213,33 @@ impl Profile {
         self.flags.get("AK_SANDBOX").map_or("", |v| v.trim())
     }
 
-    /// Directorio del set de casos del perfil resuelto desde `repo_root`.
-    pub fn set_dir(&self, repo_root: &Path) -> PathBuf {
-        repo_root.join(&self.set)
+    /// Directorio del set de casos del perfil resuelto desde `repo_root` y verificado con
+    /// `canonicalize()` para impedir escapes fuera del repo (incluyendo symlinks).
+    pub fn set_dir(&self, repo_root: &Path) -> Result<PathBuf, EvalError> {
+        resolve_contained_path(repo_root, &self.set, "set")
+    }
+
+    /// Directorio de roles del perfil resuelto desde `repo_root` y verificado con `canonicalize()`.
+    pub fn roles_dir_path(&self, repo_root: &Path) -> Result<PathBuf, EvalError> {
+        resolve_contained_path(repo_root, &self.roles_dir, "roles_dir")
+    }
+
+    /// Ruta canónica del `repos_file` del perfil (si declara uno), verificada dentro de `repo_root`.
+    pub fn repos_file_path(&self, repo_root: &Path) -> Result<Option<PathBuf>, EvalError> {
+        self.repos_file
+            .as_deref()
+            .map(|rel| resolve_contained_path(repo_root, rel, "repos_file"))
+            .transpose()
     }
 
     /// Carga y valida el `repos_file` del perfil (si declara uno), rechazando cualquier
-    /// `publish_credential` (regla general: los evals nunca publican `push` ni PR).
+    /// `publish_credential` (regla general: los evals nunca publican `push` ni PR) y escapes
+    /// fuera de `repo_root`.
     pub fn load_repos(&self, repo_root: &Path) -> Result<Option<RepoRegistry>, EvalError> {
-        let Some(rel) = &self.repos_file else {
+        let Some(path) = self.repos_file_path(repo_root)? else {
             return Ok(None);
         };
-        load_eval_repos_file(&repo_root.join(rel)).map(Some)
+        load_eval_repos_file(&path).map(Some)
     }
 
     /// Aplica `[role_profile]` al primer `[[profiles]]` de un rol (TOML del rol).
@@ -254,12 +274,34 @@ impl Profile {
     }
 }
 
-/// Carga y valida un `repos.toml` para evals: debe cumplir el esquema de `ak_policy::repos` y
-/// **ningún** repositorio puede declarar `publish_credential` (regla general: los evals nunca
-/// publican `push` ni PR). Falla cerrado ante cualquier `publish_credential`.
+/// Carga y valida un `repos.toml` para evals: debe cumplir el esquema de `ak_policy::repos`,
+/// todo `origin` local debe existir como directorio, y **ningún** repositorio puede declarar
+/// `publish_credential` (regla general: los evals nunca publican `push` ni PR). Falla cerrado ante
+/// cualquier `publish_credential`.
 pub fn load_eval_repos_file(path: &Path) -> Result<RepoRegistry, EvalError> {
+    load_eval_repos_file_with_text(path).map(|(reg, _)| reg)
+}
+
+/// Igual que [`load_eval_repos_file`], devolviendo también el texto exacto validado para escribirlo
+/// en el scratch inmutable del harness sin ventana TOCTOU.
+pub(crate) fn load_eval_repos_file_with_text(
+    path: &Path,
+) -> Result<(RepoRegistry, String), EvalError> {
     let text = std::fs::read_to_string(path).map_err(|e| EvalError::io(path, &e))?;
-    parse_eval_repos_toml(path, &text)
+    let registry = parse_eval_repos_toml(path, &text)?;
+    for entry in registry.iter() {
+        if let RepoOrigin::Local(local) = &entry.origin
+            && !local.is_dir()
+        {
+            return Err(EvalError::Invalid(format!(
+                "{}: {}: origin local {} no existe o no es un directorio",
+                path.display(),
+                entry.name,
+                local.display()
+            )));
+        }
+    }
+    Ok((registry, text))
 }
 
 /// Parsea y valida un `repos.toml` de evals en memoria, rechazando cualquier `publish_credential`.
@@ -278,6 +320,42 @@ pub fn parse_eval_repos_toml(path: &Path, text: &str) -> Result<RepoRegistry, Ev
         }
     }
     Ok(registry)
+}
+
+/// Flags de `[flags]` que referencian archivos o directorios del repo y deben resolverse
+/// contenidos dentro de `repo_root`.
+pub(crate) fn is_path_flag(name: &str) -> bool {
+    name.ends_with("_FILE") || name.ends_with("_DIR")
+}
+
+/// Resuelve `rel` contra `repo_root` verificando tanto sintaxis relativa como contención física
+/// tras `canonicalize()` (bloquea rutas absolutas, `..` y symlinks que escapen de `repo_root`).
+pub fn resolve_contained_path(
+    repo_root: &Path,
+    rel: &Path,
+    label: &str,
+) -> Result<PathBuf, EvalError> {
+    if !is_repo_relative_path(rel) {
+        return Err(EvalError::Invalid(format!(
+            "{label}: la ruta {:?} debe ser relativa a la raíz del repo",
+            rel.display()
+        )));
+    }
+    let canon_root = repo_root
+        .canonicalize()
+        .map_err(|e| EvalError::io(repo_root, &e))?;
+    let joined = canon_root.join(rel);
+    let canon_target = joined
+        .canonicalize()
+        .map_err(|e| EvalError::io(&joined, &e))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(EvalError::Invalid(format!(
+            "{label}: la ruta {:?} escapa de la raíz del repo ({})",
+            rel.display(),
+            canon_root.display()
+        )));
+    }
+    Ok(canon_target)
 }
 
 fn is_repo_relative_path(path: &Path) -> bool {

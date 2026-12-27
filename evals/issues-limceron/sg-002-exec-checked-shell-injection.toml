@@ -1,5 +1,6 @@
 id = "sg-002-exec-checked-shell-injection"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "lcn_exec_checked valida solo la primera palabra y ejecuta el comando entero con system()"
 body = """
 En `runtime/access_control.c`, `lcn_exec_checked` extrae únicamente el primer token delimitado por espacios del comando para compararlo contra la lista de binarios permitidos de la política, pero a continuación pasa la cadena completa a `system(command)`. Cualquier comando compuesto con metacaracteres de shell (`;`, `&&`, `$(...)`, `|`, etc.) cuyo primer token esté permitido atraviesa la política y ejecuta comandos arbitrarios.

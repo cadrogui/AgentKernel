@@ -260,25 +260,9 @@ fn check_fake(path: &Path, fake: &FakeAnswer) -> Result<(), EvalError> {
     Ok(())
 }
 
-/// Valida un nombre de repositorio `dueño/repo` con la misma regla que `repos.toml`
-/// (`ak_policy::repos`) y `ak_domain::is_safe_project_field`, rechazando además `..`.
+/// Valida un nombre de repositorio `dueño/repo` reutilizando la regla única de `ak_policy::repos`.
 pub fn is_valid_repo(name: &str) -> bool {
-    if name.len() > ak_policy::repos::MAX_NAME_BYTES || !ak_domain::is_safe_project_field(name) {
-        return false;
-    }
-    let Some((owner, repo)) = name.split_once('/') else {
-        return false;
-    };
-    !repo.contains('/') && valid_repo_part(owner) && valid_repo_part(repo)
-}
-
-fn valid_repo_part(part: &str) -> bool {
-    !part.is_empty()
-        && !part.starts_with(['-', '.'])
-        && !part.contains("..")
-        && part
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    ak_policy::repos::is_valid_repo_name(name)
 }
 
 fn is_slug(s: &str) -> bool {
@@ -398,7 +382,6 @@ text = "hola"
             "org/repo con espacio",
             "../evil",
             "org/..",
-            "org/a..b",
             "./repo",
             "/etc/passwd",
             "org/sub/repo",

@@ -1,5 +1,6 @@
 id = "rt-016-memory-search-realloc-leak"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "lcn_memory_search pierde y fuga los resultados cargados si realloc falla"
 body = """
 En `runtime/memory.c`, `lcn_memory_search` hace crecer el arreglo `all_entries` con `all_entries = realloc(all_entries, ...)`. Cuando `realloc` devuelve `NULL` (al superar la capacidad inicial de 256 entradas), el puntero original se sobrescribe con `NULL` y la función retorna `0` sin liberar el bloque previo ni las cadenas `value_json` y vectores `embedding` ya asignados por `row_to_entry` para las entradas leídas hasta ese punto.

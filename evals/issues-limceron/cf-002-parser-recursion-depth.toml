@@ -1,5 +1,6 @@
 id = "cf-002-parser-recursion-depth"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "El parser no limita la profundidad de recursión y desborda la pila"
 body = """
 El parser recursivo descendente no lleva control de la profundidad de anidamiento en expresiones, tipos, bloques o patrones. Una entrada con anidamiento profundo (como miles de paréntesis anidados) provoca un desbordamiento de pila (`SIGSEGV`) y mata el proceso del compilador.

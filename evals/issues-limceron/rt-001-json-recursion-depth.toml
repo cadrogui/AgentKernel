@@ -1,5 +1,6 @@
 id = "rt-001-json-recursion-depth"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "El parser JSON del runtime recursa sin límite de profundidad"
 body = """
 El parser JSON del runtime (`lcn_json_parse`) no impone ningún límite a la profundidad de anidamiento de arreglos ni objetos. Como este parser procesa datos externos no confiables (respuestas de LLM, MCP, A2A y cuerpos HTTP del dashboard), una entrada profundamente anidada provoca un desbordamiento de pila (`SIGSEGV`) y tumba el proceso.

@@ -1,5 +1,6 @@
 id = "rt-027-json-stringify-ub-nan-inf"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "El serializador JSON tiene comportamiento indefinido con valores fuera de rango y emite nan/inf"
 body = """
 En `runtime/json.c`, `stringify_value` evalúa `d == (double)(long long)d && d >= -1e15 && d <= 1e15` antes de comprobar que `d` sea finito y esté en rango. Cuando `d` es `1e300`, `NAN` o `INFINITY`, la conversión `(long long)d` produce comportamiento indefinido (detectado por UBSan como `float-cast-overflow`). Además, para `NAN` e `INFINITY` la rama `else` formatea con `%.17g`, emitiendo `nan` o `inf`, que no son JSON válido.

@@ -1,5 +1,6 @@
 id = "cf-013-uninitialized-port"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "Variable port sin inicializar en build_access_policies (src/typecheck.c)"
 body = """
 En `build_access_policies`, la variable local `port` (y `host_buf`) se declara sin inicializar y luego se pasa a `parse_host_port(child->name, host_buf, sizeof(host_buf), &port)`. Si `child->name` es `NULL`, `parse_host_port` retorna sin escribir `*port_out` ni `host_out`, y la asignación posterior `er->port = port` lee un valor indeterminado (comportamiento indefinido).
