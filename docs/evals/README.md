@@ -45,6 +45,41 @@ cases = 20
 
 - Reproducibilidad: con `repeat ≥ 2` el reporte da la dispersión de tokens por rol entre repeticiones ((máx − mín) / mín) y `ak-evals` sale con 1 si supera el 10%.
 
+## Informe del gate (`ak-evals gate`, T-29 / E9-S3)
+
+`ak-evals gate [--baseline <archivo>] --dogfood <archivo> [--out <ruta.md>] [--json-out <ruta.json>]` (o `just gate --dogfood <archivo>`) compara de forma offline y determinista el período de dogfooding contra el baseline (`evals/baseline/baseline.toml` por defecto) y escribe `docs/evals/mvp-gate.md` (por defecto) y opcionalmente el JSON estructurado.
+
+Tabla de decisión (`docs/status/plan-2026-12-17.md`):
+
+- **Go**: costo por issue entregado `≤ 50 %` del baseline, tasa de éxito `≥` baseline, `idle_wakes == 0`, `orphan_containers == 0`.
+- **Go condicionado**: tasa de éxito `≥` baseline, `idle_wakes == 0`, `orphan_containers == 0`, y costo en `(50 %, 75 %]` del baseline.
+- **No-go**: tasa de éxito `<` baseline, o `idle_wakes > 0`, o `orphan_containers > 0`, o costo `> 75 %` del baseline.
+
+Con varios roles (y `[total]` si ambos archivos lo declaran), se evalúa cada ámbito y el veredicto global es el peor (`No-go` > `Go condicionado` > `Go`). Todos los roles del baseline deben figurar en `--dogfood`; si `set_sha256` o `prices_sha256` difieren o faltan, se informa como advertencia. Formato estricto (`deny_unknown_fields`) de `--dogfood`:
+
+```toml
+source = "docs/evals/dogfooding.md"
+period = "2026-12-26..2027-01-09"
+set_sha256 = "<huella del set>"       # opcional; advierte si difiere del baseline
+prices_sha256 = "<huella de precios>" # opcional; advierte si difiere del baseline
+idle_wakes = 0                        # obligatorio; > 0 fuerza No-go
+orphan_containers = 0                 # obligatorio; > 0 fuerza No-go
+notes = "Dos semanas sobre Limceron"  # opcional
+
+# Opcional: si tanto el baseline como el dogfooding declaran [total], también se evalúa.
+[total]
+weighted_per_delivered = 70000
+success_rate = 0.80
+cases = 20
+delivered = 16
+
+[roles.dev]
+weighted_per_delivered = 60000
+success_rate = 0.80
+cases = 20
+delivered = 16
+```
+
 ## Plantilla de experimento
 
 ```

@@ -183,6 +183,10 @@ evals profile *args: db-up
     env -u AK_ADMIN_DATABASE_URL -u AK_OPERATOR_DATABASE_URL RUST_LOG="${RUST_LOG:-error}" \
         "${CARGO_TARGET_DIR:-target}/debug/ak-evals" "{{profile}}" {{args}}
 
+# Informe del gate del MVP (T-29, E9-S3): compara dogfooding contra baseline y escribe docs/evals/mvp-gate.md (sin Postgres)
+gate *args:
+    cargo run --quiet -p ak-evals -- gate {{args}}
+
 # Regenera el golden de L0 del rol fixture (crates/context/tests/golden/); revisar el diff antes de commitear
 context-golden:
     AK_UPDATE_GOLDEN=1 cargo test --quiet -p ak-context --test golden

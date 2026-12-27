@@ -13,6 +13,7 @@ use std::path::Path;
 pub mod baseline;
 pub mod baseline_calc;
 pub mod case;
+pub mod gate;
 pub mod import;
 pub mod orphans;
 pub mod profile;
@@ -23,6 +24,11 @@ pub mod runner;
 pub use baseline::{Baseline, LoadedBaseline, RoleBaseline, TotalBaseline};
 pub use baseline_calc::{ComputedBaseline, compute_baseline, price_model_usage};
 pub use case::{Case, CaseSet};
+pub use gate::{
+    DEFAULT_OUT_PATH as DEFAULT_GATE_OUT_PATH, DogfoodInput, DogfoodRole, DogfoodTotal,
+    ExtraRoleSummary, GateReport, GateVerdict, ScopeEvaluation, evaluate_gate,
+    load_required_baseline, render_gate_markdown,
+};
 pub use import::{
     BatchImportOutcome, BatchImportSummary, CaptureSidecar, ImportRunMeta,
     PAPERCLIP_TIMER_WAKE_REASON, import_captures_dir, import_stream_file, import_stream_json,
