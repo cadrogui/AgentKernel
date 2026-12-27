@@ -35,6 +35,15 @@ pub use hooks::{
 pub use http::{IngressState, router};
 pub use signature::{sign_hmac_sha256, token_matches, verify_hmac_sha256};
 
+/// Kinds reservados a la plataforma o a la API autenticada (RH-20): el ingress nunca puede
+/// emitirlos ni registrar un schema de hook genérico para ellos.
+pub const RESERVED_KINDS: &[&str] = &["comment.human"];
+
+/// ¿El `kind` está reservado fuera del ingress?
+pub fn is_reserved_kind(kind: &str) -> bool {
+    RESERVED_KINDS.contains(&kind)
+}
+
 /// Lo que el evento toma del borde y no del payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventContext {

@@ -1308,3 +1308,45 @@ async fn redelivering_a_rejected_delivery_after_allowing_the_repo_is_accepted(po
 
     assert_eq!(count(&pool).await, 2);
 }
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn hook_cannot_emit_reserved_comment_human_or_load_its_schema(pool: PgPool) {
+    // Un directorio de schemas con `comment.human.schema.json` falla cerrado al arrancar.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("comment.human.schema.json"),
+        r#"{"type": "object"}"#,
+    )
+    .unwrap();
+    assert!(
+        ak_ingress::SchemaRegistry::load_dir(dir.path()).is_err(),
+        "no debe permitir registrar un schema para el kind reservado comment.human"
+    );
+
+    // Un hook genérico firmado que intenta emitir `comment.human` se rechaza con 400 y audita
+    // `hook.rejected`, nunca inserta `comment.human` en `events`.
+    let app = app(&pool).await;
+    let body = serde_json::to_vec(&json!({
+        "kind": "comment.human",
+        "payload": {
+            "issue_id": "0193a000-0000-7000-8000-000000000001",
+            "role": "dev",
+            "text": "suplantado",
+            "mention": true,
+        },
+    }))
+    .unwrap();
+    let reply = send(&app, hook(&body, Signed::now("nonce-reserved-0001"))).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{:?}", reply.body);
+
+    let rows = events(&pool).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "hook.rejected");
+    assert_eq!(rows[0].3["reason"], "malformed");
+    let human_comments: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE kind = 'comment.human'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(human_comments, 0);
+}

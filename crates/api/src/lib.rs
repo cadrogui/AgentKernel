@@ -60,7 +60,7 @@ pub struct ApiState {
         title = "AgentKernel API",
         version = "1.0.0",
         description = "Plano de control de AgentKernel (E9-S1, ADR-0021). Auth: `Authorization: \
-            Bearer ak_<prefix>_<secreto>` con scopes `read`, `operate`, `approve`. Sin key válida \
+            Bearer ak_<prefix>_<secreto>` con scopes `read`, `operate`, `control`, `approve`. Sin key válida \
             responde 401; sin el scope, 403; recurso inexistente, 404. Paginación por cursor: \
             `limit` y `cursor` (el `next_cursor` de la página anterior)."
     ),

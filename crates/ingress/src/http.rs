@@ -223,7 +223,27 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
+fn source_label(source: EventSource) -> &'static str {
+    match source {
+        EventSource::Github => "github",
+        EventSource::Gitlab => "gitlab",
+        EventSource::Alertmanager => "alertmanager",
+        EventSource::Grafana => "grafana",
+        EventSource::Hook => "hook",
+        EventSource::Slack => "slack",
+        EventSource::Teams => "teams",
+        EventSource::Internal => "internal",
+    }
+}
+
 async fn append(state: &IngressState, event: &CanonicalEvent) -> Result<Recorded, Rejection> {
+    if crate::is_reserved_kind(event.kind.as_str()) {
+        state.record_rejected(source_label(event.source), "reserved_kind");
+        return Err(Rejection::BadRequest(format!(
+            "kind reservado: {:?}",
+            event.kind.as_str()
+        )));
+    }
     let mut conn = state.0.pool.acquire().await.map_err(|err| {
         tracing::error!(error = %err, "sin conexión a la base");
         Rejection::Internal

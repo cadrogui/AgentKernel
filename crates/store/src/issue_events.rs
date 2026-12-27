@@ -292,6 +292,37 @@ pub async fn first_pending_attached_at(
     .await?)
 }
 
+/// Último instante efectivo de despacho (`received_at + window_secs`) de un comentario humano
+/// con mención ya asociado al issue en o antes de `GREATEST(at_or_before, now())`, incluyendo
+/// siempre las menciones inmediatas (`window_secs = 0`) ya confirmadas (RH-20). Sirve para imponer
+/// un intervalo mínimo por issue sin empujar indefinidamente una ráfaga en curso ni permitir
+/// bypass en ráfagas concurrentes o fuera de orden.
+pub async fn last_mention_effective_at(
+    conn: &mut PgConnection,
+    issue_id: IssueId,
+    exclude_event: EventId,
+    at_or_before: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, StoreError> {
+    Ok(sqlx::query_scalar(
+        "SELECT max(e.received_at + make_interval(secs => ie.window_secs::float8))
+         FROM issue_events ie
+         JOIN events e ON e.id = ie.event_id
+         WHERE ie.issue_id = $1
+           AND ie.action <> 'annotate'
+           AND ie.human_mention
+           AND e.kind = 'comment.human'
+           AND e.id <> $2
+           AND (ie.window_secs = 0
+                OR (e.received_at + make_interval(secs => ie.window_secs::float8))
+                    <= GREATEST($3, now()))",
+    )
+    .bind(issue_id.as_uuid())
+    .bind(exclude_event.as_uuid())
+    .bind(at_or_before)
+    .fetch_one(conn)
+    .await?)
+}
+
 /// Eventos que cubre el job, en orden de `seq`: el contenido agregado de la ventana.
 pub async fn for_job(
     conn: &mut PgConnection,

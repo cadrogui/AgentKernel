@@ -1813,7 +1813,7 @@ async fn dispatchable(api: &Api, issue: Uuid) -> bool {
 async fn ak_pause_by_an_authorized_operator_pauses_the_role_without_tokens(pool: PgPool) {
     let fake = Fake::start().await;
     let api = Api::start(&pool).await;
-    let ana_key = personal_key(&pool, api.tenant, "ana", &[Scope::Operate]).await;
+    let ana_key = personal_key(&pool, api.tenant, "ana", &[Scope::Control]).await;
     let issue = queued_with_job(&api, "devops").await;
     assert!(dispatchable(&api, issue).await);
     let adapter = spawn(api.config(&fake, Start::Tail, operators(&ana_key)));

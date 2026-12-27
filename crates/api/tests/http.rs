@@ -1631,6 +1631,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
     let read = api.key(api.tenant, "ana", &[Scope::Read]).await;
     let operate = api.key(api.tenant, "ana", &[Scope::Operate]).await;
     let approve = api.key(api.tenant, "ana", &[Scope::Approve]).await;
+    let control = api.key(api.tenant, "ana", &[Scope::Control]).await;
     let missing = Uuid::now_v7();
     dead_letter(&pool, &api).await;
     let decision = json!({ "artifact_hash": APPROVAL_HASH });
@@ -2610,12 +2611,12 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             None,
             401,
         ),
-        // E7-S4: control humano desde los canales.
+        // E7-S4 / RH-20: control humano desde los canales (exige scope `control`, nunca `operate`).
         (
             Method::POST,
             "/v1/roles/{name}/pause",
             "/v1/roles/dev/pause".into(),
-            Some(&read),
+            Some(&operate),
             None,
             403,
         ),
@@ -2688,7 +2689,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/roles/{name}/pause",
             "/v1/roles/otro/pause".into(),
-            Some(&operate),
+            Some(&control),
             None,
             404,
         ),
@@ -2696,7 +2697,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/roles/{name}/pause",
             "/v1/roles/no%20valido/pause".into(),
-            Some(&operate),
+            Some(&control),
             None,
             400,
         ),
@@ -2704,7 +2705,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/roles/{name}/pause",
             "/v1/roles/dev/pause".into(),
-            Some(&operate),
+            Some(&control),
             Some(json!({ "via": { "channel": "fax" } })),
             422,
         ),
@@ -2712,7 +2713,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/roles/{name}/pause",
             "/v1/roles/dev/pause".into(),
-            Some(&operate),
+            Some(&control),
             Some(via.clone()),
             201,
         ),
@@ -2720,7 +2721,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/roles/{name}/pause",
             "/v1/roles/dev/pause".into(),
-            Some(&operate),
+            Some(&control),
             None,
             200,
         ),
@@ -2728,7 +2729,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/roles/{name}/resume",
             "/v1/roles/dev/resume".into(),
-            Some(&operate),
+            Some(&control),
             Some(via.clone()),
             200,
         ),
@@ -2736,7 +2737,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/roles/{name}/resume",
             "/v1/roles/dev/resume".into(),
-            Some(&operate),
+            Some(&control),
             None,
             409,
         ),
@@ -2744,7 +2745,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/roles/{name}/resume",
             "/v1/roles/dev/resume".into(),
-            Some(&read),
+            Some(&operate),
             None,
             403,
         ),
@@ -2752,7 +2753,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/roles/{name}/resume",
             "/v1/roles/otro/resume".into(),
-            Some(&operate),
+            Some(&control),
             None,
             404,
         ),
@@ -2760,7 +2761,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/roles/{name}/resume",
             "/v1/roles/dev%2A/resume".into(),
-            Some(&operate),
+            Some(&control),
             None,
             400,
         ),
@@ -2768,7 +2769,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/roles/{name}/resume",
             "/v1/roles/dev/resume".into(),
-            Some(&operate),
+            Some(&control),
             Some(json!({ "via": { "channel": "slack", "user_id": "<!here>" } })),
             422,
         ),
@@ -2776,7 +2777,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/roles/{name}/breaker/reset",
             "/v1/roles/dev/breaker/reset".into(),
-            Some(&operate),
+            Some(&control),
             None,
             200,
         ),
@@ -2784,7 +2785,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/roles/{name}/breaker/reset",
             "/v1/roles/dev/breaker/reset".into(),
-            Some(&operate),
+            Some(&control),
             None,
             409,
         ),
@@ -2792,7 +2793,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/roles/{name}/breaker/reset",
             "/v1/roles/dev/breaker/reset".into(),
-            Some(&read),
+            Some(&operate),
             None,
             403,
         ),
@@ -2800,7 +2801,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/roles/{name}/breaker/reset",
             "/v1/roles/otro/breaker/reset".into(),
-            Some(&operate),
+            Some(&control),
             None,
             404,
         ),
@@ -2808,7 +2809,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/roles/{name}/breaker/reset",
             "/v1/roles/a%20b/breaker/reset".into(),
-            Some(&operate),
+            Some(&control),
             None,
             400,
         ),
@@ -2816,7 +2817,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/roles/{name}/breaker/reset",
             "/v1/roles/dev/breaker/reset".into(),
-            Some(&operate),
+            Some(&control),
             Some(json!({ "otro": 1 })),
             422,
         ),
@@ -2824,7 +2825,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/issues/{id}/pause",
             format!("/v1/issues/{}/pause", queued.id),
-            Some(&read),
+            Some(&operate),
             None,
             403,
         ),
@@ -2832,7 +2833,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/issues/{id}/pause",
             format!("/v1/issues/{}/pause", issue.id),
-            Some(&operate),
+            Some(&control),
             None,
             409,
         ),
@@ -2840,7 +2841,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/issues/{id}/pause",
             format!("/v1/issues/{missing}/pause"),
-            Some(&operate),
+            Some(&control),
             None,
             404,
         ),
@@ -2848,7 +2849,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/issues/{id}/pause",
             "/v1/issues/no-uuid/pause".into(),
-            Some(&operate),
+            Some(&control),
             None,
             400,
         ),
@@ -2856,7 +2857,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/issues/{id}/pause",
             format!("/v1/issues/{}/pause", queued.id),
-            Some(&operate),
+            Some(&control),
             Some(json!({ "via": 3 })),
             422,
         ),
@@ -2864,7 +2865,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/issues/{id}/pause",
             format!("/v1/issues/{}/pause", queued.id),
-            Some(&operate),
+            Some(&control),
             Some(via.clone()),
             200,
         ),
@@ -2920,7 +2921,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/issues/{id}/breaker/reset",
             format!("/v1/issues/{}/breaker/reset", queued.id),
-            Some(&operate),
+            Some(&control),
             None,
             409,
         ),
@@ -2928,7 +2929,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/issues/{id}/resume",
             format!("/v1/issues/{}/resume", queued.id),
-            Some(&operate),
+            Some(&control),
             Some(via.clone()),
             200,
         ),
@@ -2936,7 +2937,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/issues/{id}/resume",
             format!("/v1/issues/{}/resume", queued.id),
-            Some(&operate),
+            Some(&control),
             None,
             409,
         ),
@@ -2944,7 +2945,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/issues/{id}/resume",
             format!("/v1/issues/{}/resume", queued.id),
-            Some(&read),
+            Some(&operate),
             None,
             403,
         ),
@@ -2952,7 +2953,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/issues/{id}/resume",
             format!("/v1/issues/{missing}/resume"),
-            Some(&operate),
+            Some(&control),
             None,
             404,
         ),
@@ -2960,7 +2961,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/issues/{id}/resume",
             "/v1/issues/x/resume".into(),
-            Some(&operate),
+            Some(&control),
             None,
             400,
         ),
@@ -2968,7 +2969,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/issues/{id}/resume",
             format!("/v1/issues/{}/resume", queued.id),
-            Some(&operate),
+            Some(&control),
             Some(json!({ "via": { "channel": "slack", "extra": 1 } })),
             422,
         ),
@@ -2976,7 +2977,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/issues/{id}/breaker/reset",
             format!("/v1/issues/{}/breaker/reset", tripped.id),
-            Some(&operate),
+            Some(&control),
             Some(via.clone()),
             200,
         ),
@@ -2984,7 +2985,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/issues/{id}/breaker/reset",
             format!("/v1/issues/{}/breaker/reset", tripped.id),
-            Some(&read),
+            Some(&operate),
             None,
             403,
         ),
@@ -2992,7 +2993,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/issues/{id}/breaker/reset",
             format!("/v1/issues/{missing}/breaker/reset"),
-            Some(&operate),
+            Some(&control),
             None,
             404,
         ),
@@ -3000,7 +3001,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/issues/{id}/breaker/reset",
             "/v1/issues/x/breaker/reset".into(),
-            Some(&operate),
+            Some(&control),
             None,
             400,
         ),
@@ -3008,7 +3009,7 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/issues/{id}/breaker/reset",
             format!("/v1/issues/{}/breaker/reset", tripped.id),
-            Some(&operate),
+            Some(&control),
             Some(json!([])),
             422,
         ),
@@ -3796,13 +3797,30 @@ async fn objectives_are_human_defined_and_linked_from_issues(pool: PgPool) {
 async fn channel_controls_record_the_key_owner_and_comments_are_deduplicated(pool: PgPool) {
     let api = Api::new(&pool).await;
     let operate = api.key(api.tenant, "mikel", &[Scope::Operate]).await;
+    let control = api.key(api.tenant, "mikel", &[Scope::Control]).await;
     let via = json!({ "via": { "channel": "slack", "team_id": "T1", "user_id": "U1" } });
+
+    // RH-20 (H23): una key con solo `operate` (como la del adaptador Slack) no puede pausar,
+    // reanudar ni resetear breakers.
+    let issue_check = queued_issue(&pool, api.tenant, "control-scope-check").await;
+    for path in [
+        "/v1/roles/dev/pause".to_owned(),
+        "/v1/roles/dev/resume".to_owned(),
+        "/v1/roles/dev/breaker/reset".to_owned(),
+        format!("/v1/issues/{}/pause", issue_check.id),
+        format!("/v1/issues/{}/resume", issue_check.id),
+        format!("/v1/issues/{}/breaker/reset", issue_check.id),
+    ] {
+        let (status, body) = api.call(Method::POST, &path, Some(&operate), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+        assert_eq!(body["error"], "insufficient_scope", "{path}: {body}");
+    }
 
     let (status, body) = api
         .call(
             Method::POST,
             "/v1/roles/dev/pause",
-            Some(&operate),
+            Some(&control),
             Some(via.clone()),
         )
         .await;
@@ -3848,7 +3866,7 @@ async fn channel_controls_record_the_key_owner_and_comments_are_deduplicated(poo
     let request = Request::builder()
         .method(Method::POST)
         .uri("/v1/roles/dev/resume")
-        .header("authorization", format!("Bearer {operate}"))
+        .header("authorization", format!("Bearer {control}"))
         .body(Body::empty())
         .unwrap();
     let response = no_operator.oneshot(request).await.unwrap();

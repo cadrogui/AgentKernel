@@ -601,3 +601,168 @@ async fn without_sources_or_alert_the_package_says_so(pool: PgPool) {
         );
     }
 }
+
+/// RH-20 r2 (B4): `redact` corre antes de `scrub::scrub` (secretos compuestos como URLs con
+/// userinfo o `password=...` se redactan íntegros) y los campos `valid_key` (`AlertPart`,
+/// `LogsPart.query`, `DeployLine`, `RelatedIncident`, `RunbookRef`, `CommitLine.repo`) también
+/// pasan por `redact` + `scrub`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn package_redacts_composite_secrets_and_valid_key_fields(pool: PgPool) {
+    const COMPOSITE_DSN: &str = "https://ops:topsecret@vault.internal/kv";
+    const STATIC_KEY_SECRET: &str = "static-secret-key-998877";
+    const TOKEN_IN_ENV: &str = "ghp_0123456789abcdefXYZ";
+
+    let app = app_pool(&pool).await;
+    let tenant = TenantId::from_uuid(Uuid::now_v7());
+    emit(
+        &app,
+        tenant,
+        10,
+        EventSource::Internal,
+        "deploy.healthy",
+        Subject::default(),
+        json!({
+            "issue_id": Uuid::now_v7(),
+            "run_id": Uuid::now_v7(),
+            "role": "sre",
+            "verifier": "canary",
+            "platform": "kubernetes",
+            "namespace": TOKEN_IN_ENV,
+            "deployment": STATIC_KEY_SECRET,
+            "outcome": "healthy",
+            "pinned_revision": 41,
+            "deployed_revision": 42,
+            "cause": Value::Null,
+            "samples": 3,
+            "window_secs": 600,
+        }),
+    )
+    .await;
+    emit(
+        &app,
+        tenant,
+        15,
+        EventSource::Github,
+        "push",
+        Subject {
+            repo: Some(format!("acme/{STATIC_KEY_SECRET}")),
+            ..Subject::default()
+        },
+        json!({
+            "ref": "refs/heads/main",
+            "forced": false,
+            "commit_count": 1,
+            "head_commit": {"id": "dddddddddddd4444", "message": format!("cfg {COMPOSITE_DSN}")},
+        }),
+    )
+    .await;
+    let origin_id = emit(
+        &app,
+        tenant,
+        20,
+        EventSource::Alertmanager,
+        "alert.firing",
+        Subject {
+            service: Some(STATIC_KEY_SECRET.into()),
+            env: Some(TOKEN_IN_ENV.into()),
+            fingerprint: Some(format!("fp:{STATIC_KEY_SECRET}")),
+            repo: Some(format!("acme/{STATIC_KEY_SECRET}")),
+            ..Subject::default()
+        },
+        json!({
+            "alertname": "SecretKeyAlert",
+            "severity": "critical",
+            "labels": {"service": STATIC_KEY_SECRET},
+            "annotations": {"summary": format!("falló {COMPOSITE_DSN}")},
+            "starts_at": at(20).to_rfc3339(),
+        }),
+    )
+    .await;
+
+    let issue = issue_for(&app, tenant, Some(origin_id)).await;
+    let (url, _) = fake(Duration::ZERO).await;
+    let config = EnrichConfig::new(
+        Some(&url),
+        Some(&url),
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let origin = {
+        let mut conn = app.acquire().await.unwrap();
+        events::get(&mut conn, origin_id).await.unwrap().unwrap()
+    };
+    let custom_redact = |text: &str| {
+        text.replace(COMPOSITE_DSN, "[REDACTED]")
+            .replace(STATIC_KEY_SECRET, "[REDACTED]")
+    };
+    let issue_ref = IssueRef {
+        id: issue,
+        tenant,
+        fingerprint: Some("fp"),
+    };
+    let built = ak_enricher::build(&app, issue_ref, &origin, at(30), &config, &custom_redact)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let json = serde_json::to_string(&built.package).unwrap();
+    for secret in [
+        COMPOSITE_DSN,
+        "vault.internal",
+        STATIC_KEY_SECRET,
+        TOKEN_IN_ENV,
+    ] {
+        assert!(
+            !json.contains(secret),
+            "el JSON del paquete filtró {secret}: {json}"
+        );
+        assert!(
+            !built.text.contains(secret),
+            "el texto renderizado filtró {secret}: {}",
+            built.text
+        );
+    }
+    assert_eq!(built.package.alert.service.as_deref(), Some("[REDACTED]"));
+    assert_eq!(built.package.alert.env.as_deref(), Some("***"));
+    assert_eq!(
+        built.package.alert.fingerprint.as_deref(),
+        Some("fp:[REDACTED]")
+    );
+    assert!(
+        built
+            .package
+            .log_errors_deduped
+            .query
+            .as_deref()
+            .is_some_and(|q| q.contains("[REDACTED]") && !q.contains(STATIC_KEY_SECRET)),
+        "LogsPart.query debe redactar el servicio: {:?}",
+        built.package.log_errors_deduped.query
+    );
+    assert!(
+        built.package.alert.summary.as_deref() == Some("falló [REDACTED]"),
+        "el DSN compuesto debe redactarse entero antes de scrub: {:?}",
+        built.package.alert.summary
+    );
+    assert!(
+        built.package.last_healthy.is_some(),
+        "debe poblar DeployLine para validar su redacción"
+    );
+    assert_eq!(
+        built
+            .package
+            .last_healthy
+            .as_ref()
+            .and_then(|d| d.env.as_deref()),
+        Some("***")
+    );
+    assert_eq!(
+        built
+            .package
+            .commits_since_last_healthy
+            .first()
+            .map(|c| c.repo.as_str()),
+        Some("acme/[REDACTED]")
+    );
+}
