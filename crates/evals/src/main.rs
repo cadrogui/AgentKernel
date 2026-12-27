@@ -538,11 +538,14 @@ async fn run_eval(args: EvalArgs) -> Result<ExitCode, Box<dyn Error>> {
     ak_store::forbid_admin_url_in_env()?;
     let _telemetry = ak_telemetry::init("ak-evals")?;
     let repo_root = std::env::current_dir()?.canonicalize()?;
-    if !repo_root.join("evals/issues").is_dir() {
-        return Err("correr desde la raíz del repo (no hay evals/issues/)".into());
+    if !repo_root.join("evals/profiles").is_dir() && !repo_root.join("evals/issues").is_dir() {
+        return Err("correr desde la raíz del repo (no hay evals/)".into());
     }
     let profile = Profile::load(&repo_root, &args.profile)?;
-    let set = CaseSet::load(&repo_root.join("evals/issues"))?;
+    let set = CaseSet::load(&profile.set_dir(&repo_root))?;
+    // Validar `repos_file` (si lo declara) antes de tocar la base: falla cerrado ante
+    // cualquier `publish_credential`.
+    let _ = profile.load_repos(&repo_root)?;
     let prices = FrozenPrices::load(&repo_root.join(ak_evals::runner::FROZEN_PRICES))?;
     let baseline_path = args
         .baseline

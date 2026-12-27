@@ -240,6 +240,66 @@ fn render_roles(
     Ok((dst, names))
 }
 
+/// Prepara el archivo `AK_REPOS_FILE` para el worker de evals.
+///
+/// - Si el perfil declara `repos_file`, lo valida con [`crate::profile::load_eval_repos_file`]
+///   (falla cerrado si cualquier entrada declara `publish_credential`) y verifica que todo
+///   `case.repo` del set exista en ese registro.
+/// - Si el perfil no declara `repos_file`, escribe un registro vacío en `env.scratch` para que el
+///   worker nunca herede un `policies/repos.toml` local con `publish_credential`.
+pub fn prepare_repos_file(
+    profile: &Profile,
+    set: &CaseSet,
+    env: &HarnessEnv,
+) -> Result<PathBuf, EvalError> {
+    if let Some(rel) = &profile.repos_file {
+        let path = env.repo_root.join(rel);
+        let registry = crate::profile::load_eval_repos_file(&path)?;
+        if let Some(case) = set
+            .cases
+            .iter()
+            .find(|c| c.repo.as_deref().is_some_and(|r| registry.get(r).is_none()))
+        {
+            return Err(EvalError::Invalid(format!(
+                "caso {}: el repo {:?} no está en {}",
+                case.id,
+                case.repo.as_deref().unwrap_or_default(),
+                rel.display()
+            )));
+        }
+        return Ok(path);
+    }
+    let empty = env.scratch.join("empty-repos.toml");
+    std::fs::create_dir_all(&env.scratch).map_err(|e| EvalError::io(&env.scratch, &e))?;
+    std::fs::write(
+        &empty,
+        "# evals: sin repositorios configurados (sin publish_credential)\n",
+    )
+    .map_err(|e| EvalError::io(&empty, &e))?;
+    Ok(empty)
+}
+
+/// Construye el `IssueRequest` que el harness pasa a `ak_store::issues::request` para un caso,
+/// propagando `case.repo` a `IssueRequest.repo` (`subject.repo` en el evento `issue.requested`).
+pub fn issue_request_for_case(case: &Case) -> issues::IssueRequest {
+    issues::IssueRequest {
+        tenant_id: TenantId::INTERNAL,
+        role: case.role.clone(),
+        title: case.title.clone(),
+        body: case.body.clone(),
+        verify_cmd: Some(case.verify_cmd.clone()),
+        max_attempts: case.max_attempts,
+        max_pending_reentries: 3,
+        priority: 0,
+        objective_id: None,
+        repo: case.repo.clone(),
+        channel: "evals",
+        requested_by: format!("ak-evals:{}", case.id),
+        event_id: EventId::from_uuid(uuid::Uuid::now_v7()),
+        correlation_id: CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+    }
+}
+
 /// Corre el set completo `profile.repeat` veces sobre la base de `pool` (la aplicación). La
 /// base debería ser propia de los evals: el binario crea una por invocación.
 pub async fn execute(
@@ -250,6 +310,7 @@ pub async fn execute(
     prices: &FrozenPrices,
 ) -> Result<Execution, EvalError> {
     let claude = claude_bin(profile, env)?;
+    let repos_file = prepare_repos_file(profile, set, env)?;
     let (roles_dir, roles) = render_roles(profile, env)?;
     if let Some(case) = set.cases.iter().find(|c| !roles.contains(&c.role)) {
         return Err(EvalError::Invalid(format!(
@@ -261,7 +322,8 @@ pub async fn execute(
     }
     let workspaces = env.scratch.join("workspaces");
     let traces = env.scratch.join("traces");
-    for dir in [&workspaces, &traces] {
+    let repos_dir = env.scratch.join("repos");
+    for dir in [&workspaces, &traces, &repos_dir] {
         std::fs::create_dir_all(dir).map_err(|e| EvalError::io(dir, &e))?;
     }
     let mut base = BTreeMap::new();
@@ -286,6 +348,8 @@ pub async fn execute(
         "AK_POLICIES_DIR",
         env.repo_root.join("policies").display().to_string(),
     );
+    put("AK_REPOS_FILE", repos_file.display().to_string());
+    put("AK_REPOS_DIR", repos_dir.display().to_string());
     put("AK_ENV", "dev".to_owned());
     // Obligatoria con AK_SANDBOX=docker (H25); propia de este proceso para que dos evals en
     // paralelo no reconozcan como suyos los contenedores del otro.
@@ -383,22 +447,7 @@ async fn run_case(
     vars: &BTreeMap<String, String>,
     prices: &FrozenPrices,
 ) -> Result<CaseResult, EvalError> {
-    let request = issues::IssueRequest {
-        tenant_id: TenantId::INTERNAL,
-        role: case.role.clone(),
-        title: case.title.clone(),
-        body: case.body.clone(),
-        verify_cmd: Some(case.verify_cmd.clone()),
-        max_attempts: case.max_attempts,
-        max_pending_reentries: 3,
-        priority: 0,
-        objective_id: None,
-        repo: None,
-        channel: "evals",
-        requested_by: format!("ak-evals:{}", case.id),
-        event_id: EventId::from_uuid(uuid::Uuid::now_v7()),
-        correlation_id: CorrelationId::from_uuid(uuid::Uuid::now_v7()),
-    };
+    let request = issue_request_for_case(case);
     let issue_id = {
         let mut tx = pool.begin().await?;
         let issue = issues::request(&mut tx, &request).await?;
@@ -571,5 +620,33 @@ mod tests {
         let fake = profile("fake");
         let bin = claude_bin(&fake, &env(true, Some("/usr/local/bin/claude"))).unwrap();
         assert_eq!(bin, PathBuf::from("/repo").join(FAKE_CLAUDE_HOST));
+    }
+
+    #[test]
+    fn issue_request_propagates_case_repo() {
+        let text = r#"
+id = "caso-repo"
+role = "dev"
+repo = "limceron-lang/limceron"
+title = "Corregir bug"
+body = "Detalle"
+verify_cmd = "make test"
+
+[provenance]
+source = "test"
+author = "test"
+license = "CC0-1.0"
+"#;
+        let case = crate::case::parse_case(Path::new("caso-repo.toml"), text).unwrap();
+        let req = issue_request_for_case(&case);
+        assert_eq!(req.repo.as_deref(), Some("limceron-lang/limceron"));
+        assert_eq!(req.role, "dev");
+        assert_eq!(req.channel, "evals");
+        assert_eq!(req.requested_by, "ak-evals:caso-repo");
+
+        let without = text.replace("repo = \"limceron-lang/limceron\"\n", "");
+        let case_no_repo = crate::case::parse_case(Path::new("caso-repo.toml"), &without).unwrap();
+        let req_no_repo = issue_request_for_case(&case_no_repo);
+        assert_eq!(req_no_repo.repo, None);
     }
 }

@@ -1,0 +1,24 @@
+# Perfil de experimento C-12 (palanca 3): memoria del rol (E10-S5, ADR-0037 / ADR-0068, RH-23).
+# Compara contra `limceron-base` sobre el mismo set `evals/issues-limceron` (misma semilla).
+#
+# Estado de flags en `Profile` / `ak-worker` (T-30):
+#   La memoria del rol se habilita hoy en el rol (`[context] memory = true` en `roles/dev.toml`)
+#   junto con `subject.repo` seguro en el evento de origen (propagado desde `Case.repo`), no
+#   mediante una variable `AK_*` del worker ni un override en `[role_profile]`. Mientras
+#   `Profile` no agregue un override de `[context]` (o un `roles_dir` variante aprobado en
+#   RH-23 / C-12), este perfil mantiene la configuración válida y parseable de base apuntando
+#   a `roles/` y `evals/repos/limceron.toml` (sin `publish_credential`).
+name = "limceron-memory"
+description = "Experimento C-12 palanca 3: memoria del rol sobre evals/issues-limceron (requiere activar [context] memory = true en el rol, RH-23)"
+claude = "cli"
+seed = 20261220
+repeat = 1
+roles_dir = "roles"
+set = "evals/issues-limceron"
+repos_file = "evals/repos/limceron.toml"
+
+[flags]
+AK_SANDBOX = "docker"
+AK_SANDBOX_IMAGE = "ak-sandbox:dev"
+AK_SANDBOX_NETWORK = "ak-sandbox"
+AK_SANDBOX_PROXY = "http://ak-egress:3128"

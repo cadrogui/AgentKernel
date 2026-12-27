@@ -17,6 +17,10 @@ id = "ejemplo-caso"
 # Rol que atiende el issue (debe existir en `roles/`). Solo `[a-z0-9-]`.
 role = "dev"
 
+# Repositorio gestionado (`dueño/repo`, opcional). Si está presente, se propaga a `subject.repo`
+# del evento `issue.requested` y debe coincidir con el `repos_file` del perfil (sin `publish_credential`).
+# repo = "limceron-lang/limceron"
+
 # Título y descripción del issue tal como lo recibe el agente (sin pistas sobre el verificador).
 title = "Corregir el defecto X en el módulo Y"
 body = """

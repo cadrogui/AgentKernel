@@ -1,0 +1,10 @@
+# Registro de repositorios para evals sobre Limceron (T-30, ADR-0063, ADR-0074 §1).
+#
+# Regla general de evals: NUNCA declarar `publish_credential`.
+# Sin `publish_credential`, el worker nunca ejecuta `git push` ni abre PR.
+# El harness (`ak-evals`) falla cerrado si cualquier archivo apuntado por `repos_file`
+# declara `publish_credential`.
+
+[repos."limceron-lang/limceron"]
+origin = "https://github.com/limceron-lang/limceron.git"
+default_branch = "main"

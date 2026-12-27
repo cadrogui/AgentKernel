@@ -1,0 +1,27 @@
+# Perfil de experimento C-12 (palanca 5): router de modelos (E11-S2, ADR-0072, RH-28).
+# Compara contra `limceron-base` sobre el mismo set `evals/issues-limceron` (misma semilla).
+#
+# Flag real soportado por `ak-worker` y `Profile`:
+#   `AK_MODEL_ROUTING_FILE` activa el router de modelos en el worker. Mientras RH-28 esté
+#   pendiente de revisión humana, apunta al borrador `policies/routing_models.toml.example`
+#   (que deja `[roles.dev]` comentado para no fallar al cargar). Cuando RH-28 apruebe
+#   `policies/routing_models.toml` y los tres perfiles de tier en `roles/dev.toml`, cambiar
+#   esta ruta a `policies/routing_models.toml`.
+#
+# Regla de no publicar: `repos_file` apunta a `evals/repos/limceron.toml` (sin
+# `publish_credential`), por lo que el worker nunca ejecuta `git push` ni abre PR.
+name = "limceron-router"
+description = "Experimento C-12 palanca 5: router de modelos sobre evals/issues-limceron vía AK_MODEL_ROUTING_FILE (RH-28)"
+claude = "cli"
+seed = 20261220
+repeat = 1
+roles_dir = "roles"
+set = "evals/issues-limceron"
+repos_file = "evals/repos/limceron.toml"
+
+[flags]
+AK_SANDBOX = "docker"
+AK_SANDBOX_IMAGE = "ak-sandbox:dev"
+AK_SANDBOX_NETWORK = "ak-sandbox"
+AK_SANDBOX_PROXY = "http://ak-egress:3128"
+AK_MODEL_ROUTING_FILE = "policies/routing_models.toml.example"

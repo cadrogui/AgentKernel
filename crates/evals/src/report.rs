@@ -30,8 +30,16 @@ pub struct ProfileSummary {
     pub seed: u64,
     pub repeat: u32,
     pub roles_dir: PathBuf,
+    #[serde(default = "default_report_set")]
+    pub set: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repos_file: Option<PathBuf>,
     pub role_profile: RoleProfileOverride,
     pub flags: BTreeMap<String, String>,
+}
+
+fn default_report_set() -> PathBuf {
+    PathBuf::from(crate::profile::DEFAULT_SET)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +339,8 @@ pub fn build(
             seed: profile.seed,
             repeat: profile.repeat,
             roles_dir: profile.roles_dir.clone(),
+            set: profile.set.clone(),
+            repos_file: profile.repos_file.clone(),
             role_profile: profile.role_profile.clone(),
             flags: profile.flags.clone(),
         },

@@ -2,11 +2,15 @@
 //! rol × arnés × proveedor × flags.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
+use ak_policy::repos::RepoRegistry;
 use serde::{Deserialize, Serialize};
 
 use crate::EvalError;
+
+/// Directorio por defecto del set de casos (relativo a la raíz del repo).
+pub const DEFAULT_SET: &str = "evals/issues";
 
 const MAX_REPEAT: u32 = 10;
 /// La base de los evals es `ak_evals_<nombre>_<14 dígitos>_<pid>`: Postgres trunca los
@@ -14,8 +18,8 @@ const MAX_REPEAT: u32 = 10;
 const MAX_NAME_LEN: usize = 30;
 
 /// Variables del worker que fija el harness: un perfil no puede pisarlas (binario, roles,
-/// precios congelados, tope diario, directorios y entorno del agente).
-const RESERVED_FLAGS: [&str; 17] = [
+/// precios congelados, tope diario, directorios, registro de repos y entorno del agente).
+const RESERVED_FLAGS: [&str; 19] = [
     "AK_CLAUDE_BIN",
     "AK_ROLES_DIR",
     "AK_WORKSPACES_DIR",
@@ -36,6 +40,10 @@ const RESERVED_FLAGS: [&str; 17] = [
     "AK_GITHUB_API_URL",
     // Obligatoria en docker (H25): la fija el harness, una por proceso de evals.
     "AK_WORKER_ID",
+    // El registro de repos de un perfil va en `repos_file` (validado sin `publish_credential`)
+    // y el directorio de espejos (`AK_REPOS_DIR`) lo fija el harness dentro del scratch.
+    "AK_REPOS_FILE",
+    "AK_REPOS_DIR",
 ];
 
 /// Fragmentos que nunca van en un flag: URLs (bases, APIs reales), tokens y secretos.
@@ -82,6 +90,13 @@ pub struct Profile {
     pub repeat: u32,
     /// Relativo a la raíz del repo.
     pub roles_dir: PathBuf,
+    /// Directorio del set de casos, relativo a la raíz del repo (por defecto `evals/issues`).
+    #[serde(default = "default_set")]
+    pub set: PathBuf,
+    /// Archivo `repos.toml` del perfil, relativo a la raíz del repo (opcional).
+    /// Regla general de evals: nunca puede declarar `publish_credential`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repos_file: Option<PathBuf>,
     #[serde(default)]
     pub role_profile: RoleProfileOverride,
     #[serde(default)]
@@ -90,6 +105,10 @@ pub struct Profile {
 
 fn default_repeat() -> u32 {
     1
+}
+
+fn default_set() -> PathBuf {
+    PathBuf::from(DEFAULT_SET)
 }
 
 impl Profile {
@@ -135,14 +154,19 @@ impl Profile {
         if !(1..=MAX_REPEAT).contains(&profile.repeat) {
             return Err(bad(format!("`repeat` fuera de 1..={MAX_REPEAT}")));
         }
-        if profile.roles_dir.is_absolute()
-            || profile
-                .roles_dir
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
+        if !is_repo_relative_path(&profile.roles_dir) {
             return Err(bad(
                 "`roles_dir` debe ser relativo a la raíz del repo".into()
+            ));
+        }
+        if !is_repo_relative_path(&profile.set) {
+            return Err(bad("`set` debe ser relativo a la raíz del repo".into()));
+        }
+        if let Some(repos_file) = &profile.repos_file
+            && !is_repo_relative_path(repos_file)
+        {
+            return Err(bad(
+                "`repos_file` debe ser relativo a la raíz del repo".into()
             ));
         }
         for (name, value) in &profile.flags {
@@ -184,6 +208,20 @@ impl Profile {
         self.flags.get("AK_SANDBOX").map_or("", |v| v.trim())
     }
 
+    /// Directorio del set de casos del perfil resuelto desde `repo_root`.
+    pub fn set_dir(&self, repo_root: &Path) -> PathBuf {
+        repo_root.join(&self.set)
+    }
+
+    /// Carga y valida el `repos_file` del perfil (si declara uno), rechazando cualquier
+    /// `publish_credential` (regla general: los evals nunca publican `push` ni PR).
+    pub fn load_repos(&self, repo_root: &Path) -> Result<Option<RepoRegistry>, EvalError> {
+        let Some(rel) = &self.repos_file else {
+            return Ok(None);
+        };
+        load_eval_repos_file(&repo_root.join(rel)).map(Some)
+    }
+
     /// Aplica `[role_profile]` al primer `[[profiles]]` de un rol (TOML del rol).
     pub fn render_role(&self, role_toml: &str) -> Result<String, String> {
         if self.role_profile.is_empty() {
@@ -214,6 +252,43 @@ impl Profile {
         }
         toml::to_string(&table).map_err(|e| e.to_string())
     }
+}
+
+/// Carga y valida un `repos.toml` para evals: debe cumplir el esquema de `ak_policy::repos` y
+/// **ningún** repositorio puede declarar `publish_credential` (regla general: los evals nunca
+/// publican `push` ni PR). Falla cerrado ante cualquier `publish_credential`.
+pub fn load_eval_repos_file(path: &Path) -> Result<RepoRegistry, EvalError> {
+    let text = std::fs::read_to_string(path).map_err(|e| EvalError::io(path, &e))?;
+    parse_eval_repos_toml(path, &text)
+}
+
+/// Parsea y valida un `repos.toml` de evals en memoria, rechazando cualquier `publish_credential`.
+pub fn parse_eval_repos_toml(path: &Path, text: &str) -> Result<RepoRegistry, EvalError> {
+    let registry = RepoRegistry::parse(text)
+        .map_err(|e| EvalError::Invalid(format!("{}: {e}", path.display())))?;
+    for entry in registry.iter() {
+        if let Some(cred) = &entry.publish_credential {
+            return Err(EvalError::Invalid(format!(
+                "{}: el repositorio {:?} declara publish_credential = {:?}; \
+                 los evals nunca pueden publicar (push ni PR)",
+                path.display(),
+                entry.name,
+                cred
+            )));
+        }
+    }
+    Ok(registry)
+}
+
+fn is_repo_relative_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && !path.is_absolute()
+        && !path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
 }
 
 fn is_name(s: &str) -> bool {
@@ -269,6 +344,8 @@ AK_SANDBOX = "host"
             "AK_PROMETHEUS_URL",
             "AK_POLICIES_DIR",
             "AK_ROUTING_FILE",
+            "AK_REPOS_FILE",
+            "AK_REPOS_DIR",
             "PATH",
         ] {
             let text = format!("{VALID}{flag} = \"x\"\n");
@@ -333,8 +410,60 @@ AK_SANDBOX = "host"
             assert_eq!(
                 p.claude,
                 ClaudeKind::Fake,
-                "{name}: el repo solo trae perfiles falsos"
+                "{name}: los perfiles de CI deben seguir usando el claude falso"
             );
+            assert_eq!(p.set, Path::new(DEFAULT_SET));
+            assert_eq!(p.repos_file, None);
         }
+    }
+
+    #[test]
+    fn set_and_repos_file_default_and_validate_paths() {
+        let p = parse(VALID).unwrap();
+        assert_eq!(p.set, Path::new(DEFAULT_SET));
+        assert_eq!(p.repos_file, None);
+
+        let custom = VALID.replace(
+            "roles_dir = \"crates/ak-worker/tests/fixtures/roles\"",
+            "roles_dir = \"roles\"\nset = \"evals/issues-limceron\"\nrepos_file = \"evals/repos/limceron.toml\"",
+        );
+        let p = parse(&custom).unwrap();
+        assert_eq!(p.set, Path::new("evals/issues-limceron"));
+        assert_eq!(
+            p.repos_file.as_deref(),
+            Some(Path::new("evals/repos/limceron.toml"))
+        );
+
+        for bad in ["", "/etc/issues", "../evals/issues", "evals/../issues"] {
+            let text = VALID.replace(
+                "roles_dir = \"crates/ak-worker/tests/fixtures/roles\"",
+                &format!("roles_dir = \"roles\"\nset = {bad:?}"),
+            );
+            assert!(parse(&text).is_err(), "set={bad:?}");
+
+            let text = VALID.replace(
+                "roles_dir = \"crates/ak-worker/tests/fixtures/roles\"",
+                &format!("roles_dir = \"roles\"\nrepos_file = {bad:?}"),
+            );
+            assert!(parse(&text).is_err(), "repos_file={bad:?}");
+        }
+    }
+
+    #[test]
+    fn eval_repos_file_rejects_publish_credential() {
+        let ok = r#"
+[repos."limceron-lang/limceron"]
+origin = "https://github.com/limceron-lang/limceron.git"
+default_branch = "main"
+"#;
+        let reg = parse_eval_repos_toml(Path::new("evals/repos/limceron.toml"), ok).unwrap();
+        let entry = reg.get("limceron-lang/limceron").unwrap();
+        assert_eq!(entry.publish_credential, None);
+
+        let with_publish = format!("{ok}publish_credential = \"limceron-push\"\n");
+        let err = parse_eval_repos_toml(Path::new("evals/repos/bad.toml"), &with_publish)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("publish_credential"), "{err}");
     }
 }
