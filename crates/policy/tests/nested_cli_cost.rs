@@ -3048,3 +3048,98 @@ fn rh16_r4_b3_long_cwd_many_symlinks_250kib_and_491kib_stay_bounded() {
         );
     }
 }
+
+/// RH-16 r5 (B3): los 3 lazos que vencían `DEADLINE` entre 180 KiB y 275 KiB deben terminar en
+/// pocos milisegundos (< 500 ms en `--release`):
+/// 1) `is_dangerous_symlink_target`: `ln -s / z && cd <aaa…> && ln -s -t sub a … a` (~250 KiB)
+/// 2) `check_rm_on_links`: `cd <aaa…> && ln -s / x && rm -rf b … b` (~250 KiB)
+/// 3) `match_char_class`: `ln -s / x && rm -rf [[:[:…z]` (~275 KiB)
+#[test]
+fn rh16_r5_b3_symlink_target_rm_and_char_class_stay_bounded() {
+    let limit = if cfg!(debug_assertions) {
+        MAX_EVAL_DURATION
+    } else {
+        Duration::from_millis(500)
+    };
+
+    // 1. `is_dangerous_symlink_target` con cwd largo y miles de destinos relativos benignos (~250 KiB).
+    {
+        let cwd_len = 138 * 1024usize;
+        let n_targets = 56_000usize;
+        let mut cmd = String::with_capacity(cwd_len + n_targets * 2 + 64);
+        cmd.push_str("ln -s / z && cd ");
+        for _ in 0..cwd_len {
+            cmd.push('a');
+        }
+        cmd.push_str(" && ln -s -t sub");
+        for _ in 0..n_targets {
+            cmd.push_str(" a");
+        }
+        assert!(cmd.len() >= 240_000, "entrada chica: {} B", cmd.len());
+
+        let (verdict, dt) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r5 B3 is_dangerous_symlink_target ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+        assert!(
+            matches!(verdict, ak_policy::host_guard::HostVerdict::Deny(_)),
+            "RH-16 r5 B3 is_dangerous_symlink_target que agota HostBudget debe fallar cerrado en Deny"
+        );
+    }
+
+    // 2. `check_rm_on_links` con cwd largo y miles de rutas benignas (~250 KiB).
+    {
+        let cwd_len = 138 * 1024usize;
+        let n_paths = 56_000usize;
+        let mut cmd = String::with_capacity(cwd_len + n_paths * 2 + 64);
+        cmd.push_str("cd ");
+        for _ in 0..cwd_len {
+            cmd.push('a');
+        }
+        cmd.push_str(" && ln -s / x && rm -rf");
+        for _ in 0..n_paths {
+            cmd.push_str(" b");
+        }
+        assert!(cmd.len() >= 240_000, "entrada chica: {} B", cmd.len());
+
+        let (verdict, dt) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r5 B3 check_rm_on_links ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+        assert!(
+            matches!(verdict, ak_policy::host_guard::HostVerdict::Deny(_)),
+            "RH-16 r5 B3 check_rm_on_links que agota HostBudget debe fallar cerrado en Deny"
+        );
+    }
+
+    // 3. `match_char_class` con `[[:[:…z]` (~275 KiB) sin `:]`: debe quedar O(|clase|) y Allow.
+    {
+        let reps = 140_000usize; // 280 KiB de `[:`
+        let mut cmd = String::with_capacity(reps * 2 + 32);
+        cmd.push_str("ln -s / x && rm -rf [");
+        for _ in 0..reps {
+            cmd.push_str("[:");
+        }
+        cmd.push_str("z]");
+        assert!(cmd.len() >= 275_000, "entrada chica: {} B", cmd.len());
+
+        let (verdict, dt) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r5 B3 match_char_class ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+        assert_eq!(
+            verdict,
+            ak_policy::host_guard::HostVerdict::Allow,
+            "RH-16 r5 B3 [[:[:…z] benigno debe quedar en Allow en O(|clase|)"
+        );
+    }
+}

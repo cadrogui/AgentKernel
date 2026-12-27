@@ -5662,7 +5662,12 @@ fn strip_wrappers_scan(
         }
         let base = w.rsplit('/').next().unwrap_or(w);
         let has_path = w.contains('/');
-        if let Some(pair) = parse_assignment(w) {
+        let assign = if stripped_wrapper {
+            parse_env_assignment(w)
+        } else {
+            parse_assignment(w)
+        };
+        if let Some(pair) = assign {
             env_assigns.push(pair);
             i += 1;
         } else if base == "command" {
@@ -5877,18 +5882,6 @@ fn strip_wrappers_scan(
             // Posicional obligatorio antes del comando en `taskset <mask>` y `chrt <prio>`.
             if matches!(base, "taskset" | "chrt") && !has_cpu_or_pid && i + 1 < words.len() {
                 i += 1;
-            }
-            // `/usr/bin/env` acepta cualquier `NAME=VAL` tras sus opciones (`1=2`, `a-b=1`),
-            // preservando la paridad con `main` sin absorber `${CMD=pkill}` (RH-16 r4 B2b).
-            if base == "env" {
-                while i < words.len() {
-                    if let Some(pair) = parse_env_assignment(&words[i]) {
-                        env_assigns.push(pair);
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
             }
         } else if base == "timeout" {
             stripped_wrapper = true;
