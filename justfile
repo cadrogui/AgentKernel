@@ -173,7 +173,7 @@ openapi:
     cargo run --quiet -p ak-server -- openapi > docs/openapi.json
 
 # Harness de evals (E13-S1, ADR-0063): corre evals/profiles/<perfil>.toml sobre evals/issues/ en una base propia y deja docs/evals/reports/<perfil>.{json,md}
-evals profile: db-up
+evals profile *args: db-up
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build --quiet -p ak-evals
@@ -181,7 +181,7 @@ evals profile: db-up
     # Nunca con la URL administrativa; el `claude` real solo con claude = "cli" en el perfil y
     # AK_EVALS_ALLOW_REAL_MODEL=1 (lo decide el usuario).
     env -u AK_ADMIN_DATABASE_URL -u AK_OPERATOR_DATABASE_URL RUST_LOG="${RUST_LOG:-error}" \
-        "${CARGO_TARGET_DIR:-target}/debug/ak-evals" "{{profile}}"
+        "${CARGO_TARGET_DIR:-target}/debug/ak-evals" "{{profile}}" {{args}}
 
 # Regenera el golden de L0 del rol fixture (crates/context/tests/golden/); revisar el diff antes de commitear
 context-golden:

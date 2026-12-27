@@ -4,7 +4,8 @@ Aquí viven el baseline y los resultados de cada experimento. La métrica canón
 
 ## Archivos esperados
 
-- `baseline.md` (E0-S5): Paperclip con flags de ahorro + RTK sobre `evals/issues/`. Metodología, cifras y punteros a los datos crudos en `evals/baseline/`; las cifras por rol van también en `evals/baseline/baseline.toml`, que es lo que lee el harness.
+- `kit-baseline.md` (T-28, RH-15): hoja de ruta para correr Paperclip + RTK sobre `evals/issues-limceron/`, capturar uso con `scripts/paperclip-claude-capture.sh`, importar (`ak-evals baseline import --captures`), verificar cada árbol final (`scripts/baseline-verify-cases.sh`) y calcular (`ak-evals baseline compute`).
+- `baseline.md` (E0-S5): Paperclip con flags de ahorro + RTK sobre `evals/issues-limceron/`. Metodología, cifras y huellas calculadas desde `evals/baseline/raw/`; las cifras por rol y el `[total]` del sistema van en `evals/baseline/baseline.toml`, que es lo que lee el harness.
 - `reports/<perfil>.{json,md}` (E13-S1): salida de `just evals <perfil>`; los de perfiles `fake-*` no se versionan.
 - `mvp-gate.md` (E9-S3): dos semanas de dogfooding contra el baseline; go/no-go.
 - `exp-<slug>.md` (E13-S2): un archivo por experimento.
@@ -24,11 +25,23 @@ measured = "2026-10-.."
 set_sha256 = "<huella del set, la del reporte>"
 prices_sha256 = "<sha256 de evals/baseline/prices.toml>"
 
+# Opcional: total del sistema entero (incluye roles sin casos y despertares ociosos).
+[total]
+weighted_per_delivered = 150000
+success_rate = 0.75
+cases = 20
+delivered = 15
+total_weighted = 2250000
+idle_wakes = 4
+idle_weighted = 450000
+
 [roles.dev]
 weighted_per_delivered = 120000
 success_rate = 0.75
 cases = 20
 ```
+
+- Plantilla de caso comentado en `evals/case.toml.example` (no se carga como caso); `ak-evals baseline validate-set <dir>` valida un set entero y lista todos los errores juntos.
 
 - Reproducibilidad: con `repeat ≥ 2` el reporte da la dispersión de tokens por rol entre repeticiones ((máx − mín) / mín) y `ak-evals` sale con 1 si supera el 10%.
 

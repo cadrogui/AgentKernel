@@ -84,13 +84,27 @@ pub struct CaseSet {
 
 impl CaseSet {
     pub fn load(dir: &Path) -> Result<Self, EvalError> {
+        Self::validate_all(dir).map_err(|mut errors| errors.remove(0))
+    }
+
+    /// Valida un directorio de set completo sin detenerse en el primer error: devuelve el set
+    /// cargado si todos los archivos pasan, o la lista completa de errores encontrados.
+    pub fn validate_all(dir: &Path) -> Result<Self, Vec<EvalError>> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) => return Err(vec![EvalError::io(dir, &e)]),
+        };
         let mut files = Vec::new();
-        let entries = std::fs::read_dir(dir).map_err(|e| EvalError::io(dir, &e))?;
+        let mut errors = Vec::new();
         for entry in entries {
-            let entry = entry.map_err(|e| EvalError::io(dir, &e))?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("toml") {
-                files.push(path);
+            match entry {
+                Ok(entry) => {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) == Some("toml") {
+                        files.push(path);
+                    }
+                }
+                Err(e) => errors.push(EvalError::io(dir, &e)),
             }
         }
         files.sort();
@@ -98,7 +112,13 @@ impl CaseSet {
         let mut meta = None;
         let mut cases = Vec::new();
         for path in &files {
-            let text = std::fs::read_to_string(path).map_err(|e| EvalError::io(path, &e))?;
+            let text = match std::fs::read_to_string(path) {
+                Ok(t) => t,
+                Err(e) => {
+                    errors.push(EvalError::io(path, &e));
+                    continue;
+                }
+            };
             let name = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -108,25 +128,45 @@ impl CaseSet {
             hasher.update(text.as_bytes());
             hasher.update([0]);
             if name == SET_FILE {
-                let parsed: SetMeta =
-                    toml::from_str(&text).map_err(|e| EvalError::parse(path, e))?;
-                check_provenance(path, &parsed.provenance)?;
-                meta = Some(parsed);
+                match toml::from_str::<SetMeta>(&text) {
+                    Ok(parsed) => {
+                        if let Err(e) = check_provenance(path, &parsed.provenance) {
+                            errors.push(e);
+                        } else {
+                            meta = Some(parsed);
+                        }
+                    }
+                    Err(e) => errors.push(EvalError::parse(path, e)),
+                }
             } else {
-                cases.push(parse_case(path, &text)?);
+                match parse_case(path, &text) {
+                    Ok(case) => cases.push(case),
+                    Err(e) => errors.push(e),
+                }
             }
         }
-        let meta =
-            meta.ok_or_else(|| EvalError::Invalid(format!("{}: falta {SET_FILE}", dir.display())))?;
-        if cases.is_empty() {
-            return Err(EvalError::Invalid(format!(
+        if meta.is_none()
+            && !files
+                .iter()
+                .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(SET_FILE))
+        {
+            errors.push(EvalError::Invalid(format!(
+                "{}: falta {SET_FILE}",
+                dir.display()
+            )));
+        }
+        if cases.is_empty() && errors.is_empty() {
+            errors.push(EvalError::Invalid(format!(
                 "{}: el set no tiene casos",
                 dir.display()
             )));
         }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
         Ok(Self {
             dir: dir.to_path_buf(),
-            meta,
+            meta: meta.expect("verificado arriba"),
             cases,
             sha256: hex::encode(hasher.finalize()),
         })
