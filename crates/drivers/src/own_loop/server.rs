@@ -112,6 +112,7 @@ impl ToolServer {
             verifier: false,
             tool_job: None,
             oauth_token: None,
+            api_key: None,
             network: SandboxNetwork::Sandbox,
         };
         let mut child = launcher

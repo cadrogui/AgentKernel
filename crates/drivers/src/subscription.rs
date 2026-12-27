@@ -9,7 +9,7 @@ use crate::capabilities::Capabilities;
 use crate::claude_cli::{ClaudeCodeCli, limit_reset_epoch};
 use crate::env::SandboxEnv;
 use crate::kinds::ProviderKind;
-use crate::launcher::{OAUTH_RELAY_ENV, OAuthToken};
+use crate::launcher::{API_KEY_RELAY_ENV, OAUTH_RELAY_ENV, OAuthToken};
 use crate::port::{
     FailureKind, HealthError, Notification, PauseReason, ProviderAdapter, RoleDirective, RunOutcome,
 };
@@ -45,7 +45,7 @@ const BLOCKED_PREFIXES: [&str; 3] = ["ANTHROPIC_", "CLAUDE_CODE_USE_", "AWS_"];
 /// Nombres sueltos con el mismo efecto que no caen en los prefijos, más las variables de entrega
 /// del token OAuth y los descriptores de credenciales (ADR-0078 §2): nunca llegan al entorno del
 /// proceso lanzado por ningún camino.
-const BLOCKED_NAMES: [&str; 7] = [
+const BLOCKED_NAMES: [&str; 8] = [
     "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
     OAUTH_TOKEN_ENV,
     "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
@@ -53,6 +53,7 @@ const BLOCKED_NAMES: [&str; 7] = [
     "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
     "CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR",
     OAUTH_RELAY_ENV,
+    API_KEY_RELAY_ENV,
 ];
 
 pub(crate) fn is_blocked(name: &str) -> bool {
@@ -211,7 +212,7 @@ impl ProviderAdapter for SubscriptionAdapter {
 mod tests {
     use super::*;
 
-    const SWITCHERS: [&str; 23] = [
+    const SWITCHERS: [&str; 24] = [
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_BASE_URL",
@@ -235,6 +236,7 @@ mod tests {
         "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
         "CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR",
         "AK_RELAY_OAUTH_TOKEN",
+        "AK_RELAY_API_KEY",
     ];
 
     fn adapter(extra: &[&str]) -> SubscriptionAdapter {

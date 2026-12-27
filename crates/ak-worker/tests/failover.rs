@@ -252,7 +252,8 @@ async fn critical_incident_fails_over_to_the_api_with_a_broker_key(pool: PgPool)
         .unwrap();
     assert_eq!(profile["name"], "sre-api");
     assert_eq!(profile["reason"], "quota_failover");
-    // La clave del broker llegó al proceso (y al servidor falso); el login de la suscripción no.
+    // La clave del broker llegó por FD 3 (socket) al proceso y al servidor falso; nunca al
+    // entorno de la CLI ni de sus herramientas (`env`, `printenv`, `set`, `export -p`).
     let record = s.record.path();
     assert_eq!(
         std::fs::read_to_string(record.join("api_key"))
@@ -261,11 +262,33 @@ async fn critical_incident_fails_over_to_the_api_with_a_broker_key(pool: PgPool)
         "set"
     );
     assert_eq!(
+        std::fs::read_to_string(record.join("api_key_fd"))
+            .unwrap()
+            .trim(),
+        "received socket"
+    );
+    assert_eq!(
         std::fs::read_to_string(record.join("oauth"))
             .unwrap()
             .trim(),
         "unset"
     );
+    let env_keys = std::fs::read_to_string(record.join("env_keys")).unwrap();
+    let tool_env = std::fs::read_to_string(record.join("tool_env")).unwrap();
+    assert!(tool_env.contains("PATH="), "tool_env vacío");
+    for forbidden in [
+        SECRET,
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+        "AK_RELAY_API_KEY",
+        OAUTH,
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        "AK_RELAY_OAUTH_TOKEN",
+    ] {
+        assert!(!env_keys.contains(forbidden), "{forbidden} en env_keys");
+        assert!(!tool_env.contains(forbidden), "{forbidden} en tool_env");
+    }
     assert_eq!(seen.lock().unwrap().as_slice(), [SECRET]);
     // Invariante 3: asiento valorizado con la tabla (pago por token).
     let (provider, priced): (String, i64) = sqlx::query_as(

@@ -102,6 +102,7 @@ mod tests {
             "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR".into(),
             "CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR".into(),
             "AK_RELAY_OAUTH_TOKEN".into(),
+            "AK_RELAY_API_KEY".into(),
             "GH_TOKEN".into(),
         ]);
         let mut env = SandboxEnv::new()
@@ -110,9 +111,11 @@ mod tests {
             .with("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat-x")
             .with("CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "refresh-x")
             .with("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "3")
+            .with("CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "3")
             .with("CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR", "3")
             .with("CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR", "3")
             .with("AK_RELAY_OAUTH_TOKEN", "relay-x")
+            .with("AK_RELAY_API_KEY", "relay-api-x")
             .with("ANTHROPIC_BASE_URL", "http://otro")
             .with("CLAUDE_CODE_USE_BEDROCK", "1");
         a.prepare_env(&mut env);
@@ -125,9 +128,11 @@ mod tests {
             "CLAUDE_CODE_OAUTH_TOKEN",
             "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
             "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
             "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
             "CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR",
             "AK_RELAY_OAUTH_TOKEN",
+            "AK_RELAY_API_KEY",
         ] {
             assert!(!a.admits_credential(blocked), "{blocked}");
         }

@@ -22,24 +22,47 @@ use crate::own_loop::DEFAULT_PERL;
 /// omite el relay o el trampolín.
 pub const OAUTH_RELAY_ENV: &str = "AK_RELAY_OAUTH_TOKEN";
 
+/// Variable interna que transporta la clave de la API del failover desde el lanzador hasta el
+/// relay o el trampolín Perl (RH-31 / ADR-0078 §7). La CLI de Claude Code no la conoce: falla
+/// cerrado si algo omite el relay o el trampolín.
+pub const API_KEY_RELAY_ENV: &str = "AK_RELAY_API_KEY";
+
 /// Largo máximo aceptado para el token OAuth entregado por descriptor (ADR-0078 §1).
 /// Acotado a 4096 bytes para no bloquear el búfer `AF_UNIX` de macOS (8192 bytes).
 pub const OAUTH_TOKEN_MAX_BYTES: usize = 4096;
 
+/// Largo máximo aceptado para la clave de la API entregada por descriptor (RH-31 / ADR-0078 §1).
+pub const API_KEY_MAX_BYTES: usize = 4096;
+
 /// Trampolín Perl compartido entre [`HostLauncher`] y las sondas de `DockerLauncher`
-/// (ADR-0078 §1–§2). Texto fijo sin interpolación: lee [`OAUTH_RELAY_ENV`], limpia el entorno,
-/// valida 1..=4096 bytes sin controles ASCII, escribe el valor en un `socketpair` con
-/// `O_NONBLOCK`, deja el extremo de lectura en FD 3 sin `FD_CLOEXEC` (L-1030), fija
-/// `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR=3` y ejecuta `exec` del programa. Ante cualquier
-/// fallo sale con código 126 (falla cerrada).
+/// (ADR-0078 §1–§2, RH-31). Texto fijo sin interpolación: lee [`OAUTH_RELAY_ENV`] o
+/// [`API_KEY_RELAY_ENV`] (mutuamente excluyentes), limpia el entorno, valida 1..=4096 bytes sin
+/// controles ASCII, escribe el valor en un `socketpair` con `O_NONBLOCK`, deja el extremo de
+/// lectura en FD 3 sin `FD_CLOEXEC` (L-1030), fija `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR=3` o
+/// `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR=3` y ejecuta `exec` del programa. Ante cualquier fallo
+/// sale con código 126 (falla cerrada).
 pub const OAUTH_FD_TRAMPOLINE: &str = r#"use strict;
 use warnings;
 use Fcntl qw(F_GETFD F_SETFD FD_CLOEXEC F_SETFL O_NONBLOCK);
 use POSIX ();
 use Socket qw(AF_UNIX SOCK_STREAM PF_UNSPEC);
 
-my $tok = delete $ENV{AK_RELAY_OAUTH_TOKEN};
+my $has_oauth = exists $ENV{AK_RELAY_OAUTH_TOKEN};
+my $has_api   = exists $ENV{AK_RELAY_API_KEY};
+my $oauth_tok = delete $ENV{AK_RELAY_OAUTH_TOKEN};
+my $api_key   = delete $ENV{AK_RELAY_API_KEY};
 delete $ENV{CLAUDE_CODE_OAUTH_TOKEN};
+delete $ENV{ANTHROPIC_API_KEY};
+delete $ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR};
+delete $ENV{CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR};
+
+if (($has_oauth && $has_api) || (!$has_oauth && !$has_api)) {
+    POSIX::_exit(126);
+}
+
+my ($tok, $fd_env) = $has_oauth
+    ? ($oauth_tok, 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR')
+    : ($api_key,   'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR');
 
 if (!defined($tok) || length($tok) < 1 || length($tok) > 4096 || $tok =~ /[\x00-\x1f\x7f]/) {
     POSIX::_exit(126);
@@ -82,7 +105,7 @@ if ($rfd == 3) {
     close($tok_r);
 }
 
-$ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR} = '3';
+$ENV{$fd_env} = '3';
 if (!@ARGV) {
     POSIX::_exit(126);
 }
@@ -116,6 +139,31 @@ impl OAuthToken {
 }
 
 impl fmt::Debug for OAuthToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(REDACTED_TOKEN)
+    }
+}
+
+/// Clave de la API de Anthropic opaca que viaja por descriptor (RH-31 / ADR-0078 §7, invariante 5).
+/// `Debug` nunca imprime el valor y el tipo no implementa `Display`; los lanzadores leen el valor
+/// listo para el entorno interno mediante [`Self::relay_env_value`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApiKey(String);
+
+impl ApiKey {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Valor listo para la variable interna [`API_KEY_RELAY_ENV`]. Si la clave trae `\0`,
+    /// devuelve cadena vacía para que el trampolín o el relay rechacen con código 126 sin
+    /// ejecutar el programa (RH-31 / ADR-0078 §1/§8).
+    pub fn relay_env_value(&self) -> &str {
+        if self.0.contains('\0') { "" } else { &self.0 }
+    }
+}
+
+impl fmt::Debug for ApiKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(REDACTED_TOKEN)
     }
@@ -168,8 +216,12 @@ pub struct Invocation<'a> {
     /// corrida con los privilegios de un verificador, en su contenedor (`ak-tool-<id>`).
     pub tool_job: Option<ak_domain::ToolJobId>,
     /// Token OAuth para entregar por descriptor de archivo (FD 3, ADR-0078). Opaco en `Debug`.
-    /// Si es `None`, los lanzadores no alteran el comando respecto del comportamiento previo.
+    /// Mutuamente excluyente con `api_key`. Si ambos son `None`, los lanzadores no alteran el
+    /// comando respecto del comportamiento previo.
     pub oauth_token: Option<OAuthToken>,
+    /// Clave de la API de Anthropic para entregar por descriptor de archivo (FD 3, RH-31 /
+    /// ADR-0078 §7). Opaca en `Debug`. Mutuamente excluyente con `oauth_token`.
+    pub api_key: Option<ApiKey>,
     /// Política de red del contenedor (ADR-0076 §4). Sin efecto en modo host.
     pub network: SandboxNetwork,
 }
@@ -223,20 +275,41 @@ impl Launcher for HostLauncher {
     fn command(&self, invocation: &Invocation<'_>) -> io::Result<Command> {
         // En modo host no hay contenedor: `invocation.network` no tiene efecto (ADR-0076 §4).
         let _ = invocation.network;
-        // Verificadores y herramientas largas nunca reciben el token ni el trampolín, aunque el
-        // campo viniera en `Some` por error (paridad con `DockerLauncher`, ADR-0078 §7).
-        let allow_oauth = !invocation.verifier && invocation.tool_job.is_none();
-        let mut cmd = if allow_oauth && let Some(token) = &invocation.oauth_token {
+        // Verificadores y herramientas largas nunca reciben credenciales de descriptor ni el
+        // trampolín, aunque el campo viniera en `Some` por error (paridad con `DockerLauncher`,
+        // ADR-0078 §7, RH-31).
+        let allow_fd_secret = !invocation.verifier && invocation.tool_job.is_none();
+        let fd_secret = if allow_fd_secret {
+            match (&invocation.oauth_token, &invocation.api_key) {
+                (Some(_), Some(_)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "oauth_token y api_key son mutuamente excluyentes",
+                    ));
+                }
+                (Some(token), None) => Some((OAUTH_RELAY_ENV, token.relay_env_value())),
+                (None, Some(key)) => Some((API_KEY_RELAY_ENV, key.relay_env_value())),
+                (None, None) => None,
+            }
+        } else {
+            None
+        };
+        let strip_api_key =
+            !allow_fd_secret || invocation.run_id.is_none() || invocation.api_key.is_some();
+        let mut cmd = if let Some((relay_env, relay_val)) = fd_secret {
             check_program_executable(invocation.program, invocation.cwd)?;
             let mut cmd = Command::new(DEFAULT_PERL);
             cmd.env_clear();
             for (k, v) in invocation.env.iter() {
-                if k == OAUTH_RELAY_ENV {
+                if k == OAUTH_RELAY_ENV
+                    || k == API_KEY_RELAY_ENV
+                    || (strip_api_key && k == crate::anthropic_api::API_KEY_ENV)
+                {
                     continue;
                 }
                 cmd.env(k, v);
             }
-            cmd.env(OAUTH_RELAY_ENV, token.relay_env_value());
+            cmd.env(relay_env, relay_val);
             cmd.arg("-e");
             cmd.arg(OAUTH_FD_TRAMPOLINE);
             cmd.arg("--");
@@ -247,7 +320,10 @@ impl Launcher for HostLauncher {
             let mut cmd = Command::new(invocation.program);
             cmd.env_clear();
             for (k, v) in invocation.env.iter() {
-                if k == OAUTH_RELAY_ENV {
+                if k == OAUTH_RELAY_ENV
+                    || k == API_KEY_RELAY_ENV
+                    || (strip_api_key && k == crate::anthropic_api::API_KEY_ENV)
+                {
                     continue;
                 }
                 cmd.env(k, v);
@@ -314,6 +390,7 @@ mod tests {
             verifier: false,
             tool_job: None,
             oauth_token: Some(tok.clone()),
+            api_key: None,
             network: SandboxNetwork::Disabled,
         };
         let dbg_inv = format!("{inv:?}");
@@ -353,6 +430,7 @@ mod tests {
             verifier: false,
             tool_job: None,
             oauth_token: None,
+            api_key: None,
             network: SandboxNetwork::Disabled,
         };
         let cmd = HostLauncher.command(&inv).unwrap();
@@ -395,6 +473,7 @@ mod tests {
             verifier: true,
             tool_job: None,
             oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+            api_key: None,
             network: SandboxNetwork::Disabled,
         };
         let tool_inv = Invocation {
@@ -407,6 +486,7 @@ mod tests {
             verifier: false,
             tool_job: Some(ak_domain::ToolJobId::from_uuid(uuid::Uuid::from_u128(3))),
             oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+            api_key: None,
             network: SandboxNetwork::Disabled,
         };
 
@@ -482,6 +562,7 @@ print $data;
                 verifier: false,
                 tool_job: None,
                 oauth_token: Some(OAuthToken::new(expected.clone())),
+                api_key: None,
                 network: SandboxNetwork::Disabled,
             };
             let out = HostLauncher
@@ -542,6 +623,7 @@ close($f);
                 verifier: false,
                 tool_job: None,
                 oauth_token: Some(OAuthToken::new(bad_token)),
+                api_key: None,
                 network: SandboxNetwork::Disabled,
             };
             let out = HostLauncher
@@ -578,6 +660,7 @@ close($f);
             verifier: false,
             tool_job: None,
             oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+            api_key: None,
             network: SandboxNetwork::Disabled,
         };
         let err = HostLauncher.command(&inv_with_token).unwrap_err();
@@ -621,6 +704,7 @@ print "FD3_OK\n" if defined($tok) && length($tok) > 1;
             verifier: false,
             tool_job: None,
             oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+            api_key: None,
             network: SandboxNetwork::Disabled,
         };
         let mut cmd = HostLauncher.command(&inv).unwrap();
@@ -667,6 +751,7 @@ print "TOK=$tok\nIN=$in";
             verifier: false,
             tool_job: None,
             oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+            api_key: None,
             network: SandboxNetwork::Disabled,
         };
         let mut child = HostLauncher
@@ -719,6 +804,7 @@ sleep 60;
             verifier: false,
             tool_job: None,
             oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+            api_key: None,
             network: SandboxNetwork::Disabled,
         };
         let mut child = HostLauncher
@@ -792,6 +878,7 @@ print $data;
             verifier: false,
             tool_job: None,
             oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+            api_key: None,
             network: SandboxNetwork::Disabled,
         };
         let inner = HostLauncher.command(&inv).unwrap();
@@ -875,6 +962,7 @@ exec { $ARGV[0] } @ARGV or die "exec: $!";
                 verifier: false,
                 tool_job: None,
                 oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+                api_key: None,
                 network: SandboxNetwork::Disabled,
             };
             let err_with_token = HostLauncher
@@ -937,6 +1025,7 @@ print $data;\n"
             verifier: false,
             tool_job: None,
             oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+            api_key: None,
             network: SandboxNetwork::Disabled,
         };
         let out = HostLauncher
@@ -959,5 +1048,263 @@ print $data;\n"
         };
         let err = HostLauncher.command(&missing_inv).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+    }
+
+    const TEST_API_KEY: &str = "sk-ant-api03-test-fixture-value-0123456789";
+
+    #[test]
+    fn invocation_debug_never_prints_api_key_and_sanitizes_nul() {
+        let env = SandboxEnv::new().with("PATH", "/usr/bin");
+        let key = ApiKey::new(TEST_API_KEY);
+        let inv = Invocation {
+            program: Path::new("/usr/bin/true"),
+            args: vec!["--flag".into()],
+            env: &env,
+            cwd: None,
+            mounts: &[],
+            run_id: None,
+            verifier: false,
+            tool_job: None,
+            oauth_token: None,
+            api_key: Some(key.clone()),
+            network: SandboxNetwork::Disabled,
+        };
+        for rendered in [format!("{inv:?}"), format!("{inv:#?}"), format!("{key:?}")] {
+            assert!(
+                !rendered.contains(TEST_API_KEY),
+                "el valor de la clave se filtró en: {rendered}"
+            );
+            assert!(
+                rendered.contains(REDACTED_TOKEN),
+                "faltó el marcador redactado en: {rendered}"
+            );
+        }
+        assert_eq!(ApiKey::new(TEST_API_KEY).relay_env_value(), TEST_API_KEY);
+        assert_eq!(ApiKey::new("ak-api\0nulo").relay_env_value(), "");
+    }
+
+    #[test]
+    fn host_launcher_delivers_api_key_on_fd3_up_to_4096_bytes_and_scrubs_env() {
+        let reader = r#"
+use strict;
+use warnings;
+die "fd_env=" . ($ENV{CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR} // '<undef>')
+    unless ($ENV{CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR} // '') eq '3';
+die "oauth_fd_present" if exists $ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR};
+die "relay_present" if exists $ENV{AK_RELAY_API_KEY};
+die "anthropic_api_key_present" if exists $ENV{ANTHROPIC_API_KEY};
+open(my $fh, '<&=', 3) or die "open_fd3: $!";
+die "fd3_not_socket" unless -S $fh;
+local $/;
+my $data = <$fh>;
+close($fh);
+die "no_newline" unless defined($data) && $data =~ s/\n\z//;
+print $data;
+"#;
+        let env = SandboxEnv::new()
+            .with("PATH", "/usr/bin:/bin")
+            .with("ANTHROPIC_API_KEY", "ak-test-debe-borrarse-del-env")
+            .with("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "3");
+
+        let multibyte_4096 = "é".repeat(API_KEY_MAX_BYTES / 2);
+        assert_eq!(multibyte_4096.len(), API_KEY_MAX_BYTES);
+
+        for expected in [
+            TEST_API_KEY.to_owned(),
+            "k".repeat(API_KEY_MAX_BYTES),
+            multibyte_4096,
+        ] {
+            let inv = Invocation {
+                program: Path::new(DEFAULT_PERL),
+                args: vec!["-e".into(), reader.into()],
+                env: &env,
+                cwd: None,
+                mounts: &[],
+                run_id: Some(RunId::from_uuid(uuid::Uuid::from_u128(50))),
+                verifier: false,
+                tool_job: None,
+                oauth_token: None,
+                api_key: Some(ApiKey::new(expected.clone())),
+                network: SandboxNetwork::Sandbox,
+            };
+            let out = HostLauncher
+                .command(&inv)
+                .unwrap()
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "len={} falló con {:?}: stderr={}",
+                expected.len(),
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sentinel = tmp.path().join("no-debe-crearse-api");
+        let marker_script = r#"
+open(my $f, '>', $ARGV[0]) or die $!;
+print $f "ran\n";
+close($f);
+"#;
+        let multibyte_4097 = format!("{}a", "é".repeat(API_KEY_MAX_BYTES / 2));
+        let invalid_cases: Vec<(&str, String)> = vec![
+            ("vacío", String::new()),
+            ("4097 bytes ASCII", "k".repeat(API_KEY_MAX_BYTES + 1)),
+            ("4097 bytes UTF-8 multibyte", multibyte_4097),
+            ("salto de línea", "ak-api-con\nsalto".into()),
+            ("retorno de carro", "ak-api-con\rretorno".into()),
+            ("tabulador", "ak-api-con\ttab".into()),
+            ("byte nulo", "ak-api-con\0nulo".into()),
+            ("DEL 0x7f", "ak-api-con\x7fdel".into()),
+        ];
+        for (label, bad_key) in invalid_cases {
+            let _ = std::fs::remove_file(&sentinel);
+            let inv = Invocation {
+                program: Path::new(DEFAULT_PERL),
+                args: vec![
+                    "-e".into(),
+                    marker_script.into(),
+                    sentinel.as_os_str().into(),
+                ],
+                env: &env,
+                cwd: None,
+                mounts: &[],
+                run_id: Some(RunId::from_uuid(uuid::Uuid::from_u128(51))),
+                verifier: false,
+                tool_job: None,
+                oauth_token: None,
+                api_key: Some(ApiKey::new(bad_key)),
+                network: SandboxNetwork::Sandbox,
+            };
+            let out = HostLauncher
+                .command(&inv)
+                .unwrap()
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(126),
+                "caso inválido '{label}' debía salir con 126, salió con {:?}",
+                out.status.code()
+            );
+            assert!(
+                !sentinel.exists(),
+                "caso inválido '{label}' no debía ejecutar el programa"
+            );
+        }
+    }
+
+    #[test]
+    fn host_launcher_rejects_both_oauth_token_and_api_key_and_trampoline_fails_closed() {
+        let env = SandboxEnv::new().with("PATH", "/usr/bin:/bin");
+        let both_inv = Invocation {
+            program: Path::new(DEFAULT_PERL),
+            args: vec!["-e".into(), "print 'ok'".into()],
+            env: &env,
+            cwd: None,
+            mounts: &[],
+            run_id: Some(RunId::from_uuid(uuid::Uuid::from_u128(52))),
+            verifier: false,
+            tool_job: None,
+            oauth_token: Some(OAuthToken::new(TEST_TOKEN)),
+            api_key: Some(ApiKey::new(TEST_API_KEY)),
+            network: SandboxNetwork::Sandbox,
+        };
+        let err = HostLauncher.command(&both_inv).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+
+        // Defensa en profundidad: si el trampolín Perl recibe ambas variables, sale 126.
+        let out = Command::new(DEFAULT_PERL)
+            .arg("-e")
+            .arg(OAUTH_FD_TRAMPOLINE)
+            .arg("--")
+            .arg(DEFAULT_PERL)
+            .arg("-e")
+            .arg("print 'ran'")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env(OAUTH_RELAY_ENV, TEST_TOKEN)
+            .env(API_KEY_RELAY_ENV, TEST_API_KEY)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(126));
+        assert!(out.stdout.is_empty());
+    }
+
+    #[test]
+    fn host_launcher_verifier_long_tool_and_probe_strip_api_key_and_relay_vars() {
+        let env = SandboxEnv::new()
+            .with("PATH", "/usr/bin")
+            .with(API_KEY_RELAY_ENV, "ak-test-inyectado-relay")
+            .with("ANTHROPIC_API_KEY", "ak-test-inyectado-env");
+        let verifier_inv = Invocation {
+            program: Path::new("/usr/bin/env"),
+            args: vec!["--flag".into()],
+            env: &env,
+            cwd: None,
+            mounts: &[],
+            run_id: Some(RunId::from_uuid(uuid::Uuid::from_u128(61))),
+            verifier: true,
+            tool_job: None,
+            oauth_token: None,
+            api_key: Some(ApiKey::new(TEST_API_KEY)),
+            network: SandboxNetwork::Disabled,
+        };
+        let tool_inv = Invocation {
+            program: Path::new("/usr/bin/env"),
+            args: vec!["--flag".into()],
+            env: &env,
+            cwd: None,
+            mounts: &[],
+            run_id: Some(RunId::from_uuid(uuid::Uuid::from_u128(62))),
+            verifier: false,
+            tool_job: Some(ak_domain::ToolJobId::from_uuid(uuid::Uuid::from_u128(63))),
+            oauth_token: None,
+            api_key: Some(ApiKey::new(TEST_API_KEY)),
+            network: SandboxNetwork::Disabled,
+        };
+        let probe_inv = Invocation {
+            program: Path::new("/usr/bin/env"),
+            args: vec!["--version".into()],
+            env: &env,
+            cwd: None,
+            mounts: &[],
+            run_id: None,
+            verifier: false,
+            tool_job: None,
+            oauth_token: None,
+            api_key: None,
+            network: SandboxNetwork::Disabled,
+        };
+
+        for inv in [&verifier_inv, &tool_inv, &probe_inv] {
+            let cmd = HostLauncher.command(inv).unwrap();
+            assert_eq!(cmd.get_program(), Path::new("/usr/bin/env"));
+            let envs: Vec<(String, Option<String>)> = cmd
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|v| v.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            for forbidden in [API_KEY_RELAY_ENV, "ANTHROPIC_API_KEY"] {
+                assert!(
+                    !envs.iter().any(|(k, _)| k == forbidden),
+                    "{forbidden} no debe llegar a verificadores, herramientas largas ni sondas: {envs:?}"
+                );
+            }
+            assert!(
+                !envs.iter().any(|(_, v)| v.as_deref() == Some(TEST_API_KEY)),
+                "el valor de la clave no debe aparecer en el entorno: {envs:?}"
+            );
+        }
     }
 }
