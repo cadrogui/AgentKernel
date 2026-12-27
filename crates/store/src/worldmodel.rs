@@ -49,6 +49,8 @@ pub enum Scope<'a> {
     Tenant,
     /// Los nodos del tipo con `attrs.service` igual (o sin servicio, con `None`).
     Service(Option<&'a str>),
+    /// Los nodos del tipo con `attrs.role` igual.
+    Role(&'a str),
 }
 
 /// Serializa a quien escribe la proyección de un tenant (consumidor y reconstrucción) hasta el
@@ -160,24 +162,52 @@ pub async fn prune(
     scope: Scope<'_>,
     keep: i64,
 ) -> Result<u64, StoreError> {
-    let (scoped, service) = match scope {
-        Scope::Tenant => (false, None),
-        Scope::Service(service) => (true, service),
+    let keep = keep.max(0);
+    let doomed: Vec<String> = match scope {
+        Scope::Tenant => {
+            sqlx::query_scalar(
+                "SELECT key FROM world_nodes
+                 WHERE tenant_id = $1 AND kind = $2::world_node_kind
+                 ORDER BY seq DESC, key DESC
+                 OFFSET $3",
+            )
+            .bind(tenant.as_uuid())
+            .bind(kind.as_str())
+            .bind(keep)
+            .fetch_all(&mut *conn)
+            .await?
+        }
+        Scope::Service(service) => {
+            sqlx::query_scalar(
+                "SELECT key FROM world_nodes
+                 WHERE tenant_id = $1 AND kind = $2::world_node_kind
+                   AND attrs->>'service' IS NOT DISTINCT FROM $3
+                 ORDER BY seq DESC, key DESC
+                 OFFSET $4",
+            )
+            .bind(tenant.as_uuid())
+            .bind(kind.as_str())
+            .bind(service)
+            .bind(keep)
+            .fetch_all(&mut *conn)
+            .await?
+        }
+        Scope::Role(role) => {
+            sqlx::query_scalar(
+                "SELECT key FROM world_nodes
+                 WHERE tenant_id = $1 AND kind = $2::world_node_kind
+                   AND attrs->>'role' = $3
+                 ORDER BY seq DESC, key DESC
+                 OFFSET $4",
+            )
+            .bind(tenant.as_uuid())
+            .bind(kind.as_str())
+            .bind(role)
+            .bind(keep)
+            .fetch_all(&mut *conn)
+            .await?
+        }
     };
-    let doomed: Vec<String> = sqlx::query_scalar(
-        "SELECT key FROM world_nodes
-         WHERE tenant_id = $1 AND kind = $2::world_node_kind
-           AND (NOT $3 OR attrs->>'service' IS NOT DISTINCT FROM $4)
-         ORDER BY seq DESC, key DESC
-         OFFSET $5",
-    )
-    .bind(tenant.as_uuid())
-    .bind(kind.as_str())
-    .bind(scoped)
-    .bind(service)
-    .bind(keep.max(0))
-    .fetch_all(&mut *conn)
-    .await?;
     if doomed.is_empty() {
         return Ok(0);
     }

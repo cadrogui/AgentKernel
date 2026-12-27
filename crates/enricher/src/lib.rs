@@ -505,10 +505,16 @@ async fn local_part(
                         repos.push(edge.to.key.clone());
                     }
                 }
-                (Rel::AppliesTo, NodeKind::Procedure, _) => runbooks.push(RunbookRef {
-                    target: format!("procedimiento {}", edge.from.key),
-                    from: format!("ev:{}", edge.provenance.event_id),
-                }),
+                (Rel::AppliesTo, NodeKind::Procedure, _) => {
+                    let target = match ak_worldmodel::projection::split_role_key(&edge.from.key) {
+                        Some((role, key)) => format!("procedimiento {key} (rol {role})"),
+                        None => format!("procedimiento {}", edge.from.key),
+                    };
+                    runbooks.push(RunbookRef {
+                        target,
+                        from: format!("ev:{}", edge.provenance.event_id),
+                    });
+                }
                 _ => {}
             }
         }

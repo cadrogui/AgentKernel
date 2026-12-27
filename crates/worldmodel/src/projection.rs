@@ -27,12 +27,22 @@ pub const PROJECTED_KINDS: &[&str] = &[
     facts::ASSERTED_KIND,
 ];
 
+/// Alcance de un tope por cantidad en la proyección.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PruneScope {
+    /// Por tenant (todos los nodos del tipo).
+    Tenant,
+    /// Por servicio (`None` = nodos sin servicio).
+    Service(Option<String>),
+    /// Por rol que afirmó el hecho (`attrs.role`).
+    Role(String),
+}
+
 /// Tope por cantidad que se aplica después de escribir.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prune {
     pub kind: NodeKind,
-    /// `Some(servicio)`: por servicio (`None` adentro = sin servicio); `None`: por tenant.
-    pub service: Option<Option<String>>,
+    pub scope: PruneScope,
     pub keep: i64,
 }
 
@@ -52,9 +62,10 @@ pub enum Projection {
 pub const MAX_DEPLOYS_PER_SERVICE: i64 = 200;
 /// Incidentes que se guardan por servicio.
 pub const MAX_INCIDENTS_PER_SERVICE: i64 = 200;
-/// Decisiones y procedimientos afirmados por tenant.
-pub const MAX_DECISIONS: i64 = 1000;
-pub const MAX_PROCEDURES: i64 = 500;
+/// Decisiones afirmadas que se guardan por rol (las más nuevas por orden del log; RH-24).
+pub const MAX_DECISIONS_PER_ROLE: i64 = 200;
+/// Procedimientos afirmados que se guardan por rol (los más nuevos por orden del log; RH-24).
+pub const MAX_PROCEDURES_PER_ROLE: i64 = 100;
 /// Nodos de identidad (servicio, repo, entorno) por tipo y tenant: un evento que crearía uno más
 /// se salta entero (`identity_cap`).
 pub const MAX_IDENTITY_NODES: i64 = 2000;
@@ -62,6 +73,23 @@ pub const MAX_IDENTITY_NODES: i64 = 2000;
 /// que lo convenza) no llena el tope con servicios inventados y deja fuera del grafo, para
 /// siempre, a los que observa la plataforma (QA de E12-S5).
 pub const RESERVED_OBSERVED_IDENTITY: i64 = 500;
+
+/// Clave compuesta `<rol>:<clave>` para aislar decisiones y procedimientos por rol (RH-24).
+/// El rol no puede contener `:` para que el prefijo sea unívoco y reversible con
+/// [`split_role_key`], y el resultado respeta [`crate::MAX_KEY_LEN`].
+pub fn scoped_role_key(role: &str, key: &str) -> Option<String> {
+    if !valid_key(role) || role.contains(':') || !valid_key(key) {
+        return None;
+    }
+    let scoped = format!("{role}:{key}");
+    valid_key(&scoped).then_some(scoped)
+}
+
+/// Separa `<rol>:<clave>` en `(rol, clave)`.
+pub fn split_role_key(scoped: &str) -> Option<(&str, &str)> {
+    let (role, key) = scoped.split_once(':')?;
+    (!role.is_empty() && !key.is_empty()).then_some((role, key))
+}
 
 /// Tope de identidad para un evento de `kind`.
 pub fn identity_cap(kind: &str) -> i64 {
@@ -173,7 +201,7 @@ fn deploy(event: &CanonicalEvent, kind: &str) -> Projection {
         nodes: vec![s, e, d],
         prunes: vec![Prune {
             kind: NodeKind::Deploy,
-            service: Some(Some(service.to_owned())),
+            scope: PruneScope::Service(Some(service.to_owned())),
             keep: MAX_DEPLOYS_PER_SERVICE,
         }],
     }
@@ -233,7 +261,7 @@ fn alert(event: &CanonicalEvent, kind: &str) -> Projection {
         edges,
         prunes: vec![Prune {
             kind: NodeKind::Incident,
-            service: Some(service.map(str::to_owned)),
+            scope: PruneScope::Service(service.map(str::to_owned)),
             keep: MAX_INCIDENTS_PER_SERVICE,
         }],
     }
@@ -303,7 +331,6 @@ fn asserted(event: &CanonicalEvent) -> Projection {
     let Some(fact) = p.get("fact").and_then(|f| facts::validate(f).ok()) else {
         return Projection::Skip("invalid_fact");
     };
-    let role = key_or_null(str_field(p, "role"));
     let run_id = uuid_or_null(str_field(p, "run_id"));
     match fact {
         Fact::DependsOn { service, on } => {
@@ -334,35 +361,49 @@ fn asserted(event: &CanonicalEvent) -> Projection {
             }
         }
         Fact::Decision { key, title, about } => {
+            let Some(role) = str_field(p, "role") else {
+                return Projection::Skip("missing_fields");
+            };
+            let Some(scoped_key) = scoped_role_key(role, &key) else {
+                return Projection::Skip("invalid_key");
+            };
             let mut attrs = Map::new();
+            attrs.insert("key".into(), json!(key));
             attrs.insert("title".into(), json!(title));
-            attrs.insert("role".into(), role);
+            attrs.insert("role".into(), json!(role));
             attrs.insert("run_id".into(), run_id);
-            let d = node(NodeKind::Decision, &key, attrs);
+            let d = node(NodeKind::Decision, &scoped_key, attrs);
             let target = identity(about.kind.into(), &about.key);
             Projection::Write {
                 edges: vec![edge(&d.node, Rel::About, &target.node)],
                 nodes: vec![target, d],
                 prunes: vec![Prune {
                     kind: NodeKind::Decision,
-                    service: None,
-                    keep: MAX_DECISIONS,
+                    scope: PruneScope::Role(role.to_owned()),
+                    keep: MAX_DECISIONS_PER_ROLE,
                 }],
             }
         }
         Fact::Procedure { key, service } => {
+            let Some(role) = str_field(p, "role") else {
+                return Projection::Skip("missing_fields");
+            };
+            let Some(scoped_key) = scoped_role_key(role, &key) else {
+                return Projection::Skip("invalid_key");
+            };
             let mut attrs = Map::new();
-            attrs.insert("role".into(), role);
+            attrs.insert("key".into(), json!(key));
+            attrs.insert("role".into(), json!(role));
             attrs.insert("run_id".into(), run_id);
-            let pr = node(NodeKind::Procedure, &key, attrs);
+            let pr = node(NodeKind::Procedure, &scoped_key, attrs);
             let s = identity(NodeKind::Service, &service);
             Projection::Write {
                 edges: vec![edge(&pr.node, Rel::AppliesTo, &s.node)],
                 nodes: vec![s, pr],
                 prunes: vec![Prune {
                     kind: NodeKind::Procedure,
-                    service: None,
-                    keep: MAX_PROCEDURES,
+                    scope: PruneScope::Role(role.to_owned()),
+                    keep: MAX_PROCEDURES_PER_ROLE,
                 }],
             }
         }
@@ -422,5 +463,53 @@ mod tests {
             )),
             Projection::Skip("not_merged")
         );
+    }
+
+    #[test]
+    fn scoped_role_keys_are_unambiguous_and_bounded() {
+        assert_eq!(
+            scoped_role_key("sre", "pool-size").as_deref(),
+            Some("sre:pool-size")
+        );
+        assert_eq!(
+            scoped_role_key("sre", "api:pool-size").as_deref(),
+            Some("sre:api:pool-size")
+        );
+        assert_eq!(
+            split_role_key("sre:api:pool-size"),
+            Some(("sre", "api:pool-size"))
+        );
+        assert_eq!(scoped_role_key("sre:a", "b"), None);
+        assert_eq!(scoped_role_key("", "k"), None);
+        assert_eq!(scoped_role_key("sre", ""), None);
+        let too_long = "k".repeat(crate::MAX_KEY_LEN - 2);
+        assert_eq!(scoped_role_key("sre", &too_long), None);
+    }
+
+    #[test]
+    fn decision_and_procedure_require_a_valid_role_without_colon() {
+        let decision = json!({
+            "fact": "decision", "key": "pool-size", "title": "Pool de 20",
+            "about": {"kind": "service", "key": "api"}
+        });
+        let procedure = json!({"fact": "procedure", "key": "restart", "service": "api"});
+        for fact in [&decision, &procedure] {
+            assert_eq!(
+                project(&event(
+                    EventSource::Internal,
+                    facts::ASSERTED_KIND,
+                    json!({"fact": fact})
+                )),
+                Projection::Skip("missing_fields")
+            );
+            assert_eq!(
+                project(&event(
+                    EventSource::Internal,
+                    facts::ASSERTED_KIND,
+                    json!({"role": "sre:nested", "fact": fact})
+                )),
+                Projection::Skip("invalid_key")
+            );
+        }
     }
 }
