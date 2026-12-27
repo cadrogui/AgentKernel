@@ -699,6 +699,11 @@ pub(crate) struct CwdHints {
     pub(crate) secret_dir: bool,
     /// El `cwd` está en `/etc` o `/private/etc` (P2.4).
     pub(crate) etc_dir: bool,
+    /// Verdadero si combinar `cwd` con un operando relativo simple puede completar una regla de
+    /// [`is_secret_path_argv`] (almacén, ventana `.docker`/`.config`/`gcloud`/`etc`/`proc`, o
+    /// último segmento sensible para `.`). Obliga a evitar el atajo sin `resolve_lexical` para que
+    /// los caminos rápido y lento coincidan siempre.
+    pub(crate) argv_cwd_sensitive: bool,
 }
 
 impl Default for CwdHints {
@@ -708,6 +713,7 @@ impl Default for CwdHints {
             plain_write_ok: true,
             secret_dir: false,
             etc_dir: false,
+            argv_cwd_sensitive: false,
         }
     }
 }
@@ -743,11 +749,21 @@ impl CwdHints {
         });
         let secret_dir = is_secret_store_dir_parts(&raw_parts);
         let etc_dir = stripped.first() == Some(&"etc");
+        let argv_cwd_sensitive = secret_dir
+            || etc_dir
+            || stripped.first() == Some(&"proc")
+            || raw_parts
+                .iter()
+                .any(|p| matches!(*p, ".docker" | ".config" | "gcloud"))
+            || raw_parts
+                .last()
+                .is_some_and(|last| might_be_secret_argv_candidate(last));
         Self {
             has_exp,
             plain_write_ok,
             secret_dir,
             etc_dir,
+            argv_cwd_sensitive,
         }
     }
 }
@@ -1714,7 +1730,10 @@ pub(crate) fn classify_argv_secret_with_charge(
     let secret_dir_active = scope == ArgvSecretScope::LevelB
         && allow_secret_dir
         && (dir_state.argv_secret_dir || cwd_hints.secret_dir);
-    if !secret_dir_active && !might_be_secret_argv_candidate(candidate) {
+    if !secret_dir_active
+        && !cwd_hints.argv_cwd_sensitive
+        && !might_be_secret_argv_candidate(candidate)
+    {
         return None;
     }
     if secret_dir_active && !candidate.starts_with('/') && !is_excluded_argv_candidate(candidate) {
@@ -1735,9 +1754,15 @@ pub(crate) fn classify_argv_secret_with_charge(
     let slow = fast_path_disabled();
     let has_dd = has_dotdot_segment(candidate);
     let has_exp = has_target_expansion(candidate);
-    // Camino rápido sin `..`, sin expansión, sin `~` y sin `can_reach_root`: `is_secret_path_argv`
-    // ignora segmentos `.`, así que basta con evaluar `raw_lower`.
-    if !slow && !has_dd && !has_exp && !candidate.starts_with('~') && !dir_state.can_reach_root {
+    // Camino rápido sin `..`, sin expansión, sin `~`, sin `can_reach_root` y con `cwd` inocuo:
+    // `is_secret_path_argv` ignora segmentos `.`, así que basta con evaluar `raw_lower`.
+    if !slow
+        && !cwd_hints.argv_cwd_sensitive
+        && !has_dd
+        && !has_exp
+        && !candidate.starts_with('~')
+        && !dir_state.can_reach_root
+    {
         let raw_lower = candidate.to_ascii_lowercase();
         if is_secret_path_argv(&raw_lower, candidate, scope, etc_dir, ignore_ext) {
             return Some(Classification::new(
@@ -1777,10 +1802,8 @@ pub(crate) fn classify_argv_secret_with_charge(
     };
     let check = |p: &str| is_secret_path_argv(p, candidate, scope, etc_dir, ignore_ext);
     if check(&lex.rel)
-        || (check(&lex.full) && !lex.inside)
         || check(&raw_lower)
-        || lex.collapsed_one.as_deref().is_some_and(check)
-        || lex.collapsed_run.as_deref().is_some_and(check)
+        || lex.any_collapsed(check)
         || (floating_active && lex.floating_abs.as_deref().is_some_and(check))
         || cuts.proc_secret
         || (secret_dir_active && lex.is_rel_input && !is_excluded_argv_candidate(candidate))
