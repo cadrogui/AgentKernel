@@ -757,6 +757,43 @@ impl ClassifyCtx {
         }
     }
 
+    fn eval_argv_candidate(
+        &mut self,
+        candidate: &str,
+        scope: ArgvSecretScope,
+        allow_secret_dir: bool,
+        ignore_ext: bool,
+    ) -> Option<C> {
+        let cwd = self.cwd.as_deref();
+        let cwd_hints = self.cwd_hints;
+        let dir_state = self.dir_state;
+        let budget = &mut self.budget;
+        let exhausted = &mut self.exhausted;
+        tools::classify_argv_secret_with_charge(
+            candidate,
+            cwd,
+            cwd_hints,
+            dir_state,
+            scope,
+            allow_secret_dir,
+            ignore_ext,
+            |units| {
+                if *exhausted {
+                    return false;
+                }
+                let cost = units.max(1);
+                if cost > *budget {
+                    *budget = 0;
+                    *exhausted = true;
+                    false
+                } else {
+                    *budget -= cost;
+                    true
+                }
+            },
+        )
+    }
+
     fn enter(&mut self) -> bool {
         if self.exhausted || self.depth >= MAX_CLASSIFY_DEPTH {
             self.exhausted = true;
@@ -1019,6 +1056,7 @@ fn dir_state_for_cd_args(
         return DirState {
             left_cwd: true,
             secret_dir: false,
+            argv_secret_dir: false,
             hook_dir: false,
             can_reach_root: true,
             etc_dir: false,
@@ -1031,6 +1069,7 @@ fn dir_state_for_cd_args(
     let mut state = DirState {
         left_cwd: true,
         secret_dir: false,
+        argv_secret_dir: false,
         hook_dir: false,
         can_reach_root: false,
         etc_dir: false,
@@ -1087,6 +1126,7 @@ fn dir_state_for_unwrapped(
         "popd" | "source" | "." => DirState {
             left_cwd: true,
             secret_dir: false,
+            argv_secret_dir: false,
             hook_dir: false,
             can_reach_root: true,
             etc_dir: false,
@@ -1094,6 +1134,7 @@ fn dir_state_for_unwrapped(
         "eval" => DirState {
             left_cwd: true,
             secret_dir: false,
+            argv_secret_dir: false,
             hook_dir: false,
             can_reach_root: false,
             etc_dir: false,
@@ -1342,35 +1383,45 @@ fn is_argv_prose(s: &str, allow_space_path: bool) -> bool {
 /// contenidas en una palabra de `argv` (T-22c-2b-3b-3a): palabra entera, lado derecho de `=`
 /// (y pares `clave=valor` separados por `,`), sin `@` o `<` inicial cortando en `;`, opción corta
 /// con `@` pegado (`-d@.env`), y ambos lados de `origen:destino` cuando alguno empieza por `/`,
-/// `~` o `.`. Respeta las reglas de URLs y prosa.
-fn for_each_argv_candidate(word: &str, allow_space_path: bool, mut f: impl FnMut(&str)) {
-    fn emit_atom(s: &str, allow_space_path: bool, f: &mut impl FnMut(&str)) {
+/// `~` o `.`. Respeta las reglas de URLs y prosa, y corta en el primer acierto o agotamiento.
+fn find_argv_candidate<T>(
+    word: &str,
+    allow_space_path: bool,
+    mut f: impl FnMut(&str) -> Option<T>,
+) -> Option<T> {
+    fn emit_atom<T>(
+        s: &str,
+        allow_space_path: bool,
+        f: &mut impl FnMut(&str) -> Option<T>,
+    ) -> Option<T> {
         if s.is_empty() || is_argv_prose(s, allow_space_path) {
-            return;
+            return None;
         }
         if let Some(local) = strip_file_uri(s) {
             if !local.is_empty() && !is_argv_prose(local, allow_space_path) {
-                f(local);
+                return f(local);
             }
-            return;
+            return None;
         }
         if uri_scheme_end(s).is_some() {
-            return;
+            return None;
         }
         if let Some(rest) = s.strip_prefix('@').or_else(|| s.strip_prefix('<')) {
             let p = rest.split(';').next().unwrap_or(rest);
             if !p.is_empty() && !is_argv_prose(p, allow_space_path) {
                 if let Some(local) = strip_file_uri(p) {
                     if !local.is_empty() && !is_argv_prose(local, allow_space_path) {
-                        f(local);
+                        return f(local);
                     }
                 } else if uri_scheme_end(p).is_none() {
-                    f(p);
+                    return f(p);
                 }
             }
-            return;
+            return None;
         }
-        f(s);
+        if let Some(hit) = f(s) {
+            return Some(hit);
+        }
         if s.contains(':')
             && s.split(':')
                 .any(|seg| seg.starts_with('/') || seg.starts_with('~') || seg.starts_with('.'))
@@ -1380,17 +1431,25 @@ fn for_each_argv_candidate(word: &str, allow_space_path: bool, mut f: impl FnMut
                     continue;
                 }
                 if let Some(local) = strip_file_uri(seg) {
-                    if !local.is_empty() && !is_argv_prose(local, allow_space_path) {
-                        f(local);
+                    if !local.is_empty()
+                        && !is_argv_prose(local, allow_space_path)
+                        && let Some(hit) = f(local)
+                    {
+                        return Some(hit);
                     }
-                } else if uri_scheme_end(seg).is_none() {
-                    f(seg);
+                } else if uri_scheme_end(seg).is_none()
+                    && let Some(hit) = f(seg)
+                {
+                    return Some(hit);
                 }
             }
         }
+        None
     }
 
-    emit_atom(word, allow_space_path, &mut f);
+    if let Some(hit) = emit_atom(word, allow_space_path, &mut f) {
+        return Some(hit);
+    }
 
     // Opción corta con `@` pegado (`curl -d@.env`, `-F@.env;type=text/plain`).
     if word.starts_with('-')
@@ -1398,26 +1457,31 @@ fn for_each_argv_candidate(word: &str, allow_space_path: bool, mut f: impl FnMut
         && let Some(at_pos) = word.find('@')
         && at_pos >= 2
         && word[1..at_pos].bytes().all(|b| b.is_ascii_alphanumeric())
+        && let Some(hit) = emit_atom(&word[at_pos..], allow_space_path, &mut f)
     {
-        emit_atom(&word[at_pos..], allow_space_path, &mut f);
+        return Some(hit);
     }
 
     if let Some((lhs, rhs)) = word.split_once('=')
         && !lhs.is_empty()
         && !lhs.contains(char::is_whitespace)
     {
-        emit_atom(rhs, allow_space_path, &mut f);
+        if let Some(hit) = emit_atom(rhs, allow_space_path, &mut f) {
+            return Some(hit);
+        }
         if rhs.contains(',') {
             for item in rhs.split(',') {
                 if let Some((k, v)) = item.split_once('=')
                     && !k.is_empty()
                     && !k.contains(char::is_whitespace)
+                    && let Some(hit) = emit_atom(v, allow_space_path, &mut f)
                 {
-                    emit_atom(v, allow_space_path, &mut f);
+                    return Some(hit);
                 }
             }
         }
     }
+    None
 }
 
 /// Programas que nunca abren un archivo por `argv` (P2.1).
@@ -1805,13 +1869,13 @@ fn eval_argv_arg(
     scope: ArgvSecretScope,
     allow_secret_dir: bool,
     ignore_ext: bool,
-    ctx: &ClassifyCtx,
+    ctx: &mut ClassifyCtx,
 ) -> Option<C> {
     let dir_state = ctx.dir_state();
     let cwd_hints = ctx.cwd_hints();
     let secret_dir_active = scope == ArgvSecretScope::LevelB
         && allow_secret_dir
-        && (dir_state.secret_dir || cwd_hints.secret_dir);
+        && (dir_state.argv_secret_dir || cwd_hints.secret_dir);
     // Prefiltro O(len) sin asignaciones (T-22c-2b-3b-3a §6).
     if !secret_dir_active {
         let b0 = arg
@@ -1829,23 +1893,10 @@ fn eval_argv_arg(
             return None;
         }
     }
-    let cwd = ctx.cwd();
     let allow_space_path = scope == ArgvSecretScope::LevelB;
-    let mut hit: Option<C> = None;
-    for_each_argv_candidate(arg, allow_space_path, |cand| {
-        if hit.is_none() {
-            hit = tools::classify_argv_secret(
-                cand,
-                cwd,
-                cwd_hints,
-                dir_state,
-                scope,
-                allow_secret_dir,
-                ignore_ext,
-            );
-        }
-    });
-    hit
+    find_argv_candidate(arg, allow_space_path, |cand| {
+        ctx.eval_argv_candidate(cand, scope, allow_secret_dir, ignore_ext)
+    })
 }
 
 fn charge_arg(arg: &str, ctx: &mut ClassifyCtx) -> Option<C> {
@@ -2659,9 +2710,21 @@ fn argv_secret_floor_curl(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
     None
 }
 
+/// Resultado de un sub-evaluador de [`argv_secret_floor`] que puede delegar a un comando interno
+/// (`watch`, `docker`/`podman`/`nerdctl`, `kubectl`/`oc`). El bucle iterativo de
+/// [`argv_secret_floor_from_depth`] acota los saltos con `MAX_CLASSIFY_DEPTH` sin usar pila.
+enum FloorOutcome<'a> {
+    Done(Option<C>),
+    Delegate(&'a str, &'a [&'a str]),
+}
+
 /// `docker`/`podman`/`nerdctl`: evalúa sus opciones de archivo y volumen; en `run`/`create`/`exec`
 /// delega el comando interno tras `<imagen>`/`<contenedor>` a [`argv_secret_floor`] (P4).
-fn argv_secret_floor_container(program: &str, args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
+fn argv_secret_floor_container<'a>(
+    program: &str,
+    args: &'a [&'a str],
+    ctx: &mut ClassifyCtx,
+) -> FloorOutcome<'a> {
     const GLOBAL_VALUED: &[&str] = &["-H", "--host", "--context", "-l", "--log-level"];
     const RUN_VALUED: &[&str] = &[
         "-e",
@@ -2714,7 +2777,7 @@ fn argv_secret_floor_container(program: &str, args: &[&str], ctx: &mut ClassifyC
     while i < args.len() {
         let arg = args[i];
         if let Some(err) = charge_arg(arg, ctx) {
-            return Some(err);
+            return FloorOutcome::Done(Some(err));
         }
         if !after_dd {
             if arg == "--" {
@@ -2728,14 +2791,14 @@ fn argv_secret_floor_container(program: &str, args: &[&str], ctx: &mut ClassifyC
                     && let Some(&v) = args.get(i + 1)
                     && let Some(err) = charge_arg(v, ctx)
                 {
-                    return Some(err);
+                    return FloorOutcome::Done(Some(err));
                 }
                 i += skip;
                 continue;
             }
             if let Some((hit, step)) = check_file_input_opt(args, i, FILE_OPTS, ctx) {
                 if hit.is_some() {
-                    return hit;
+                    return FloorOutcome::Done(hit);
                 }
                 i += step;
                 continue;
@@ -2744,12 +2807,12 @@ fn argv_secret_floor_container(program: &str, args: &[&str], ctx: &mut ClassifyC
                 if GLOBAL_VALUED.contains(&arg) {
                     if let Some(&v) = args.get(i + 1) {
                         if let Some(err) = charge_arg(v, ctx) {
-                            return Some(err);
+                            return FloorOutcome::Done(Some(err));
                         }
                         if let Some(hit) =
                             eval_argv_arg(v, ArgvSecretScope::LevelA, false, false, ctx)
                         {
-                            return Some(hit);
+                            return FloorOutcome::Done(Some(hit));
                         }
                     }
                     i += 2;
@@ -2759,7 +2822,7 @@ fn argv_secret_floor_container(program: &str, args: &[&str], ctx: &mut ClassifyC
                     if let Some(hit) =
                         eval_argv_arg(arg, ArgvSecretScope::LevelA, false, false, ctx)
                     {
-                        return Some(hit);
+                        return FloorOutcome::Done(Some(hit));
                     }
                     i += 1;
                     continue;
@@ -2772,12 +2835,12 @@ fn argv_secret_floor_container(program: &str, args: &[&str], ctx: &mut ClassifyC
                 if RUN_VALUED.contains(&arg) {
                     if let Some(&v) = args.get(i + 1) {
                         if let Some(err) = charge_arg(v, ctx) {
-                            return Some(err);
+                            return FloorOutcome::Done(Some(err));
                         }
                         if let Some(hit) =
                             eval_argv_arg(v, ArgvSecretScope::LevelA, false, false, ctx)
                         {
-                            return Some(hit);
+                            return FloorOutcome::Done(Some(hit));
                         }
                     }
                     i += 2;
@@ -2787,7 +2850,7 @@ fn argv_secret_floor_container(program: &str, args: &[&str], ctx: &mut ClassifyC
                     if let Some(hit) =
                         eval_argv_arg(arg, ArgvSecretScope::LevelA, false, false, ctx)
                     {
-                        return Some(hit);
+                        return FloorOutcome::Done(Some(hit));
                     }
                     i += 1;
                     continue;
@@ -2795,13 +2858,13 @@ fn argv_secret_floor_container(program: &str, args: &[&str], ctx: &mut ClassifyC
                 // Primer posicional tras `run`/`create`/`exec`: `<imagen>`/`<contenedor>`.
                 // El comando interno siguiente decide por sí mismo (P4).
                 if let Some(hit) = eval_argv_arg(arg, ArgvSecretScope::LevelA, false, false, ctx) {
-                    return Some(hit);
+                    return FloorOutcome::Done(Some(hit));
                 }
                 if let Some(&inner_first) = args.get(i + 1) {
                     let inner_prog = inner_first.rsplit('/').next().unwrap_or(inner_first);
-                    return argv_secret_floor(inner_prog, &args[i + 2..], ctx);
+                    return FloorOutcome::Delegate(inner_prog, &args[i + 2..]);
                 }
-                return None;
+                return FloorOutcome::Done(None);
             }
         }
         let scope = if sub == Some("cp") && !arg.starts_with('-') {
@@ -2810,17 +2873,21 @@ fn argv_secret_floor_container(program: &str, args: &[&str], ctx: &mut ClassifyC
             ArgvSecretScope::LevelA
         };
         if let Some(hit) = eval_argv_arg(arg, scope, !arg.starts_with('-'), false, ctx) {
-            return Some(hit);
+            return FloorOutcome::Done(Some(hit));
         }
         i += 1;
     }
-    None
+    FloorOutcome::Done(None)
 }
 
 /// `kubectl`/`oc`: primera mitad del Nivel A por defecto (`StoreOnly`), Nivel B en `cp` y sus
 /// opciones de archivo (`-f`/`--filename`, `-k`/`--kustomize`, `--from-file`, `--from-env-file`),
 /// y delegación del comando interno en `exec --` (P2.3, P2.4, P4).
-fn argv_secret_floor_kubectl(program: &str, args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
+fn argv_secret_floor_kubectl<'a>(
+    program: &str,
+    args: &'a [&'a str],
+    ctx: &mut ClassifyCtx,
+) -> FloorOutcome<'a> {
     const FILE_OPTS: &[&str] = &[
         "-f",
         "--filename",
@@ -2834,18 +2901,18 @@ fn argv_secret_floor_kubectl(program: &str, args: &[&str], ctx: &mut ClassifyCtx
     while i < args.len() {
         let arg = args[i];
         if let Some(err) = charge_arg(arg, ctx) {
-            return Some(err);
+            return FloorOutcome::Done(Some(err));
         }
         if arg == "--" {
             if sub == Some("exec")
                 && let Some(&inner_first) = args.get(i + 1)
             {
                 let inner_prog = inner_first.rsplit('/').next().unwrap_or(inner_first);
-                return argv_secret_floor(inner_prog, &args[i + 2..], ctx);
+                return FloorOutcome::Delegate(inner_prog, &args[i + 2..]);
             }
             for &rest_arg in &args[i + 1..] {
                 if let Some(err) = charge_arg(rest_arg, ctx) {
-                    return Some(err);
+                    return FloorOutcome::Done(Some(err));
                 }
                 let scope = if sub == Some("cp") {
                     ArgvSecretScope::LevelB
@@ -2853,10 +2920,10 @@ fn argv_secret_floor_kubectl(program: &str, args: &[&str], ctx: &mut ClassifyCtx
                     ArgvSecretScope::StoreOnly
                 };
                 if let Some(hit) = eval_argv_arg(rest_arg, scope, true, false, ctx) {
-                    return Some(hit);
+                    return FloorOutcome::Done(Some(hit));
                 }
             }
-            return None;
+            return FloorOutcome::Done(None);
         }
         let skip = argv_exempt_option_skip(program, args, i);
         if skip > 0 {
@@ -2864,14 +2931,14 @@ fn argv_secret_floor_kubectl(program: &str, args: &[&str], ctx: &mut ClassifyCtx
                 && let Some(&v) = args.get(i + 1)
                 && let Some(err) = charge_arg(v, ctx)
             {
-                return Some(err);
+                return FloorOutcome::Done(Some(err));
             }
             i += skip;
             continue;
         }
         if let Some((hit, step)) = check_file_input_opt(args, i, FILE_OPTS, ctx) {
             if hit.is_some() {
-                return hit;
+                return FloorOutcome::Done(hit);
             }
             i += step;
             continue;
@@ -2887,11 +2954,11 @@ fn argv_secret_floor_kubectl(program: &str, args: &[&str], ctx: &mut ClassifyCtx
             ArgvSecretScope::StoreOnly
         };
         if let Some(hit) = eval_argv_arg(arg, scope, !arg.starts_with('-'), false, ctx) {
-            return Some(hit);
+            return FloorOutcome::Done(Some(hit));
         }
         i += 1;
     }
-    None
+    FloorOutcome::Done(None)
 }
 
 /// `gh`: `StoreOnly` por defecto; Nivel B en `gist create`, `release upload` (tras `<tag>`),
@@ -3075,13 +3142,13 @@ fn argv_secret_floor_git(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
 
 /// `watch [opts] <cmd> [args...]`: saltea las opciones propias de `watch` y delega el comando
 /// interno a [`argv_secret_floor`] para conservar las exenciones de §4 (`watch kubectl --kubeconfig …`).
-fn argv_secret_floor_watch(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
+fn argv_secret_floor_watch<'a>(args: &'a [&'a str], ctx: &mut ClassifyCtx) -> FloorOutcome<'a> {
     const WATCH_VALUED: &[&str] = &["-n", "--interval"];
     let mut i = 0;
     while i < args.len() {
         let arg = args[i];
         if let Some(err) = charge_arg(arg, ctx) {
-            return Some(err);
+            return FloorOutcome::Done(Some(err));
         }
         if arg == "--" {
             i += 1;
@@ -3091,7 +3158,7 @@ fn argv_secret_floor_watch(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
             if let Some(&v) = args.get(i + 1)
                 && let Some(err) = charge_arg(v, ctx)
             {
-                return Some(err);
+                return FloorOutcome::Done(Some(err));
             }
             i += 2;
             continue;
@@ -3102,9 +3169,11 @@ fn argv_secret_floor_watch(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
         }
         break;
     }
-    let &inner_first = args.get(i)?;
+    let Some(&inner_first) = args.get(i) else {
+        return FloorOutcome::Done(None);
+    };
     let inner_prog = inner_first.rsplit('/').next().unwrap_or(inner_first);
-    argv_secret_floor(inner_prog, &args[i + 1..], ctx)
+    FloorOutcome::Delegate(inner_prog, &args[i + 1..])
 }
 
 /// Helper único de piso `R3 secrets` por rutas de credenciales nombradas en `argv` en
@@ -3112,35 +3181,57 @@ fn argv_secret_floor_watch(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
 /// [`classify_unwrapped`] (que alimenta a [`classify_parsed_ctx`] y [`classify_command_ctx`]) y
 /// en el atajo `Container::Disposable` de `host_guard`.
 pub(crate) fn argv_secret_floor(program: &str, args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
-    if ctx.lex_mode() != LexMode::New || args.is_empty() {
-        return None;
-    }
-    if is_argv_secret_exempt_program(program, args) {
-        return None;
-    }
-    match program {
-        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => {
-            return argv_secret_floor_shell(args, ctx);
+    argv_secret_floor_from_depth(program, args, ctx, 0)
+}
+
+fn argv_secret_floor_from_depth<'a>(
+    mut program: &'a str,
+    mut args: &'a [&'a str],
+    ctx: &mut ClassifyCtx,
+    base_depth: usize,
+) -> Option<C> {
+    let mut hops = 0usize;
+    loop {
+        if ctx.lex_mode() != LexMode::New || args.is_empty() {
+            return None;
         }
-        "watch" => return argv_secret_floor_watch(args, ctx),
-        "find" => return argv_secret_floor_find(args, ctx),
-        "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "ugrep" => {
-            return argv_secret_floor_grep(program, args, ctx);
+        if is_argv_secret_exempt_program(program, args) {
+            return None;
         }
-        "sed" | "gsed" => return argv_secret_floor_sed(args, ctx),
-        "awk" | "gawk" | "mawk" | "nawk" | "busybox-awk" => {
-            return argv_secret_floor_awk(args, ctx);
+        let outcome = match program {
+            "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => {
+                return argv_secret_floor_shell(args, ctx);
+            }
+            "watch" => argv_secret_floor_watch(args, ctx),
+            "find" => return argv_secret_floor_find(args, ctx),
+            "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "ugrep" => {
+                return argv_secret_floor_grep(program, args, ctx);
+            }
+            "sed" | "gsed" => return argv_secret_floor_sed(args, ctx),
+            "awk" | "gawk" | "mawk" | "nawk" | "busybox-awk" => {
+                return argv_secret_floor_awk(args, ctx);
+            }
+            "jq" => return argv_secret_floor_jq_yq(false, args, ctx),
+            "yq" => return argv_secret_floor_jq_yq(true, args, ctx),
+            "git" => return argv_secret_floor_git(args, ctx),
+            "curl" => return argv_secret_floor_curl(args, ctx),
+            "docker" | "podman" | "nerdctl" => argv_secret_floor_container(program, args, ctx),
+            "kubectl" | "oc" => argv_secret_floor_kubectl(program, args, ctx),
+            "gh" => return argv_secret_floor_gh(args, ctx),
+            _ => break,
+        };
+        match outcome {
+            FloorOutcome::Done(res) => return res,
+            FloorOutcome::Delegate(inner_prog, inner_args) => {
+                hops += 1;
+                if ctx.depth.saturating_add(base_depth).saturating_add(hops) >= MAX_CLASSIFY_DEPTH {
+                    ctx.exhaust();
+                    return Some(C::new(R3, crate::RiskReason::Unknown, inner_prog));
+                }
+                program = inner_prog;
+                args = inner_args;
+            }
         }
-        "jq" => return argv_secret_floor_jq_yq(false, args, ctx),
-        "yq" => return argv_secret_floor_jq_yq(true, args, ctx),
-        "git" => return argv_secret_floor_git(args, ctx),
-        "curl" => return argv_secret_floor_curl(args, ctx),
-        "docker" | "podman" | "nerdctl" => {
-            return argv_secret_floor_container(program, args, ctx);
-        }
-        "kubectl" | "oc" => return argv_secret_floor_kubectl(program, args, ctx),
-        "gh" => return argv_secret_floor_gh(args, ctx),
-        _ => {}
     }
 
     let base_scope = if matches!(program, "aws" | "gcloud" | "az") {
@@ -3214,7 +3305,11 @@ pub(crate) fn argv_secret_floor(program: &str, args: &[&str], ctx: &mut Classify
 
 /// Conveniencia para evaluar [`argv_secret_floor`] sobre las palabras ya desenvueltas de un
 /// comando (usado en el atajo `Container::Disposable` de `host_guard`).
-pub(crate) fn argv_secret_floor_words(words: &[String], ctx: &mut ClassifyCtx) -> Option<C> {
+pub(crate) fn argv_secret_floor_words(
+    words: &[String],
+    base_depth: usize,
+    ctx: &mut ClassifyCtx,
+) -> Option<C> {
     let mode = ctx.lex_mode();
     if mode != LexMode::New || words.is_empty() {
         return None;
@@ -3226,7 +3321,7 @@ pub(crate) fn argv_secret_floor_words(words: &[String], ctx: &mut ClassifyCtx) -
         };
         let program = first.rsplit('/').next().unwrap_or(first);
         let args: Vec<&str> = u.words[1..].iter().map(String::as_str).collect();
-        if let Some(c) = argv_secret_floor(program, &args, ctx) {
+        if let Some(c) = argv_secret_floor_from_depth(program, &args, ctx, base_depth) {
             return Some(c);
         }
     }

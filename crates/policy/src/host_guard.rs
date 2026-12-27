@@ -438,7 +438,7 @@ fn check_parsed_depth(
             && container(&only.words, mode) == Some(Container::Disposable)
         {
             let rfloor = redirect_floor(&only.redirects, classify_ctx);
-            let afloor = argv_secret_floor_words(&only.words, classify_ctx);
+            let afloor = argv_secret_floor_words(&only.words, depth, classify_ctx);
             if classify_ctx.is_exhausted() {
                 return HostVerdict::Deny(BUDGET_EXHAUSTED_REASON.to_owned());
             }

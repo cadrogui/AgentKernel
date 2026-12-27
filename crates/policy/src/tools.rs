@@ -636,7 +636,7 @@ pub fn classify_write(tool: &str, path: Option<&str>, cwd: Option<&str>) -> Clas
 }
 
 /// Cantidad de combinaciones de [`DirState`] para indexar cachés sin alocar claves.
-pub(crate) const DIR_STATE_BUCKETS: usize = 32;
+pub(crate) const DIR_STATE_BUCKETS: usize = 64;
 
 /// Estado de directorio acumulado por nivel de evaluación del clasificador de comandos (T-22c-2b-3b-1, D2).
 /// Independiente del orden dentro de un nivel y heredado hacia niveles anidados (`sh -c`, `eval`, …).
@@ -645,8 +645,13 @@ pub(crate) struct DirState {
     /// El nivel contiene `cd`, `pushd`, `popd`, `eval`, `source` o `.`: un destino relativo no se
     /// puede probar dentro de `cwd`.
     pub(crate) left_cwd: bool,
-    /// Algún `cd`/`pushd` del nivel entra en un directorio de credenciales (`is_secret_path`).
+    /// Algún `cd`/`pushd` del nivel entra en un directorio de credenciales (`is_secret_path`),
+    /// usado en redirecciones de lectura/escritura.
     pub(crate) secret_dir: bool,
+    /// Algún `cd`/`pushd` del nivel entra en un almacén dedicado de credenciales
+    /// (`is_secret_store_dir`: `.ssh`, `.aws`, `.kube`, `.gnupg`, `.azure`, `.config/gcloud`),
+    /// usado en el Nivel B de `argv` sin generar falsos positivos en subcarpetas del proyecto.
+    pub(crate) argv_secret_dir: bool,
     /// Algún `cd`/`pushd` del nivel entra en `.git`, `.github`, sus hooks/workflows o `/dev`.
     pub(crate) hook_dir: bool,
     /// El nivel (o un ancestro) tiene un cambio de directorio que puede dejar en `/` o en una
@@ -663,19 +668,21 @@ impl DirState {
         Self {
             left_cwd: self.left_cwd || other.left_cwd,
             secret_dir: self.secret_dir || other.secret_dir,
+            argv_secret_dir: self.argv_secret_dir || other.argv_secret_dir,
             hook_dir: self.hook_dir || other.hook_dir,
             can_reach_root: self.can_reach_root || other.can_reach_root,
             etc_dir: self.etc_dir || other.etc_dir,
         }
     }
 
-    /// Índice compacto en `0..32` para indexar cachés sin alocar claves.
+    /// Índice compacto en `0..64` para indexar cachés sin alocar claves.
     pub(crate) const fn index(self) -> usize {
         (self.left_cwd as usize)
             | ((self.secret_dir as usize) << 1)
             | ((self.hook_dir as usize) << 2)
             | ((self.can_reach_root as usize) << 3)
             | ((self.etc_dir as usize) << 4)
+            | ((self.argv_secret_dir as usize) << 5)
     }
 }
 
@@ -734,23 +741,7 @@ impl CwdHints {
                     | "library"
             ) || p.starts_with("gcloud")
         });
-        let secret_dir = raw_parts
-            .iter()
-            .any(|p| matches!(*p, ".ssh" | ".aws" | ".kube" | ".gnupg" | ".azure"))
-            || raw_parts.windows(2).any(|w| {
-                matches!(
-                    w,
-                    [".config", "gcloud"]
-                        | [
-                            "gcloud",
-                            "credentials.db"
-                                | "access_tokens.db"
-                                | "application_default_credentials.json"
-                                | "legacy_credentials"
-                                | "configurations"
-                        ]
-                )
-            });
+        let secret_dir = is_secret_store_dir_parts(&raw_parts);
         let etc_dir = stripped.first() == Some(&"etc");
         Self {
             has_exp,
@@ -1649,9 +1640,38 @@ pub(crate) fn classify_redirect_read(
     None
 }
 
+/// Almacenes dedicados de credenciales (Nivel A) que elevan operandos relativos del Nivel B
+/// cuando el proceso está en ese directorio (`cwd` o `cd`). No incluye subcarpetas de código ni
+/// documentación como `credentials`, `shadow`, `.docker` ni `docs/gcloud`.
+fn is_secret_store_dir_parts(parts: &[&str]) -> bool {
+    parts
+        .iter()
+        .any(|p| matches!(*p, ".ssh" | ".aws" | ".kube" | ".gnupg" | ".azure"))
+        || parts.windows(2).any(|w| {
+            matches!(
+                w,
+                [".config", "gcloud"]
+                    | [
+                        "gcloud",
+                        "credentials.db"
+                            | "access_tokens.db"
+                            | "application_default_credentials.json"
+                            | "legacy_credentials"
+                            | "configurations"
+                    ]
+            )
+        })
+}
+
+fn is_secret_store_dir(path: &str) -> bool {
+    let parts = components(path);
+    is_secret_store_dir_parts(&parts)
+}
+
 /// Piso de riesgo léxico para una ruta candidata extraída de `argv` en `Bash` (T-22c-2b-3b-3a ronda 2).
 /// Usa [`is_secret_path_argv`] con alcance [`ArgvSecretScope`] y prefiltro sin asignaciones.
 /// `allow_secret_dir` es verdadero solo cuando la palabra de `argv` no era una opción (`-…`).
+#[cfg(test)]
 pub(crate) fn classify_argv_secret(
     candidate: &str,
     cwd: Option<&str>,
@@ -1661,13 +1681,39 @@ pub(crate) fn classify_argv_secret(
     allow_secret_dir: bool,
     ignore_ext: bool,
 ) -> Option<Classification> {
+    classify_argv_secret_with_charge(
+        candidate,
+        cwd,
+        cwd_hints,
+        dir_state,
+        scope,
+        allow_secret_dir,
+        ignore_ext,
+        |_| true,
+    )
+}
+
+/// Variante presupuestada de [`classify_argv_secret`]: cobra el trabajo proporcional a
+/// `|cwd| + |candidate|` cada vez que entra a `resolve_lexical` (fallando cerrado a `R3 Unknown`
+/// si se agota el presupuesto).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_argv_secret_with_charge(
+    candidate: &str,
+    cwd: Option<&str>,
+    cwd_hints: CwdHints,
+    dir_state: DirState,
+    scope: ArgvSecretScope,
+    allow_secret_dir: bool,
+    ignore_ext: bool,
+    mut charge: impl FnMut(usize) -> bool,
+) -> Option<Classification> {
     if candidate.is_empty() {
         return None;
     }
     // P2.5: directorio de credenciales activo (por `cd` del nivel o por `cwd`) aplica solo como Nivel B.
     let secret_dir_active = scope == ArgvSecretScope::LevelB
         && allow_secret_dir
-        && (dir_state.secret_dir || cwd_hints.secret_dir);
+        && (dir_state.argv_secret_dir || cwd_hints.secret_dir);
     if !secret_dir_active && !might_be_secret_argv_candidate(candidate) {
         return None;
     }
@@ -1703,6 +1749,19 @@ pub(crate) fn classify_argv_secret(
         return None;
     }
     let need_collapsed = slow || (has_dd && (has_exp || cwd_hints.has_exp));
+    let work_mult = if need_collapsed { 3 } else { 1 };
+    let work = cwd
+        .map_or(0, str::len)
+        .saturating_add(candidate.len())
+        .max(64)
+        .saturating_mul(work_mult);
+    if !charge(work) {
+        return Some(Classification::new(
+            RiskClass::R3,
+            RiskReason::Unknown,
+            candidate,
+        ));
+    }
     let lex = resolve_lexical(candidate, cwd, dir_state.can_reach_root, need_collapsed);
     let raw_lower = candidate.to_ascii_lowercase();
     let rel_can_reach_root = lex.is_rel_input && (dir_state.can_reach_root || lex.always_floating);
@@ -1754,6 +1813,7 @@ pub(crate) fn classify_dir_change(
         return DirState {
             left_cwd: true,
             secret_dir: false,
+            argv_secret_dir: false,
             hook_dir: false,
             can_reach_root: false,
             etc_dir: false,
@@ -1763,6 +1823,7 @@ pub(crate) fn classify_dir_change(
         return DirState {
             left_cwd: true,
             secret_dir: false,
+            argv_secret_dir: false,
             hook_dir: false,
             can_reach_root: true,
             etc_dir: false,
@@ -1794,6 +1855,12 @@ pub(crate) fn classify_dir_change(
         || is_secret_path(&raw_lower)
         || lex.any_collapsed(is_secret_path)
         || (floating_active && lex.floating_abs.as_deref().is_some_and(is_secret_path))
+        || cuts.proc_secret;
+    let argv_secret_dir = is_secret_store_dir(&lex.rel)
+        || is_secret_store_dir(&lex.full)
+        || is_secret_store_dir(&raw_lower)
+        || lex.any_collapsed(is_secret_store_dir)
+        || (floating_active && lex.floating_abs.as_deref().is_some_and(is_secret_store_dir))
         || cuts.proc_secret;
     let etc_dir = (lex.is_abs
         && (is_etc_dir_path(&lex.full) || lex.any_collapsed(is_etc_dir_path)))
@@ -1849,6 +1916,7 @@ pub(crate) fn classify_dir_change(
     DirState {
         left_cwd: true,
         secret_dir,
+        argv_secret_dir,
         hook_dir,
         can_reach_root: target_can_reach_root,
         etc_dir,
@@ -1864,6 +1932,7 @@ mod argv_secret_tests {
         let st = DirState {
             left_cwd: true,
             secret_dir: true,
+            argv_secret_dir: true,
             hook_dir: false,
             can_reach_root: false,
             etc_dir: false,

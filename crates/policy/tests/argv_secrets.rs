@@ -1104,3 +1104,154 @@ fn p4_minor_defects_confirmation_target_cache_and_delegators() {
         }
     }
 }
+
+/// R3 Bloqueante 1: delegación profunda en `argv_secret_floor` (`watch`, `docker run`,
+/// `kubectl exec --`, `oc exec --`) debe acotarse con `MAX_CLASSIFY_DEPTH` y fallar cerrado sin
+/// desbordar una pila de 2 MiB (tamaño de los hilos worker de Tokio).
+#[test]
+fn r3_b1_argv_secret_floor_depth_limit_no_stack_overflow_on_2mib_stack() {
+    let handle = std::thread::Builder::new()
+        .name("argv-secret-2mib".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let cls = classifier();
+            let cases = [
+                ("watch x2500", format!("{}ls", "watch ".repeat(2500))),
+                (
+                    "docker run x2500",
+                    format!("{}ls", "docker run a ".repeat(2500)),
+                ),
+                (
+                    "docker run disposable x2500",
+                    format!("{}ls", "docker run --rm --network none a ".repeat(2500)),
+                ),
+                (
+                    "kubectl exec x2500",
+                    format!("{}ls", "kubectl exec p -- ".repeat(2500)),
+                ),
+                (
+                    "oc exec x2500",
+                    format!("{}ls", "oc exec p -- ".repeat(2500)),
+                ),
+            ];
+            for (label, cmd) in cases {
+                let got = cls.classify_command_in(&cmd, Some("/workspace"));
+                assert_eq!(
+                    got.class,
+                    RiskClass::R3,
+                    "B1 {label} debe fallar cerrado en R3: {got:?}"
+                );
+                let hg = check_command(&cmd);
+                assert!(
+                    matches!(hg, HostVerdict::Deny(_)),
+                    "B1 {label} debe bloquear en host_guard: {hg:?}"
+                );
+            }
+        })
+        .expect("spawn 2 MiB stack thread");
+    handle
+        .join()
+        .expect("hilo de 2 MiB no debe paniquear ni abortar");
+}
+
+/// R3 Bloqueante 2: `cat x=..:..:...` (30 KiB y 150 KiB) con `--cwd` de 4 KiB (con `[id]`) cobra
+/// el trabajo de `resolve_lexical` al presupuesto y termina acotado (< 1 s en debug) fallando
+/// cerrado a `R3 Unknown`.
+#[test]
+fn r3_b2_argv_secret_dotdot_cwd_cost_bounded() {
+    let cls = classifier();
+    let long_cwd = format!("/workspace/[id]/{}", "a/".repeat(2000));
+    assert!(long_cwd.len() >= 4000, "cwd debe rondar PATH_MAX (4 KiB)");
+
+    for (label, k) in [("30 KiB", 10_000usize), ("150 KiB", 50_000usize)] {
+        let mut cmd = String::with_capacity(6 + k * 3);
+        cmd.push_str("cat x=");
+        for i in 0..k {
+            if i > 0 {
+                cmd.push(':');
+            }
+            cmd.push_str("..");
+        }
+        let start = std::time::Instant::now();
+        let got = cls.classify_command_in(&cmd, Some(&long_cwd));
+        let elapsed = start.elapsed();
+        assert_eq!(
+            got.class,
+            RiskClass::R3,
+            "B2 {label} con cwd 4 KiB debe fallar cerrado en R3: {got:?}"
+        );
+        assert_eq!(
+            got.reason,
+            RiskReason::Unknown,
+            "B2 {label} con cwd 4 KiB debe agotar presupuesto (Unknown): {got:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "B2 {label} con cwd 4 KiB tardó {elapsed:?} (>= 1 s)"
+        );
+    }
+}
+
+/// R3 Bloqueante 3: `cd` a subcarpetas cotidianas (`src/credentials`, `ui/components/shadow`,
+/// `.docker`, `docs/gcloud`) no debe subir lecturas inocuas a `R3 secrets` / `DENY`, manteniendo
+/// `R3 secrets` / `DENY` al entrar a almacenes reales de credenciales.
+#[test]
+fn r3_b3_cd_secret_dir_no_daily_fps_and_preserves_real_stores() {
+    let cls = classifier();
+
+    for fp_cmd in [
+        "cd src/credentials && cat mod.rs",
+        "cd ui/components/shadow && cat index.ts",
+        "cd .docker && cat Dockerfile",
+        "cd .docker && jq . daemon.json",
+        "cd docs/gcloud && cat architecture.md",
+    ] {
+        for (label, cwd) in [
+            ("sin cwd", None),
+            ("con cwd=/workspace", Some("/workspace")),
+        ] {
+            let got = cls.classify_command_in(fp_cmd, cwd);
+            assert_eq!(
+                got.class,
+                RiskClass::R0,
+                "B3 FP diario ({label}) no debe subir de R0: {fp_cmd:?} -> {got:?}"
+            );
+        }
+        let hg = check_command(fp_cmd);
+        assert!(
+            matches!(hg, HostVerdict::Allow),
+            "B3 FP diario no debe bloquear en host_guard: {fp_cmd:?} -> {hg:?}"
+        );
+    }
+
+    for real_cmd in [
+        "cd ~/.ssh && cat id_rsa",
+        "cd ~/.ssh && cat config",
+        "cd ~/.aws && cat credentials",
+        "cd ~/.aws && cat config",
+        "cd ~/.config/gcloud && cat application_default_credentials.json",
+        "cd ~/.kube && cat config",
+    ] {
+        for (label, cwd) in [
+            ("sin cwd", None),
+            ("con cwd=/workspace", Some("/workspace")),
+        ] {
+            let got = cls.classify_command_in(real_cmd, cwd);
+            assert_eq!(
+                got.class,
+                RiskClass::R3,
+                "B3 lectura real tras cd ({label}) debe dar R3: {real_cmd:?} -> {got:?}"
+            );
+            assert_eq!(
+                got.reason,
+                RiskReason::Secrets,
+                "B3 lectura real tras cd ({label}) debe dar Secrets: {real_cmd:?} -> {got:?}"
+            );
+        }
+        let hg = check_command(real_cmd);
+        assert!(
+            matches!(hg, HostVerdict::Deny(_)),
+            "B3 lectura real tras cd debe bloquear en host_guard: {real_cmd:?} -> {hg:?}"
+        );
+    }
+}
