@@ -165,28 +165,22 @@ async fn seed(app: &PgPool, tenant: TenantId) -> EventId {
             "fix: token ghs_filtradoEnElMensaje99 rotado",
         ),
     ] {
-        // E12-S1: el del minuto 50 llega de GitLab, con su formato normalizado (`forced` nulo,
-        // URL de GitLab): entra igual al paquete.
-        let (source, payload) = if minute == 50 {
-            (
-                EventSource::Gitlab,
-                json!({
-                    "ref": "refs/heads/main", "forced": null, "commit_count": 2,
-                    "head_commit": {"id": sha, "message": message,
-                                    "url": "https://gitlab.example.com/acme/api/-/commit/x"},
-                    "project_id": 15, "sender": "mcarozzi",
-                }),
-            )
-        } else {
-            (
-                EventSource::Github,
-                json!({
-                    "ref": "refs/heads/main", "forced": false, "commit_count": 2,
-                    "head_commit": {"id": sha, "message": message, "url": null},
-                }),
-            )
-        };
-        emit(app, tenant, minute, source, "push", repo.clone(), payload).await;
+        // RH-27: el servicio `api` afirma `built_from: acme/api` (compatibilidad GitHub), así
+        // que sus pushes provienen de GitHub; el aislamiento con GitLab se prueba aparte.
+        let payload = json!({
+            "ref": "refs/heads/main", "forced": false, "commit_count": 2,
+            "head_commit": {"id": sha, "message": message, "url": null},
+        });
+        emit(
+            app,
+            tenant,
+            minute,
+            EventSource::Github,
+            "push",
+            repo.clone(),
+            payload,
+        )
+        .await;
     }
     emit(
         app,
@@ -763,6 +757,220 @@ async fn package_redacts_composite_secrets_and_valid_key_fields(pool: PgPool) {
             .commits_since_last_healthy
             .first()
             .map(|c| c.repo.as_str()),
-        Some("acme/[REDACTED]")
+        Some("github:acme/[REDACTED]")
     );
+}
+
+/// RH-27 (H33): un push de GitLab para `org/app` nunca se suma al paquete de incidente de un
+/// servicio construido desde GitHub `org/app` (ni al revés), manteniendo compatibilidad con
+/// `built_from` heredado sin prefijo de forja (que apunta a GitHub).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn incident_package_isolates_github_and_gitlab_pushes_for_same_repo_name(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let tenant = TenantId::from_uuid(Uuid::now_v7());
+
+    // Dos servicios con el mismo nombre de repo en forjas distintas: `svc-gh` usa la forma
+    // heredada sin prefijo (`org/app` → `github:org/app`) y `svc-gl` usa `gitlab:org/app`.
+    for (service, repo) in [("svc-gh", "org/app"), ("svc-gl", "gitlab:org/app")] {
+        let payload = json!({
+            "issue_id": Uuid::now_v7(),
+            "run_id": Uuid::now_v7(),
+            "role": "sre",
+            "index": 1,
+            "fact": {"fact": "built_from", "service": service, "repo": repo},
+        });
+        emit(
+            &app,
+            tenant,
+            10,
+            EventSource::Internal,
+            "world.asserted",
+            Subject::default(),
+            payload,
+        )
+        .await;
+    }
+
+    let same_repo = Subject {
+        repo: Some("org/app".to_owned()),
+        ..Subject::default()
+    };
+    emit(
+        &app,
+        tenant,
+        40,
+        EventSource::Github,
+        "push",
+        same_repo.clone(),
+        json!({
+            "ref": "refs/heads/main",
+            "forced": false,
+            "commit_count": 1,
+            "head_commit": {"id": "111111111111aaaa", "message": "gh: cambio en github", "url": null},
+        }),
+    )
+    .await;
+    emit(
+        &app,
+        tenant,
+        50,
+        EventSource::Gitlab,
+        "push",
+        same_repo,
+        json!({
+            "ref": "refs/heads/main",
+            "forced": null,
+            "commit_count": 2,
+            "head_commit": {
+                "id": "222222222222bbbb",
+                "message": "gl: cambio en gitlab",
+                "url": "https://gitlab.example.com/org/app/-/commit/222222222222bbbb",
+            },
+            "project_id": 15,
+            "sender": "mcarozzi",
+        }),
+    )
+    .await;
+
+    let gh_alert_id = emit(
+        &app,
+        tenant,
+        100,
+        EventSource::Alertmanager,
+        "alert.firing",
+        Subject {
+            service: Some("svc-gh".into()),
+            env: Some("prod".into()),
+            fingerprint: Some("fp-gh".into()),
+            ..Subject::default()
+        },
+        alert_payload("critical"),
+    )
+    .await;
+    let gl_alert_id = emit(
+        &app,
+        tenant,
+        100,
+        EventSource::Alertmanager,
+        "alert.firing",
+        Subject {
+            service: Some("svc-gl".into()),
+            env: Some("prod".into()),
+            fingerprint: Some("fp-gl".into()),
+            ..Subject::default()
+        },
+        alert_payload("critical"),
+    )
+    .await;
+
+    let gh_issue = {
+        let mut conn = app.acquire().await.unwrap();
+        issues::create(
+            &mut conn,
+            &issues::NewIssue {
+                tenant_id: tenant,
+                objective_id: None,
+                title: "Incidente crítico: HighErrorRate en svc-gh".into(),
+                body: String::new(),
+                priority: 100,
+                risk_class: RiskClass::R2,
+                fingerprint: Some("alert:fp-gh".into()),
+                role: "sre".into(),
+                correlation_id: CorrelationId::from_uuid(Uuid::now_v7()),
+                created_from_event: Some(gh_alert_id),
+                max_attempts: 1,
+                max_pending_reentries: 1,
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    };
+    let gl_issue = {
+        let mut conn = app.acquire().await.unwrap();
+        issues::create(
+            &mut conn,
+            &issues::NewIssue {
+                tenant_id: tenant,
+                objective_id: None,
+                title: "Incidente crítico: HighErrorRate en svc-gl".into(),
+                body: String::new(),
+                priority: 100,
+                risk_class: RiskClass::R2,
+                fingerprint: Some("alert:fp-gl".into()),
+                role: "sre".into(),
+                correlation_id: CorrelationId::from_uuid(Uuid::now_v7()),
+                created_from_event: Some(gl_alert_id),
+                max_attempts: 1,
+                max_pending_reentries: 1,
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    };
+    let (gh_origin, gl_origin) = {
+        let mut conn = app.acquire().await.unwrap();
+        (
+            events::get(&mut conn, gh_alert_id).await.unwrap().unwrap(),
+            events::get(&mut conn, gl_alert_id).await.unwrap().unwrap(),
+        )
+    };
+
+    let gh_built = ak_enricher::build(
+        &app,
+        IssueRef {
+            id: gh_issue,
+            tenant,
+            fingerprint: Some("alert:fp-gh"),
+        },
+        &gh_origin,
+        at(120),
+        &EnrichConfig::offline(),
+        &|s| s.to_owned(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(gh_built.package.commits_since_last_healthy.len(), 1);
+    assert_eq!(
+        gh_built.package.commits_since_last_healthy[0].repo,
+        "github:org/app"
+    );
+    assert_eq!(
+        gh_built.package.commits_since_last_healthy[0]
+            .head
+            .as_deref(),
+        Some("111111111111")
+    );
+    assert!(!gh_built.text.contains("gl: cambio en gitlab"));
+
+    let gl_built = ak_enricher::build(
+        &app,
+        IssueRef {
+            id: gl_issue,
+            tenant,
+            fingerprint: Some("alert:fp-gl"),
+        },
+        &gl_origin,
+        at(120),
+        &EnrichConfig::offline(),
+        &|s| s.to_owned(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(gl_built.package.commits_since_last_healthy.len(), 1);
+    assert_eq!(
+        gl_built.package.commits_since_last_healthy[0].repo,
+        "gitlab:org/app"
+    );
+    assert_eq!(
+        gl_built.package.commits_since_last_healthy[0]
+            .head
+            .as_deref(),
+        Some("222222222222")
+    );
+    assert!(!gl_built.package.commits_since_last_healthy[0].forced);
+    assert!(!gl_built.text.contains("gh: cambio en github"));
 }

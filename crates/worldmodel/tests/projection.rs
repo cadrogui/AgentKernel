@@ -311,7 +311,7 @@ async fn rebuilding_from_scratch_gives_the_incremental_graph(pool: PgPool) {
     };
     assert_eq!(keys(NodeKind::Service), vec!["api", "db", "web"]);
     assert_eq!(keys(NodeKind::Env), vec!["prod", "staging"]);
-    assert_eq!(keys(NodeKind::Repo), vec!["acme/api"]);
+    assert_eq!(keys(NodeKind::Repo), vec!["github:acme/api"]);
     assert_eq!(keys(NodeKind::Deploy).len(), 7);
     assert_eq!(
         keys(NodeKind::Incident),
@@ -338,7 +338,7 @@ async fn rebuilding_from_scratch_gives_the_incremental_graph(pool: PgPool) {
     assert!(
         edges
             .iter()
-            .any(|e| e.rel == Rel::DeploysTo && e.from.key == "acme/api")
+            .any(|e| e.rel == Rel::DeploysTo && e.from.key == "github:acme/api")
     );
 }
 
@@ -466,7 +466,7 @@ async fn the_citation_is_bounded_and_cites_events(pool: PgPool) {
         "{text}"
     );
     assert!(text.contains("afirmado por un agente"), "{text}");
-    assert!(text.contains("Repo acme/api:"), "{text}");
+    assert!(text.contains("Repo github:acme/api:"), "{text}");
     assert!(!text.contains("ignorá"), "{text}");
     assert_eq!(
         text.lines().filter(|l| l.starts_with("- deploy:")).count(),
@@ -800,4 +800,127 @@ async fn noisy_role_prunes_only_its_own_decisions_and_procedures(pool: PgPool) {
             .digest,
         incremental
     );
+}
+
+/// RH-27 (H33): GitHub `org/app` y GitLab `org/app` coexisten en el modelo del mundo bajo claves
+/// separadas (`github:org/app` y `gitlab:org/app`), sin mezclar nodos, aristas ni citas.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn github_and_gitlab_same_repo_name_stay_isolated_in_world_model(pool: PgPool) {
+    let app = app_pool(&pool).await;
+    let mut log = Log::new();
+
+    let same_repo = Subject {
+        repo: Some("org/app".to_owned()),
+        ..Subject::default()
+    };
+    log.emit(
+        &app,
+        EventSource::Github,
+        "push",
+        same_repo.clone(),
+        json!({"ref": "refs/heads/main"}),
+    )
+    .await;
+    log.emit(
+        &app,
+        EventSource::Gitlab,
+        "push",
+        same_repo.clone(),
+        json!({"ref": "refs/heads/main"}),
+    )
+    .await;
+    log.emit(
+        &app,
+        EventSource::Github,
+        "deployment_status.success",
+        Subject {
+            env: Some("prod-gh".to_owned()),
+            ..same_repo.clone()
+        },
+        json!({"state": "success"}),
+    )
+    .await;
+    log.emit(
+        &app,
+        EventSource::Gitlab,
+        "deployment_status.success",
+        Subject {
+            env: Some("prod-gl".to_owned()),
+            ..same_repo
+        },
+        json!({"state": "success"}),
+    )
+    .await;
+    // Un hecho heredado sin prefijo (`org/app`) se normaliza a `github:org/app`; uno explícito de
+    // GitLab apunta a `gitlab:org/app`.
+    log.assert(
+        &app,
+        json!({"fact": "built_from", "service": "svc-gh", "repo": "org/app"}),
+    )
+    .await;
+    log.assert(
+        &app,
+        json!({"fact": "built_from", "service": "svc-gl", "repo": "gitlab:org/app"}),
+    )
+    .await;
+
+    bus::catch_up(&app, &WorldConsumer, 50).await.unwrap();
+
+    let mut conn = app.acquire().await.unwrap();
+    let (nodes, edges) = repo::dump(&mut conn, log.tenant).await.unwrap();
+    let repo_keys: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.node.kind == NodeKind::Repo)
+        .map(|n| n.node.key.as_str())
+        .collect();
+    assert_eq!(repo_keys, vec!["github:org/app", "gitlab:org/app"]);
+
+    assert!(edges.iter().any(|e| {
+        e.rel == Rel::DeploysTo && e.from.key == "github:org/app" && e.to.key == "prod-gh"
+    }));
+    assert!(edges.iter().any(|e| {
+        e.rel == Rel::DeploysTo && e.from.key == "gitlab:org/app" && e.to.key == "prod-gl"
+    }));
+    assert!(!edges.iter().any(|e| {
+        e.rel == Rel::DeploysTo && e.from.key == "github:org/app" && e.to.key == "prod-gl"
+    }));
+    assert!(!edges.iter().any(|e| {
+        e.rel == Rel::DeploysTo && e.from.key == "gitlab:org/app" && e.to.key == "prod-gh"
+    }));
+
+    let gh_cite = ak_worldmodel::cite(
+        &mut conn,
+        log.tenant,
+        &Anchor {
+            service: None,
+            repo: Some("github:org/app".to_owned()),
+        },
+        at(60),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(gh_cite.contains("Repo github:org/app:"), "{gh_cite}");
+    assert!(gh_cite.contains("prod-gh"), "{gh_cite}");
+    assert!(gh_cite.contains("svc-gh"), "{gh_cite}");
+    assert!(!gh_cite.contains("prod-gl"), "{gh_cite}");
+    assert!(!gh_cite.contains("svc-gl"), "{gh_cite}");
+
+    let gl_cite = ak_worldmodel::cite(
+        &mut conn,
+        log.tenant,
+        &Anchor {
+            service: None,
+            repo: Some("gitlab:org/app".to_owned()),
+        },
+        at(60),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(gl_cite.contains("Repo gitlab:org/app:"), "{gl_cite}");
+    assert!(gl_cite.contains("prod-gl"), "{gl_cite}");
+    assert!(gl_cite.contains("svc-gl"), "{gl_cite}");
+    assert!(!gl_cite.contains("prod-gh"), "{gl_cite}");
+    assert!(!gl_cite.contains("svc-gh"), "{gl_cite}");
 }

@@ -102,6 +102,8 @@ enum KindPattern {
     Exact(String),
     /// `prefijo.*`
     Prefix(String),
+    /// `*` (solo `action = "ignore"` con `source` explícita, RH-27)
+    Any,
 }
 
 impl KindPattern {
@@ -109,14 +111,17 @@ impl KindPattern {
         if text.is_empty() {
             return Err("kind vacío".into());
         }
+        if text == "*" {
+            return Ok(Self::Any);
+        }
         match text.strip_suffix(".*") {
             Some(prefix) if !prefix.is_empty() && !prefix.contains('*') => {
                 Ok(Self::Prefix(format!("{prefix}.")))
             }
             Some(_) => Err(format!("kind inválido {text:?}")),
-            None if text.contains('*') => {
-                Err(format!("kind inválido {text:?}: '*' solo como '.*' final"))
-            }
+            None if text.contains('*') => Err(format!(
+                "kind inválido {text:?}: '*' solo como '.*' final o '*'"
+            )),
             None => Ok(Self::Exact(text.to_owned())),
         }
     }
@@ -125,6 +130,7 @@ impl KindPattern {
         match self {
             Self::Exact(exact) => kind == exact,
             Self::Prefix(prefix) => kind.starts_with(prefix.as_str()),
+            Self::Any => true,
         }
     }
 }
@@ -601,6 +607,9 @@ fn non_empty(text: String) -> Option<String> {
 
 fn compile_rule(raw: RawRule) -> Result<Rule, String> {
     let kind = KindPattern::parse(&raw.kind)?;
+    if kind == KindPattern::Any && (raw.action != RawAction::Ignore || raw.source.is_none()) {
+        return Err("kind \"*\" solo aplica a action = \"ignore\" con source explícita".into());
+    }
     let when = raw
         .when
         .iter()

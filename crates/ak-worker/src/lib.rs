@@ -5360,13 +5360,22 @@ impl Worker {
             _ => None,
         };
         // Proyecto: el `subject` del evento de origen. Sin fuente de briefs todavía (ADR-0025).
+        let world_repo = origin.as_ref().and_then(|o| {
+            let repo = o.event.subject.repo.as_deref()?;
+            match o.event.source {
+                EventSource::Github | EventSource::Gitlab => {
+                    ak_worldmodel::scoped_repo_key(o.event.source, repo)
+                }
+                _ => ak_worldmodel::canonical_repo_key(repo),
+            }
+        });
         let subject = origin.map(|o| o.event.subject).unwrap_or_default();
-        // Modelo del mundo (E12-S5, ADR-0067): un extracto acotado del servicio o repo del
-        // `subject`, solo para los roles con `[context] world = true`.
+        // Modelo del mundo (E12-S5, ADR-0067; RH-27: repo con prefijo de forja): un extracto
+        // acotado del servicio o repo del `subject`, solo para los roles con `[context] world = true`.
         let world = if role.world {
             let anchor = ak_worldmodel::Anchor {
                 service: subject.service.clone(),
-                repo: subject.repo.clone(),
+                repo: world_repo,
             };
             let now = self.scheduler.current_time().await?;
             ak_worldmodel::cite(&mut conn, lease.tenant_id, &anchor, now).await?

@@ -1023,3 +1023,101 @@ fn budget_and_breaker_internal_events_are_ignored() {
         }
     }
 }
+
+/// RH-27: una regla `ignore` con `kind = "*"` y `source = "gitlab"` atrapa cualquier `object_kind`
+/// de GitLab sin regla específica sin afectar otras fuentes ni las reglas previas de GitLab;
+/// `kind = "*"` sin `source` o con otra acción se rechaza al compilar.
+#[test]
+fn wildcard_ignore_rule_catches_unknown_gitlab_object_kinds() {
+    let toml = r#"
+[[rule]]
+name = "gitlab-mr-comment"
+kind = "pr_comment.created"
+source = "gitlab"
+action = "update_issue"
+role = "dev"
+priority = 40
+risk = "R1"
+class = "review"
+fingerprint = "gitlab:pr:{subject.repo}#{subject.pr}"
+
+[[rule]]
+name = "gitlab-other"
+kind = "*"
+source = "gitlab"
+action = "ignore"
+reason = "object_kind de GitLab sin regla específica"
+"#;
+    let router = Router::from_toml(toml).unwrap();
+
+    // Reglas específicas de GitLab siguen ganando antes del comodín.
+    let comment = event(
+        EventSource::Gitlab,
+        "pr_comment.created",
+        pr_subject(),
+        serde_json::json!({"body": "revisá esto"}),
+    );
+    assert!(matches!(
+        router.route(&comment, 1),
+        Decision::UpdateIssue { ref rule, .. } if rule == "gitlab-mr-comment"
+    ));
+
+    // Cualquier object_kind sin regla de GitLab cae en `gitlab-other` (ignore, nunca unmatched).
+    for unknown_kind in ["release.create", "feature_flag", "emoji.award", "member"] {
+        let gl = event(
+            EventSource::Gitlab,
+            unknown_kind,
+            Subject {
+                repo: Some("acme/api".into()),
+                ..Subject::default()
+            },
+            serde_json::json!({"action": null}),
+        );
+        assert!(
+            matches!(
+                router.route(&gl, 2),
+                Decision::Ignore { ref rule, .. } if rule == "gitlab-other"
+            ),
+            "{unknown_kind}"
+        );
+    }
+
+    // Otra fuente no coincide con el comodín de GitLab.
+    let gh = event(
+        EventSource::Github,
+        "release.created",
+        Subject::default(),
+        serde_json::json!({}),
+    );
+    assert_eq!(router.route(&gh, 3), Decision::Unmatched);
+
+    // `kind = "*"` sin `source` o con acción distinta de `ignore` se rechaza.
+    let missing_source = r#"
+[[rule]]
+name = "too-broad"
+kind = "*"
+action = "ignore"
+reason = "demasiado amplio"
+"#;
+    assert!(matches!(
+        Router::from_toml(missing_source),
+        Err(ConfigError::Rule { .. })
+    ));
+
+    let non_ignore = r#"
+[[rule]]
+name = "bad-create"
+kind = "*"
+source = "gitlab"
+action = "create_issue"
+role = "dev"
+priority = 10
+risk = "R1"
+class = "review"
+title = "x"
+"#;
+    assert!(matches!(
+        Router::from_toml(non_ignore),
+        Err(ConfigError::Rule { .. })
+    ));
+}

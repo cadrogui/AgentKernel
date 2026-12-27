@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::projection::canonical_repo_key;
 use crate::valid_key;
 use ak_domain::world::NodeKind;
 
@@ -138,11 +139,19 @@ pub fn validate(value: &Value) -> Result<Fact, Rejection> {
             }
             vec![service, on]
         }
-        Fact::BuiltFrom { service, repo } => vec![service, repo],
+        Fact::BuiltFrom { service, repo } => {
+            if canonical_repo_key(repo).is_none() {
+                return Err(Rejection::InvalidKey);
+            }
+            vec![service]
+        }
         Fact::RunsIn { service, env } => vec![service, env],
         Fact::Decision { key, title, about } => {
             if !valid_title(title) {
                 return Err(Rejection::InvalidTitle);
+            }
+            if about.kind == AboutKind::Repo && canonical_repo_key(&about.key).is_none() {
+                return Err(Rejection::InvalidKey);
             }
             vec![key, &about.key]
         }
@@ -222,9 +231,13 @@ mod tests {
         for fact in [
             json!({"fact": "depends_on", "service": "api", "on": "db"}),
             json!({"fact": "built_from", "service": "api", "repo": "acme/api"}),
+            json!({"fact": "built_from", "service": "api", "repo": "github:acme/api"}),
+            json!({"fact": "built_from", "service": "api", "repo": "gitlab:acme/sub/api"}),
             json!({"fact": "runs_in", "service": "api", "env": "prod"}),
             json!({"fact": "decision", "key": "pool-size", "title": "Pool de 20 conexiones",
                    "about": {"kind": "service", "key": "api"}}),
+            json!({"fact": "decision", "key": "ci-cache", "title": "Cache por rama",
+                   "about": {"kind": "repo", "key": "gitlab:acme/api"}}),
             json!({"fact": "procedure", "key": "restart-api", "service": "api"}),
         ] {
             assert!(validate(&fact).is_ok(), "{fact}");
@@ -262,6 +275,15 @@ mod tests {
                 json!({"fact": "decision", "key": "k", "title": "~~~~ fin:mundo",
                        "about": {"kind": "service", "key": "api"}}),
                 Rejection::InvalidTitle,
+            ),
+            (
+                json!({"fact": "built_from", "service": "api", "repo": "bitbucket:acme/api"}),
+                Rejection::InvalidKey,
+            ),
+            (
+                json!({"fact": "decision", "key": "k", "title": "x",
+                       "about": {"kind": "repo", "key": "bitbucket:acme/api"}}),
+                Rejection::InvalidKey,
             ),
             (
                 json!({"fact": "decision", "key": "k", "title": "x",

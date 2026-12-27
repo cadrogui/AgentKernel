@@ -99,7 +99,7 @@ impl L0Provider for RoleIdentity {
                      - Para registrar un hecho que comprobaste, agregá al texto final una línea por \
                      hecho (hasta 5): `AK-WORLD-ASSERT: <json>`, con uno de \
                      `{\"fact\":\"depends_on\",\"service\":\"a\",\"on\":\"b\"}`, \
-                     `{\"fact\":\"built_from\",\"service\":\"a\",\"repo\":\"org/r\"}`, \
+                     `{\"fact\":\"built_from\",\"service\":\"a\",\"repo\":\"github:org/r\"}`, \
                      `{\"fact\":\"runs_in\",\"service\":\"a\",\"env\":\"prod\"}`, \
                      `{\"fact\":\"decision\",\"key\":\"k\",\"title\":\"<hasta 120 caracteres>\",\
                      \"about\":{\"kind\":\"service|repo|env\",\"key\":\"a\"}}` o \

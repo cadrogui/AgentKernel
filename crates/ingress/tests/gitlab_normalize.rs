@@ -457,3 +457,52 @@ fn pipeline_ignores_merge_request_from_another_target_project() {
     assert_eq!(e.subject.pr, None);
     assert_eq!(e.payload["pull_requests"], json!([]));
 }
+
+/// RH-27: un `object_kind` de GitLab sin normalizador específico (`release`, `feature_flag`, ...)
+/// se normaliza de forma acotada sin error ni fuga de textos largos, preservando `source = gitlab`,
+/// `subject.repo` y `self_actor`.
+#[test]
+fn unknown_object_kind_normalizes_safely_with_minimal_payload() {
+    let release_body = serde_json::to_vec(&json!({
+        "object_kind": "release",
+        "project": {"id": 15, "path_with_namespace": "acme/api"},
+        "user": {"id": 99, "username": "mcarozzi"},
+        "object_attributes": {"action": "create", "description": "x".repeat(5000)},
+    }))
+    .unwrap();
+    let release = normalize_gitlab(
+        "Release Hook",
+        "uuid-release-1",
+        &release_body,
+        &identity(),
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(release.source, EventSource::Gitlab);
+    assert_eq!(release.kind.as_str(), "release.create");
+    assert_eq!(release.subject.repo.as_deref(), Some("acme/api"));
+    assert!(!release.subject.self_actor);
+    assert_eq!(release.payload["action"], "create");
+    assert_eq!(release.payload["project_id"], 15);
+    assert_eq!(release.payload["sender"], "mcarozzi");
+    assert!(release.payload.get("description").is_none());
+
+    let flag_body = serde_json::to_vec(&json!({
+        "object_kind": "feature_flag",
+        "project": {"id": 15, "path_with_namespace": "acme/api"},
+        "user": {"id": 4242, "username": "renamed-bot"},
+    }))
+    .unwrap();
+    let flag = normalize_gitlab(
+        "Feature Flag Hook",
+        "uuid-flag-1",
+        &flag_body,
+        &identity(),
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(flag.source, EventSource::Gitlab);
+    assert_eq!(flag.kind.as_str(), "feature_flag");
+    assert!(flag.subject.self_actor, "identidad por id numérico (H33)");
+    assert_eq!(flag.payload["action"], Value::Null);
+}

@@ -12,8 +12,8 @@
 pub mod facts;
 pub mod projection;
 
-use ak_domain::TenantId;
 use ak_domain::world::{NodeKind, NodeRef, Rel};
+use ak_domain::{EventSource, TenantId};
 use ak_store::bus::Consumer;
 use ak_store::events::StoredEvent;
 use ak_store::worldmodel::{self as repo, Edge, Node, Provenance, Scope};
@@ -22,7 +22,10 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-pub use projection::{PROJECTED_KINDS, Projection, project};
+pub use projection::{
+    PROJECTED_KINDS, Projection, canonical_repo_key, forge_name, project, scoped_repo_key,
+    split_repo_key,
+};
 
 /// Nombre del consumidor en `event_consumptions`.
 pub const CONSUMER: &str = "worldmodel";
@@ -332,11 +335,25 @@ pub async fn cite(
             }
         }
     }
-    if let Some(name) = anchor.repo.as_deref().filter(|r| valid_key(r)) {
-        let node = NodeRef::new(NodeKind::Repo, name);
-        let edges = repo::edges_of(conn, tenant, &node, &[], MAX_CITED_EDGES).await?;
+    if let Some(raw_repo) = anchor.repo.as_deref()
+        && let Some((source, bare_repo)) = projection::split_repo_key(raw_repo)
+        && let Some(canonical) = projection::scoped_repo_key(source, bare_repo)
+    {
+        let mut cited_name = canonical.as_str();
+        let node = NodeRef::new(NodeKind::Repo, &canonical);
+        let mut edges = repo::edges_of(conn, tenant, &node, &[], MAX_CITED_EDGES).await?;
+        // Compatibilidad hacia atrás (RH-27): si la proyección todavía no se reconstruyó y un
+        // repo de GitHub quedó sin prefijo (`org/app`), lo cita solo para GitHub (nunca GitLab).
+        if edges.is_empty() && source == EventSource::Github {
+            let legacy = NodeRef::new(NodeKind::Repo, bare_repo);
+            let legacy_edges = repo::edges_of(conn, tenant, &legacy, &[], MAX_CITED_EDGES).await?;
+            if !legacy_edges.is_empty() {
+                cited_name = bare_repo;
+                edges = legacy_edges;
+            }
+        }
         if !edges.is_empty() {
-            lines.push(format!("Repo {name}:"));
+            lines.push(format!("Repo {cited_name}:"));
             lines.extend(edges.iter().map(|e| format!("- {}", edge_line(e))));
         }
     }
