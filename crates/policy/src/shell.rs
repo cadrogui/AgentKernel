@@ -125,6 +125,17 @@ pub(crate) struct Parsed {
     pub(crate) deferred_scopes: Vec<DeferredScopeInfo>,
 }
 
+/// Builtin del shell padre (`cd`/`chdir`/`pushd`/`popd`/`eval`) validado por gramática estricta
+/// de prefijos sin comillas (`LexMode::New`) (RH-16 r9/r11 B4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ParentBuiltin {
+    /// Índice en `SimpleCommand::words` del builtin (`cd`/`chdir`/`pushd`/`popd`/`eval`).
+    pub(crate) idx: u32,
+    /// Verdadero cuando todos los prefijos ejecutan el builtin en ambos `bash` y `zsh`
+    /// (`false` para `command [-p…] [--]`, `VAR[sub][+]=`, y `for`/`select <ident> do`).
+    pub(crate) certain: bool,
+}
+
 /// Un comando simple: su `argv` sin redirecciones, sus redirecciones aparte y el operador con
 /// que termina.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,10 +162,10 @@ pub(crate) struct SimpleCommand {
     /// Índice en [`Parsed::deferred_scopes`] del ámbito diferido al que pertenece este comando
     /// (`None` en el ámbito raíz y en `Legacy`).
     pub(crate) deferred_scope: Option<u32>,
-    /// Índice en `words` del builtin del shell padre (`cd`/`chdir`/`pushd`/`popd`/`eval`) cuando
-    /// los prefijos anteriores cumplen la gramática estricta sin comillas del shell padre
-    /// (`LexMode::New`; `None` en otro caso o en `Legacy`) (RH-16 r9 B4).
-    pub(crate) parent_builtin_idx: Option<u32>,
+    /// Builtin del shell padre (`cd`/`chdir`/`pushd`/`popd`/`eval`) cuando los prefijos anteriores
+    /// cumplen la gramática estricta sin comillas del shell padre (`LexMode::New`; `None` en otro
+    /// caso o en `Legacy`) (RH-16 r9/r11 B4).
+    pub(crate) parent_builtin: Option<ParentBuiltin>,
 }
 
 impl SimpleCommand {
@@ -2208,7 +2219,7 @@ fn legacy_split_into(
                         group: None,
                         stage: None,
                         deferred_scope: None,
-                        parent_builtin_idx: None,
+                        parent_builtin: None,
                     });
                 }
                 i += 1;
@@ -2283,7 +2294,7 @@ fn legacy_split_into(
             group: None,
             stage: None,
             deferred_scope: None,
-            parent_builtin_idx: None,
+            parent_builtin: None,
         });
     }
 }
@@ -2379,6 +2390,18 @@ struct PendingHereDoc {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum AssignKind {
+    /// No es una asignación válida del shell padre.
+    #[default]
+    None,
+    /// Asignación escalar `VAR=val` o `VAR+=val` (válida tanto en `bash` como en `zsh`).
+    Plain,
+    /// Asignación indexada `VAR[sub]=val` o `VAR[sub]+=val` (incierta entre `bash` y `zsh`,
+    /// p. ej. `A[0]=1` falla en `zsh` por base 1).
+    Subscript,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum AssignState {
     /// Inicio de palabra: esperando primer carácter de identificador (`[A-Za-z_]`).
     #[default]
@@ -2390,11 +2413,32 @@ enum AssignState {
     /// Justo después del `]` que cerró el subíndice (solo admite `+` o `=`).
     AfterSubscript,
     /// Justo después de `+` (solo admite `=`).
-    AfterPlus,
-    /// Ya se vio `=` válido sin comillas: la palabra es una asignación.
-    Done,
+    AfterPlus { has_subscript: bool },
+    /// Ya se vio `=` válido sin comillas en `lhs_len`: la palabra es candidata a asignación.
+    Done { lhs_len: usize, has_subscript: bool },
     /// Inválida como asignación del shell padre.
     Invalid,
+}
+
+fn has_balanced_subscript_lhs(lhs: &str) -> bool {
+    let Some((_ident, rest)) = lhs.split_once('[') else {
+        return false;
+    };
+    let Some(inner) = rest.strip_suffix(']') else {
+        return false;
+    };
+    let mut depth = 1u32;
+    for b in inner.bytes() {
+        if b == b'[' {
+            depth = depth.saturating_add(1);
+        } else if b == b']' {
+            depth -= 1;
+            if depth == 0 {
+                return false;
+            }
+        }
+    }
+    depth == 1
 }
 
 impl AssignState {
@@ -2402,20 +2446,48 @@ impl AssignState {
         *self = Self::Start;
     }
 
-    fn is_assign(self) -> bool {
-        self == Self::Done
+    fn classify(self, word: &str) -> AssignKind {
+        let Self::Done {
+            lhs_len,
+            has_subscript,
+        } = self
+        else {
+            return AssignKind::None;
+        };
+        if !has_subscript {
+            return AssignKind::Plain;
+        }
+        let lhs = word.get(..lhs_len).unwrap_or("");
+        let lhs = lhs.strip_suffix('+').unwrap_or(lhs);
+        if has_balanced_subscript_lhs(lhs) {
+            AssignKind::Subscript
+        } else {
+            AssignKind::None
+        }
+    }
+
+    /// Verdadero si la palabra en curso es `IDENT=` o `IDENT+=` justo antes de `(` (literal de
+    /// array `arr=(…)` / `arr+=(…)`).
+    fn is_empty_rhs_assign(self, word: &str) -> bool {
+        matches!(
+            self,
+            Self::Done {
+                lhs_len,
+                has_subscript: false,
+            } if lhs_len + 1 == word.len()
+        )
     }
 
     fn on_quoted_or_expansion(&mut self) {
         match *self {
-            Self::Done | Self::Subscript(_) => {}
+            Self::Done { .. } | Self::Subscript(_) => {}
             _ => *self = Self::Invalid,
         }
     }
 
-    fn on_unquoted_byte(&mut self, b: u8) {
+    fn on_unquoted_byte(&mut self, b: u8, word_len: usize) {
         match *self {
-            Self::Done | Self::Invalid => {}
+            Self::Done { .. } | Self::Invalid => {}
             Self::Start => {
                 *self = if b.is_ascii_alphabetic() || b == b'_' {
                     Self::Ident
@@ -2429,9 +2501,14 @@ impl AssignState {
                 } else if b == b'[' {
                     *self = Self::Subscript(1);
                 } else if b == b'+' {
-                    *self = Self::AfterPlus;
+                    *self = Self::AfterPlus {
+                        has_subscript: false,
+                    };
                 } else if b == b'=' {
-                    *self = Self::Done;
+                    *self = Self::Done {
+                        lhs_len: word_len,
+                        has_subscript: false,
+                    };
                 } else {
                     *self = Self::Invalid;
                 }
@@ -2449,16 +2526,55 @@ impl AssignState {
             }
             Self::AfterSubscript => {
                 *self = match b {
-                    b'+' => Self::AfterPlus,
-                    b'=' => Self::Done,
+                    b'+' => Self::AfterPlus {
+                        has_subscript: true,
+                    },
+                    b'=' => Self::Done {
+                        lhs_len: word_len,
+                        has_subscript: true,
+                    },
                     _ => Self::Invalid,
                 };
             }
-            Self::AfterPlus => {
-                *self = if b == b'=' { Self::Done } else { Self::Invalid };
+            Self::AfterPlus { has_subscript } => {
+                *self = if b == b'=' {
+                    Self::Done {
+                        lhs_len: word_len,
+                        has_subscript,
+                    }
+                } else {
+                    Self::Invalid
+                };
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirFrameKind {
+    Case(CaseState),
+    RParen,
+    ArrayLit,
+    Brace,
+    Fi,
+    Done,
+}
+
+#[inline]
+fn redir_weak_slot(kind: RedirFrameKind) -> Option<usize> {
+    match kind {
+        RedirFrameKind::Brace => Some(0),
+        RedirFrameKind::Fi => Some(1),
+        RedirFrameKind::Done => Some(2),
+        RedirFrameKind::Case(_) | RedirFrameKind::RParen | RedirFrameKind::ArrayLit => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RedirFrame {
+    kind: RedirFrameKind,
+    start_cmd_idx: usize,
+    weak_counts: [u32; 3],
 }
 
 #[derive(Default)]
@@ -2466,8 +2582,16 @@ struct ScopeCmdMeta {
     compound_redir_start: Option<(usize, i32)>,
     compound_redir_seq: i32,
     double_bracket_start: Option<usize>,
+    /// Pila propia para rastrear el inicio de compuestos con redirección adjunta sin tocar
+    /// `flow_frames` (T-22c-2b-1): ignora compuestos/cierres dentro de `[[ … ]]` y literales de
+    /// array `VAR[+]= (` (RH-16 r11 B4.1a).
+    redir_frames: Vec<RedirFrame>,
+    redir_flow_stack: Vec<usize>,
+    redir_root_weak_counts: [u32; 3],
+    redir_in_array_lit: usize,
     word_assign_state: AssignState,
-    words_assign_unquoted: Vec<bool>,
+    in_joined_subscript: bool,
+    words_assign_kind: Vec<AssignKind>,
     first_redir_word_idx: Option<usize>,
 }
 
@@ -2490,6 +2614,105 @@ impl ScopeCmdMeta {
             Some((start, seq)) => (start, -seq),
             None => (default_cmd_idx, 1),
         }
+    }
+
+    fn in_non_compound_ctx(&self) -> bool {
+        self.double_bracket_start.is_some() || self.redir_in_array_lit > 0
+    }
+
+    fn top_redir_case_non_body(&self) -> Option<(usize, CaseState)> {
+        let &idx = self.redir_flow_stack.last()?;
+        match self.redir_frames[idx].kind {
+            RedirFrameKind::Case(s) if s != CaseState::InBody => Some((idx, s)),
+            _ => None,
+        }
+    }
+
+    fn in_redir_case_non_body(&self) -> bool {
+        self.top_redir_case_non_body().is_some()
+    }
+
+    fn open_redir_flow(&mut self, kind: RedirFrameKind, start_cmd_idx: usize) {
+        let idx = self.redir_frames.len();
+        self.redir_frames.push(RedirFrame {
+            kind,
+            start_cmd_idx,
+            weak_counts: [0; 3],
+        });
+        self.redir_flow_stack.push(idx);
+        if kind == RedirFrameKind::ArrayLit {
+            self.redir_in_array_lit = self.redir_in_array_lit.saturating_add(1);
+        }
+    }
+
+    fn open_redir_weak(&mut self, kind: RedirFrameKind, start_cmd_idx: usize) {
+        if self
+            .redir_frames
+            .len()
+            .saturating_sub(self.redir_flow_stack.len())
+            >= MAX_ACTIVE_WEAK_FRAMES
+        {
+            return;
+        }
+        let Some(slot) = redir_weak_slot(kind) else {
+            return;
+        };
+        self.redir_frames.push(RedirFrame {
+            kind,
+            start_cmd_idx,
+            weak_counts: [0; 3],
+        });
+        if let Some(&flow_idx) = self.redir_flow_stack.last() {
+            self.redir_frames[flow_idx].weak_counts[slot] =
+                self.redir_frames[flow_idx].weak_counts[slot].saturating_add(1);
+        } else {
+            self.redir_root_weak_counts[slot] = self.redir_root_weak_counts[slot].saturating_add(1);
+        }
+    }
+
+    fn close_redir_weak(&mut self, target: RedirFrameKind) -> Option<usize> {
+        let slot = redir_weak_slot(target)?;
+        let (base_len, has_target) = match self.redir_flow_stack.last().copied() {
+            Some(flow_idx) => (
+                flow_idx + 1,
+                self.redir_frames[flow_idx].weak_counts[slot] > 0,
+            ),
+            None => (0, self.redir_root_weak_counts[slot] > 0),
+        };
+        if !has_target {
+            return None;
+        }
+        while self.redir_frames.len() > base_len {
+            let popped = self.redir_frames.pop().expect("marco débil redir");
+            if let Some(s) = redir_weak_slot(popped.kind) {
+                if let Some(&flow_idx) = self.redir_flow_stack.last() {
+                    self.redir_frames[flow_idx].weak_counts[s] =
+                        self.redir_frames[flow_idx].weak_counts[s].saturating_sub(1);
+                } else {
+                    self.redir_root_weak_counts[s] =
+                        self.redir_root_weak_counts[s].saturating_sub(1);
+                }
+            }
+            if popped.kind == target {
+                return Some(popped.start_cmd_idx);
+            }
+        }
+        None
+    }
+
+    fn truncate_redir_above_flow(&mut self, flow_idx: usize) {
+        self.redir_frames.truncate(flow_idx + 1);
+        self.redir_frames[flow_idx].weak_counts = [0; 3];
+    }
+
+    fn pop_redir_flow(&mut self, flow_idx: usize) -> RedirFrame {
+        self.redir_flow_stack.pop();
+        let frame = self.redir_frames[flow_idx];
+        self.redir_frames.truncate(flow_idx);
+        if frame.kind == RedirFrameKind::ArrayLit {
+            self.redir_in_array_lit = self.redir_in_array_lit.saturating_sub(1);
+        }
+        frame
     }
 }
 
@@ -2813,6 +3036,9 @@ struct Lexer<'a> {
     /// Posiciones `(sub_start, in_double_quotes)` donde ya falló la lectura aritmética tentativa
     /// de `$((`, para no reintentarla y evitar retrocesos repetidos.
     failed_arith: HashSet<(usize, bool)>,
+    /// Posición mínima desde la cual un escaneo hacia adelante confirmó que no existe `]=`/`]+=`
+    /// restante en `self.bytes`, evitando `O(N^2)` en secuencias repetidas `A[ B[ C[ …`.
+    subscript_scan_failed_from: usize,
     /// Ámbito diferido actual (`None` en la raíz) y posición del próximo comando propio del
     /// ámbito, usados para anotar `DeferredScopeInfo` (RH-16 r7/r9 B4).
     current_scope: Option<u32>,
@@ -2849,6 +3075,7 @@ impl<'a> Lexer<'a> {
             seen_subs_depth: depth,
             arena,
             failed_arith: HashSet::new(),
+            subscript_scan_failed_from: usize::MAX,
             current_scope: None,
             scope_cmd_count: 0,
             scope_cmd_base: 0,
@@ -2953,6 +3180,94 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Escanea hacia adelante desde `self.pos` (estando en `AssignState::Subscript(depth)`) para
+    /// comprobar si existe un cierre balanceado `]` seguido inmediatamente de `=` o `+=`. Acotado
+    /// linealmente mediante `self.charge` y `subscript_scan_failed_from` (RH-16 r11 B4.2).
+    fn has_closing_subscript_assign(&mut self, initial_depth: u32) -> bool {
+        let scan_start = self.pos;
+        if scan_start >= self.subscript_scan_failed_from {
+            return false;
+        }
+        let mut p = scan_start;
+        let mut d = initial_depth;
+        let mut saw_any_close_assign = false;
+        while p < self.bytes.len() {
+            if !self.charge(1) {
+                return false;
+            }
+            match self.bytes[p] {
+                b'\\' => {
+                    p += 1;
+                    if p < self.bytes.len() {
+                        p += 1;
+                    }
+                }
+                b'\'' => {
+                    p += 1;
+                    while p < self.bytes.len() {
+                        if !self.charge(1) {
+                            return false;
+                        }
+                        if self.bytes[p] == b'\'' {
+                            p += 1;
+                            break;
+                        }
+                        p += 1;
+                    }
+                }
+                b'"' => {
+                    p += 1;
+                    while p < self.bytes.len() {
+                        if !self.charge(1) {
+                            return false;
+                        }
+                        match self.bytes[p] {
+                            b'\\' => {
+                                p += 1;
+                                if p < self.bytes.len() {
+                                    p += 1;
+                                }
+                            }
+                            b'"' => {
+                                p += 1;
+                                break;
+                            }
+                            _ => p += 1,
+                        }
+                    }
+                }
+                b'[' => {
+                    d = d.saturating_add(1);
+                    p += 1;
+                }
+                b']' => {
+                    d -= 1;
+                    p += 1;
+                    let after = self.skip_continuations_at(p);
+                    let followed_by_assign = match self.bytes.get(after) {
+                        Some(b'=') => true,
+                        Some(b'+') => {
+                            let after_plus = self.skip_continuations_at(after + 1);
+                            self.bytes.get(after_plus) == Some(&b'=')
+                        }
+                        _ => false,
+                    };
+                    if followed_by_assign {
+                        saw_any_close_assign = true;
+                    }
+                    if d == 0 {
+                        return followed_by_assign;
+                    }
+                }
+                _ => p += 1,
+            }
+        }
+        if !saw_any_close_assign {
+            self.subscript_scan_failed_from = self.subscript_scan_failed_from.min(scan_start);
+        }
+        false
+    }
+
     /// Analiza un ámbito (el texto entero o el interior de `$(…)`, `<(…)`, `>(…)`).
     /// Devuelve `true` si cerró con `)` cuando `stop_on_rparen` está activo.
     fn parse_scope(&mut self, stop_on_rparen: bool, out: &mut Vec<SimpleCommand>) -> bool {
@@ -3017,12 +3332,171 @@ impl<'a> Lexer<'a> {
             if *in_word {
                 let w = std::mem::take(word);
                 let quoted = *word_quoted;
-                let assign_unquoted = compound_redir_start.word_assign_state.is_assign();
+                let assign_kind = compound_redir_start.word_assign_state.classify(&w);
                 *in_word = false;
                 *word_quoted = false;
                 compound_redir_start.word_assign_state.reset();
+                compound_redir_start.in_joined_subscript = false;
                 let mut closed_brace = false;
                 let mut closed_compound = false;
+                // RH-16 r11 B4.1a: cierre de `[[ … ]]` y pila `redir_frames` independientes de
+                // `flow_frames` (sin tocar T-22c-2b-1). `]]` se toma ANTES de `case_non_body` e
+                // ignoramos compuestos/cierres dentro de `[[ … ]]` o literales `VAR[+]= (`.
+                if !quoted
+                    && w == "]]"
+                    && compound_redir_start.redir_in_array_lit == 0
+                    && let Some(start) = compound_redir_start.double_bracket_start.take()
+                {
+                    *in_double_bracket = false;
+                    compound_redir_start.set_compound_redir(start);
+                    closed_compound = true;
+                } else if !compound_redir_start.in_non_compound_ctx() {
+                    if let Some((ridx, rstate)) = compound_redir_start.top_redir_case_non_body() {
+                        match rstate {
+                            CaseState::ExpectWord => {
+                                compound_redir_start.redir_frames[ridx].kind =
+                                    RedirFrameKind::Case(CaseState::ExpectIn);
+                            }
+                            CaseState::ExpectIn => {
+                                if !quoted && w == "in" {
+                                    compound_redir_start.redir_frames[ridx].kind =
+                                        RedirFrameKind::Case(CaseState::ExpectPatternStart);
+                                }
+                            }
+                            CaseState::ExpectPatternStart => {
+                                if !quoted && w == "esac" {
+                                    let frame = compound_redir_start.pop_redir_flow(ridx);
+                                    compound_redir_start.set_compound_redir(frame.start_cmd_idx);
+                                    closed_compound = true;
+                                } else {
+                                    compound_redir_start.redir_frames[ridx].kind =
+                                        RedirFrameKind::Case(CaseState::InPattern);
+                                }
+                            }
+                            CaseState::InPattern | CaseState::InBody => {}
+                        }
+                    } else if !quoted {
+                        match w.as_bytes().first().copied() {
+                            Some(b'[') if w == "[[" => {
+                                if group_cmd_pos.is_at_cmd_pos_for_group(
+                                    words,
+                                    words_quoted,
+                                    redirects,
+                                    true,
+                                ) {
+                                    compound_redir_start.double_bracket_start =
+                                        Some(scope_cmds_len);
+                                }
+                            }
+                            Some(b'c') if w == "case" => {
+                                if group_cmd_pos.is_at_cmd_pos_for_group(
+                                    words,
+                                    words_quoted,
+                                    redirects,
+                                    true,
+                                ) {
+                                    compound_redir_start.open_redir_flow(
+                                        RedirFrameKind::Case(CaseState::ExpectWord),
+                                        scope_cmds_len,
+                                    );
+                                }
+                            }
+                            Some(b'e') if w == "esac" => {
+                                if group_cmd_pos.is_at_cmd_pos_for_group(
+                                    words,
+                                    words_quoted,
+                                    redirects,
+                                    false,
+                                ) && let Some(&ridx) =
+                                    compound_redir_start.redir_flow_stack.last()
+                                    && matches!(
+                                        compound_redir_start.redir_frames[ridx].kind,
+                                        RedirFrameKind::Case(_)
+                                    )
+                                {
+                                    let frame = compound_redir_start.pop_redir_flow(ridx);
+                                    compound_redir_start.set_compound_redir(frame.start_cmd_idx);
+                                    closed_compound = true;
+                                }
+                            }
+                            Some(b'{') if w == "{" => {
+                                if group_cmd_pos.is_at_cmd_pos_for_group(
+                                    words,
+                                    words_quoted,
+                                    redirects,
+                                    true,
+                                ) {
+                                    compound_redir_start
+                                        .open_redir_weak(RedirFrameKind::Brace, scope_cmds_len);
+                                }
+                            }
+                            Some(b'}') if w == "}" => {
+                                if group_cmd_pos.is_at_cmd_pos_for_group(
+                                    words,
+                                    words_quoted,
+                                    redirects,
+                                    false,
+                                ) && let Some(start) =
+                                    compound_redir_start.close_redir_weak(RedirFrameKind::Brace)
+                                {
+                                    compound_redir_start.set_compound_redir(start);
+                                    closed_compound = true;
+                                }
+                            }
+                            Some(b'i') if w == "if" => {
+                                if group_cmd_pos.is_at_cmd_pos_for_group(
+                                    words,
+                                    words_quoted,
+                                    redirects,
+                                    true,
+                                ) {
+                                    compound_redir_start
+                                        .open_redir_weak(RedirFrameKind::Fi, scope_cmds_len);
+                                }
+                            }
+                            Some(b'f') if w == "fi" => {
+                                if group_cmd_pos.is_at_cmd_pos_for_group(
+                                    words,
+                                    words_quoted,
+                                    redirects,
+                                    false,
+                                ) && let Some(start) =
+                                    compound_redir_start.close_redir_weak(RedirFrameKind::Fi)
+                                {
+                                    compound_redir_start.set_compound_redir(start);
+                                    closed_compound = true;
+                                }
+                            }
+                            Some(b'w' | b'u' | b'f' | b's')
+                                if matches!(w.as_str(), "while" | "until" | "for" | "select") =>
+                            {
+                                if group_cmd_pos.is_at_cmd_pos_for_group(
+                                    words,
+                                    words_quoted,
+                                    redirects,
+                                    true,
+                                ) {
+                                    compound_redir_start
+                                        .open_redir_weak(RedirFrameKind::Done, scope_cmds_len);
+                                }
+                            }
+                            Some(b'd') if w == "done" => {
+                                if group_cmd_pos.is_at_cmd_pos_for_group(
+                                    words,
+                                    words_quoted,
+                                    redirects,
+                                    false,
+                                ) && let Some(start) =
+                                    compound_redir_start.close_redir_weak(RedirFrameKind::Done)
+                                {
+                                    compound_redir_start.set_compound_redir(start);
+                                    closed_compound = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let top_flow_idx = flow_frames.last().copied();
                 let case_non_body = if let Some(idx) = top_flow_idx {
                     match frames[idx].case_state {
@@ -3046,7 +3520,6 @@ impl<'a> Lexer<'a> {
                         }
                         CaseState::ExpectPatternStart => {
                             if !quoted && w == "esac" {
-                                let closed_redir = frame_compound_redir_start(&frames[flow_idx]);
                                 flow_frames.pop();
                                 truncate_frames(
                                     frames,
@@ -3055,12 +3528,6 @@ impl<'a> Lexer<'a> {
                                     group_ranges,
                                     arena,
                                 );
-                                if let Some(start) = closed_redir {
-                                    compound_redir_start.set_compound_redir(start);
-                                    closed_compound = true;
-                                } else {
-                                    compound_redir_start.clear_compound_redir();
-                                }
                             } else {
                                 frames[flow_idx].case_state = Some(CaseState::InPattern);
                             }
@@ -3076,17 +3543,12 @@ impl<'a> Lexer<'a> {
                         Some(b'[') if w == "[[" => {
                             if flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects) {
                                 *in_double_bracket = true;
-                                compound_redir_start.double_bracket_start = Some(scope_cmds_len);
                             }
                             *pending_func_def = false;
                         }
                         Some(b']') if w == "]]" => {
                             if *in_double_bracket {
                                 *in_double_bracket = false;
-                            }
-                            if let Some(start) = compound_redir_start.double_bracket_start.take() {
-                                compound_redir_start.set_compound_redir(start);
-                                closed_compound = true;
                             }
                             *pending_func_def = false;
                         }
@@ -3128,7 +3590,6 @@ impl<'a> Lexer<'a> {
                                 && let Some(flow_idx) = top_flow_idx
                                 && frames[flow_idx].close == CloseKind::Esac
                             {
-                                let closed_redir = frame_compound_redir_start(&frames[flow_idx]);
                                 flow_frames.pop();
                                 truncate_frames(
                                     frames,
@@ -3137,12 +3598,6 @@ impl<'a> Lexer<'a> {
                                     group_ranges,
                                     arena,
                                 );
-                                if let Some(start) = closed_redir {
-                                    compound_redir_start.set_compound_redir(start);
-                                    closed_compound = true;
-                                } else {
-                                    compound_redir_start.clear_compound_redir();
-                                }
                             }
                             *pending_func_def = false;
                         }
@@ -3187,17 +3642,15 @@ impl<'a> Lexer<'a> {
                                     redirects,
                                     false,
                                 )
-                                && let Some(start) = close_weak_frame(
+                            {
+                                let _ = close_weak_frame(
                                     frames,
                                     flow_frames,
                                     CloseKind::Brace,
                                     scope_cmds_len,
                                     group_ranges,
                                     arena,
-                                )
-                            {
-                                compound_redir_start.set_compound_redir(start);
-                                closed_compound = true;
+                                );
                             }
                             if flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects)
                                 && let Some(start_idx) = brace_starts.pop()
@@ -3245,17 +3698,15 @@ impl<'a> Lexer<'a> {
                                     redirects,
                                     false,
                                 )
-                                && let Some(start) = close_weak_frame(
+                            {
+                                let _ = close_weak_frame(
                                     frames,
                                     flow_frames,
                                     CloseKind::Fi,
                                     scope_cmds_len,
                                     group_ranges,
                                     arena,
-                                )
-                            {
-                                compound_redir_start.set_compound_redir(start);
-                                closed_compound = true;
+                                );
                             }
                             *pending_func_def = false;
                         }
@@ -3299,17 +3750,15 @@ impl<'a> Lexer<'a> {
                                     redirects,
                                     false,
                                 )
-                                && let Some(start) = close_weak_frame(
+                            {
+                                let _ = close_weak_frame(
                                     frames,
                                     flow_frames,
                                     CloseKind::Done,
                                     scope_cmds_len,
                                     group_ranges,
                                     arena,
-                                )
-                            {
-                                compound_redir_start.set_compound_redir(start);
-                                closed_compound = true;
+                                );
                             }
                             *pending_func_def = false;
                         }
@@ -3329,9 +3778,7 @@ impl<'a> Lexer<'a> {
                 }
                 words.push(w);
                 words_quoted.push(quoted);
-                compound_redir_start
-                    .words_assign_unquoted
-                    .push(assign_unquoted);
+                compound_redir_start.words_assign_kind.push(assign_kind);
             }
         };
 
@@ -3391,18 +3838,19 @@ impl<'a> Lexer<'a> {
                     )
                 };
                 let idx = scope_cmds.len();
-                let parent_builtin_idx = if syntax_only {
-                    None
-                } else {
-                    parent_shell_builtin_idx(
-                        words,
-                        words_quoted,
-                        &compound_redir_start.words_assign_unquoted,
-                        compound_redir_start.first_redir_word_idx,
-                    )
-                };
+                let parent_builtin =
+                    if force_syntax_only || compound_redir_start.in_redir_case_non_body() {
+                        None
+                    } else {
+                        parent_shell_builtin(
+                            words,
+                            words_quoted,
+                            &compound_redir_start.words_assign_kind,
+                            compound_redir_start.first_redir_word_idx,
+                        )
+                    };
                 words_quoted.clear();
-                compound_redir_start.words_assign_unquoted.clear();
+                compound_redir_start.words_assign_kind.clear();
                 compound_redir_start.first_redir_word_idx = None;
                 if flow_cmd_pos.idx != 0 || flow_cmd_pos.in_time_opts || flow_cmd_pos.dead {
                     *flow_cmd_pos = CmdPosCursor::DEFAULT;
@@ -3421,7 +3869,7 @@ impl<'a> Lexer<'a> {
                     group,
                     stage,
                     deferred_scope: None,
-                    parent_builtin_idx,
+                    parent_builtin,
                 });
                 let (heredoc_before_idx, heredoc_order) = compound_redir_start.redir_target(idx);
                 for ph in &mut pending_heredocs[*pending_heredoc_assigned..] {
@@ -3431,7 +3879,7 @@ impl<'a> Lexer<'a> {
                 }
                 *pending_heredoc_assigned = pending_heredocs.len();
             } else {
-                compound_redir_start.words_assign_unquoted.clear();
+                compound_redir_start.words_assign_kind.clear();
                 compound_redir_start.first_redir_word_idx = None;
             }
             compound_redir_start.clear_compound_redir();
@@ -3523,6 +3971,31 @@ impl<'a> Lexer<'a> {
                 break;
             }
             let b = self.bytes[self.pos];
+            // RH-16 r11 B4.2: en `IDENT[sub][+]=…`, si aparece espacio o metacaracter dentro del
+            // subíndice con cierre `][+]=` adelante, marcamos `ambiguous` en la 1.ª pasada (para
+            // conservar la lectura partida de `zsh`, p. ej. `A[1|cmd]=1`) y en la 2.ª pasada
+            // (`single_quote_in_dq_param`) lo leemos unido como `bash`.
+            if in_word
+                && !compound_redir_start.in_non_compound_ctx()
+                && matches!(
+                    b,
+                    b' ' | b'\t' | b'\n' | b'(' | b')' | b'|' | b';' | b'&' | b'<' | b'>'
+                )
+                && let AssignState::Subscript(depth) = compound_redir_start.word_assign_state
+            {
+                if self.single_quote_in_dq_param {
+                    if compound_redir_start.in_joined_subscript
+                        || self.has_closing_subscript_assign(depth)
+                    {
+                        compound_redir_start.in_joined_subscript = true;
+                        word.push(b as char);
+                        self.pos += 1;
+                        continue;
+                    }
+                } else if !*self.ambiguous && self.has_closing_subscript_assign(depth) {
+                    *self.ambiguous = true;
+                }
+            }
             match b {
                 // D5: separadores de palabras solo espacio y tabulador.
                 b' ' | b'\t' => {
@@ -3714,19 +4187,30 @@ impl<'a> Lexer<'a> {
                     if matches!(
                         term,
                         Terminator::DoubleSemi | Terminator::SemiAmp | Terminator::DoubleSemiAmp
-                    ) && let Some(&flow_idx) = flow_frames.last()
-                        && frames[flow_idx].case_state == Some(CaseState::InBody)
-                    {
-                        truncate_frames(
-                            &mut frames,
-                            flow_idx + 1,
-                            scope_cmds.len(),
-                            &mut scope_group_ranges,
-                            self.arena,
-                        );
-                        frames[flow_idx].weak_counts = [0; 3];
-                        frames[flow_idx].case_state = Some(CaseState::ExpectPatternStart);
-                        frames[flow_idx].reset_pipe();
+                    ) {
+                        if let Some(&flow_idx) = flow_frames.last()
+                            && frames[flow_idx].case_state == Some(CaseState::InBody)
+                        {
+                            truncate_frames(
+                                &mut frames,
+                                flow_idx + 1,
+                                scope_cmds.len(),
+                                &mut scope_group_ranges,
+                                self.arena,
+                            );
+                            frames[flow_idx].weak_counts = [0; 3];
+                            frames[flow_idx].case_state = Some(CaseState::ExpectPatternStart);
+                            frames[flow_idx].reset_pipe();
+                        }
+                        if !compound_redir_start.in_non_compound_ctx()
+                            && let Some(&ridx) = compound_redir_start.redir_flow_stack.last()
+                            && compound_redir_start.redir_frames[ridx].kind
+                                == RedirFrameKind::Case(CaseState::InBody)
+                        {
+                            compound_redir_start.truncate_redir_above_flow(ridx);
+                            compound_redir_start.redir_frames[ridx].kind =
+                                RedirFrameKind::Case(CaseState::ExpectPatternStart);
+                        }
                     }
                 }
                 // `|` y `|&` y `||`.
@@ -3847,6 +4331,19 @@ impl<'a> Lexer<'a> {
                 b'(' => {
                     saw_paren_term = true;
                     // Patrón de `case` abierto opcionalmente con `(`: `case x in (x) ...`.
+                    let redir_case_pat_open =
+                        if !in_word && !compound_redir_start.in_non_compound_ctx() {
+                            compound_redir_start
+                                .redir_flow_stack
+                                .last()
+                                .copied()
+                                .filter(|&ridx| {
+                                    compound_redir_start.redir_frames[ridx].kind
+                                        == RedirFrameKind::Case(CaseState::ExpectPatternStart)
+                                })
+                        } else {
+                            None
+                        };
                     if !in_word
                         && let Some(&flow_idx) = flow_frames.last()
                         && frames[flow_idx].case_state == Some(CaseState::ExpectPatternStart)
@@ -3872,8 +4369,16 @@ impl<'a> Lexer<'a> {
                             self.arena,
                         );
                         frames[flow_idx].case_state = Some(CaseState::InPattern);
+                        if let Some(ridx) = redir_case_pat_open {
+                            compound_redir_start.redir_frames[ridx].kind =
+                                RedirFrameKind::Case(CaseState::InPattern);
+                        }
                         continue;
                     }
+                    let is_array_lit_open = in_word
+                        && compound_redir_start
+                            .word_assign_state
+                            .is_empty_rhs_assign(&word);
                     let is_extglob = in_word
                         && !word_quoted
                         && word
@@ -4054,6 +4559,18 @@ impl<'a> Lexer<'a> {
                         scope_cmds.len(),
                         true,
                     );
+                    if compound_redir_start.double_bracket_start.is_none() {
+                        if let Some(ridx) = redir_case_pat_open {
+                            compound_redir_start.redir_frames[ridx].kind =
+                                RedirFrameKind::Case(CaseState::InPattern);
+                        } else if compound_redir_start.redir_in_array_lit > 0 || is_array_lit_open {
+                            compound_redir_start
+                                .open_redir_flow(RedirFrameKind::ArrayLit, scope_cmds.len());
+                        } else if !is_extglob && !compound_redir_start.in_redir_case_non_body() {
+                            compound_redir_start
+                                .open_redir_flow(RedirFrameKind::RParen, scope_cmds.len());
+                        }
+                    }
                 }
                 // `)`.
                 b')' => {
@@ -4171,7 +4688,6 @@ impl<'a> Lexer<'a> {
                         );
                         flow_frames.pop();
                         let start_cmd_idx = frames[flow_idx].start_cmd_idx;
-                        let closed_redir = frame_compound_redir_start(&frames[flow_idx]);
                         truncate_frames(
                             &mut frames,
                             flow_idx,
@@ -4181,11 +4697,6 @@ impl<'a> Lexer<'a> {
                         );
                         if start_cmd_idx < scope_cmds.len() {
                             last_closed_group = Some(start_cmd_idx);
-                        }
-                        if let Some(start) = closed_redir {
-                            compound_redir_start.set_compound_redir(start);
-                        } else {
-                            compound_redir_start.clear_compound_redir();
                         }
                     } else if stop_on_rparen && flow_frames.is_empty() {
                         flush_cmd(
@@ -4231,6 +4742,28 @@ impl<'a> Lexer<'a> {
                             &flow_frames,
                             self.arena,
                         );
+                    }
+                    // Actualizar `redir_frames` tras `)` (independiente de `flow_frames`).
+                    if compound_redir_start.double_bracket_start.is_none()
+                        && let Some(&ridx) = compound_redir_start.redir_flow_stack.last()
+                    {
+                        match compound_redir_start.redir_frames[ridx].kind {
+                            RedirFrameKind::ArrayLit => {
+                                let _ = compound_redir_start.pop_redir_flow(ridx);
+                                compound_redir_start.clear_compound_redir();
+                            }
+                            RedirFrameKind::Case(CaseState::InPattern) => {
+                                compound_redir_start.truncate_redir_above_flow(ridx);
+                                compound_redir_start.redir_frames[ridx].kind =
+                                    RedirFrameKind::Case(CaseState::InBody);
+                                compound_redir_start.clear_compound_redir();
+                            }
+                            RedirFrameKind::RParen => {
+                                let frame = compound_redir_start.pop_redir_flow(ridx);
+                                compound_redir_start.set_compound_redir(frame.start_cmd_idx);
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 // `<` y `>`: sustituciones de proceso `<(…)` / `>(…)`, o redirecciones (salvo en `[[ … ]]`).
@@ -4284,7 +4817,9 @@ impl<'a> Lexer<'a> {
                                 self.arena,
                             );
                             in_word = true;
-                            compound_redir_start.word_assign_state.on_unquoted_byte(b);
+                            compound_redir_start
+                                .word_assign_state
+                                .on_unquoted_byte(b, word.len());
                             word.push(b as char);
                             self.pos += 1;
                             continue;
@@ -4312,6 +4847,7 @@ impl<'a> Lexer<'a> {
                         in_word = false;
                         word_quoted = false;
                         compound_redir_start.word_assign_state.reset();
+                        compound_redir_start.in_joined_subscript = false;
                         Some(std::mem::take(&mut word))
                     } else {
                         flush_word(
@@ -4355,7 +4891,15 @@ impl<'a> Lexer<'a> {
                 // Cualquier otro carácter de palabra (incluidos `\r`, `\v`, `\f` y espacios Unicode).
                 _ => {
                     in_word = true;
-                    compound_redir_start.word_assign_state.on_unquoted_byte(b);
+                    compound_redir_start
+                        .word_assign_state
+                        .on_unquoted_byte(b, word.len());
+                    if !matches!(
+                        compound_redir_start.word_assign_state,
+                        AssignState::Subscript(_)
+                    ) {
+                        compound_redir_start.in_joined_subscript = false;
+                    }
                     if b.is_ascii() {
                         word.push(b as char);
                         self.pos += 1;
@@ -6069,19 +6613,22 @@ fn is_syntax_only_cmd(words: &[String], words_quoted: &[bool]) -> bool {
 }
 
 /// Valida la gramática estricta de prefijos del shell padre para decidir si un comando ejecuta
-/// realmente los builtins `cd`/`chdir`/`pushd`/`popd`/`eval` en el shell actual (RH-16 r9 B4):
-/// `[keywords sin comillas | time sin comillas [-p]* [--]?]*` (solo sin redirección prefija) →
-/// `[VAR=val con nombre/= sin comillas]*` → `[builtin [--] | command [-p]* [--]]*` → builtin
-/// exacto (`cd`/`chdir`/`pushd`/`popd`/`eval` sin `'/'`).
-fn parent_shell_builtin_idx(
+/// realmente los builtins `cd`/`chdir`/`pushd`/`popd`/`eval` en el shell actual (RH-16 r9/r11 B4):
+/// `[keywords sin comillas | for/select <ident> do | time sin comillas [-p]* [--]?]*` (solo sin
+/// redirección prefija) → `[VAR[sub][+]=val con nombre/= sin comillas]*` →
+/// `[builtin [--] | command [-p]* [--]]*` → builtin exacto (`cd`/`chdir`/`pushd`/`popd`/`eval`
+/// sin `'/'`). Marca `certain = false` cuando aparece `command [-p…] [--]`, `VAR[sub][+]=` o
+/// `for`/`select <ident> do`.
+fn parent_shell_builtin(
     words: &[String],
     words_quoted: &[bool],
-    words_assign_unquoted: &[bool],
+    words_assign_kind: &[AssignKind],
     first_redir_word_idx: Option<usize>,
-) -> Option<u32> {
+) -> Option<ParentBuiltin> {
     let is_unquoted = |idx: usize| !words_quoted.get(idx).copied().unwrap_or(false);
     let kw_limit = first_redir_word_idx.unwrap_or(words.len());
     let mut i = 0usize;
+    let mut certain = true;
     while i < kw_limit {
         if !is_unquoted(i) {
             break;
@@ -6090,6 +6637,19 @@ fn parent_shell_builtin_idx(
             "if" | "elif" | "while" | "until" | "then" | "do" | "else" | "!" | "{" | "}" | "fi"
             | "done" | "esac" => {
                 i += 1;
+            }
+            "for" | "select" => {
+                if i + 3 <= kw_limit
+                    && is_unquoted(i + 1)
+                    && is_shell_ident(&words[i + 1])
+                    && is_unquoted(i + 2)
+                    && words[i + 2] == "do"
+                {
+                    certain = false;
+                    i += 3;
+                } else {
+                    break;
+                }
             }
             "time" => {
                 i += 1;
@@ -6107,8 +6667,19 @@ fn parent_shell_builtin_idx(
             _ => break,
         }
     }
-    while i < words.len() && words_assign_unquoted.get(i).copied().unwrap_or(false) {
-        i += 1;
+    while i < words.len() {
+        match words_assign_kind
+            .get(i)
+            .copied()
+            .unwrap_or(AssignKind::None)
+        {
+            AssignKind::Plain => i += 1,
+            AssignKind::Subscript => {
+                certain = false;
+                i += 1;
+            }
+            AssignKind::None => break,
+        }
     }
     while i < words.len() {
         match words[i].as_str() {
@@ -6119,6 +6690,7 @@ fn parent_shell_builtin_idx(
                 }
             }
             "command" => {
+                certain = false;
                 i += 1;
                 while let Some(w) = words.get(i).map(String::as_str) {
                     if w.len() >= 2 && w.starts_with('-') && w[1..].bytes().all(|b| b == b'p') {
@@ -6137,7 +6709,10 @@ fn parent_shell_builtin_idx(
         }
     }
     match words.get(i).map(String::as_str) {
-        Some("cd" | "chdir" | "pushd" | "popd" | "eval") => u32::try_from(i).ok(),
+        Some("cd" | "chdir" | "pushd" | "popd" | "eval") => Some(ParentBuiltin {
+            idx: u32::try_from(i).ok()?,
+            certain,
+        }),
         _ => None,
     }
 }

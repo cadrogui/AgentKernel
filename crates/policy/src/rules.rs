@@ -5666,11 +5666,7 @@ fn strip_wrappers_scan(
         }
         let base = w.rsplit('/').next().unwrap_or(w);
         let has_path = w.contains('/');
-        let assign = if stripped_wrapper {
-            parse_env_assignment(w)
-        } else {
-            parse_assignment(w)
-        };
+        let assign = parse_env_assignment(w);
         if let Some(pair) = assign {
             env_assigns.push(pair);
             i += 1;
@@ -6585,7 +6581,7 @@ fn nested_with_redirects(
                 group: None,
                 stage: None,
                 deferred_scope: None,
-                parent_builtin_idx: None,
+                parent_builtin: None,
             });
         } else {
             for cmd in &mut parsed.commands {
