@@ -55,9 +55,15 @@ impl CanaryBasePin {
         let Some((rev, hash)) = raw.split_once(':') else {
             return Err("base fijada sin pod-template-hash".to_owned());
         };
+        if rev.is_empty() || !rev.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("revisión fijada ilegible".to_owned());
+        }
         let revision = rev
             .parse::<u64>()
             .map_err(|_| "revisión fijada ilegible".to_owned())?;
+        if revision == 0 {
+            return Err("revisión fijada debe ser >= 1".to_owned());
+        }
         if !pod_template_hash_ok(hash) {
             return Err("pod-template-hash fijado inválido".to_owned());
         }
@@ -107,10 +113,15 @@ pub struct CanaryLockRequest {
 }
 
 /// Resultado de intentar adquirir el candado por deployment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CanaryLockAcquire {
     Acquired,
     Busy,
+    /// El último canary sobre este deployment terminó en `rollback_failed` y la base propuesta no
+    /// coincide con el `pinned_hash` bueno (RH-26 B4).
+    RollbackFailed {
+        pinned_hash: String,
+    },
 }
 
 /// Puerto hacia el candado por deployment (RH-26): impide que dos canarios del mismo deployment
@@ -121,12 +132,28 @@ pub trait CanaryLock: Send + Sync {
         req: &'a CanaryLockRequest,
     ) -> BoxFuture<'a, Result<CanaryLockAcquire, String>>;
 
+    /// Libera el candado si seguía `active`. Devuelve `Ok(true)` si se liberó o `Ok(false)` si
+    /// otro worker ya lo reclamó para recuperación (`rollback_pending`).
     fn release<'a>(
         &'a self,
         run_id: RunId,
         verifier: &'a str,
         outcome: CanaryLockClose,
-    ) -> BoxFuture<'a, Result<(), String>>;
+    ) -> BoxFuture<'a, Result<bool, String>>;
+
+    /// Comprueba antes de fijar la base (`pin_base`) que el deployment no tenga un canary abierto
+    /// ni haya quedado en `rollback_failed` sin volver al `pinned_hash` bueno (RH-26 B4).
+    fn check_pin<'a>(
+        &'a self,
+        _run_id: RunId,
+        _platform: &'a str,
+        _server: &'a str,
+        _namespace: &'a str,
+        _deployment: &'a str,
+        _observed_hash: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Consulta instantánea de Prometheus (el worker usa el cliente de objetivos, ADR-0026: sin
@@ -240,8 +267,10 @@ pub trait DeployRecorder: Send + Sync {
 }
 
 /// Estado de un deployment leído de `kubectl get deployment -o json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeploymentState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub revision: u64,
     pub generation: i64,
     pub observed_generation: i64,
@@ -262,6 +291,8 @@ struct RawDeployment {
 
 #[derive(Deserialize)]
 struct RawMeta {
+    #[serde(default)]
+    uid: Option<String>,
     #[serde(default)]
     generation: i64,
     #[serde(default)]
@@ -301,6 +332,7 @@ impl DeploymentState {
             .parse::<u64>()
             .map_err(|_| format!("{REVISION_ANNOTATION} no es un número"))?;
         Ok(Self {
+            uid: raw.metadata.uid.filter(|u| !u.is_empty()),
             revision,
             generation: raw.metadata.generation,
             observed_generation: raw.status.observed_generation,
@@ -345,19 +377,28 @@ struct RawRsMeta {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawOwnerRef {
+    #[serde(default)]
+    api_version: Option<String>,
     #[serde(default)]
     kind: String,
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    uid: Option<String>,
+    #[serde(default)]
+    controller: Option<bool>,
 }
 
-/// Extrae el `pod-template-hash` del ReplicaSet perteneciente a `deployment` en `revision`
-/// a partir de la salida de `kubectl get replicasets -o json` (RH-26). Falla cerrado si falta,
-/// es inválido o hay más de un hash para la misma revisión.
+/// Extrae el `pod-template-hash` del ReplicaSet controlador perteneciente a `deployment` (y a
+/// `deployment_uid`, si se conoce) en `revision` a partir de `kubectl get replicasets -o json`
+/// (RH-26). Falla cerrado si falta, es inválido, no coincide `apiVersion = "apps/v1"` /
+/// `controller = true` / `uid`, o hay más de un ReplicaSet ambiguo para la misma revisión.
 pub fn parse_pod_template_hash(
     json: &[u8],
     deployment: &str,
+    deployment_uid: Option<&str>,
     revision: u64,
 ) -> Result<String, String> {
     let list: RawReplicaSetList =
@@ -365,11 +406,17 @@ pub fn parse_pod_template_hash(
     let rev_str = revision.to_string();
     let mut found: Option<String> = None;
     for rs in list.items {
-        let owned = rs
-            .metadata
-            .owner_references
-            .iter()
-            .any(|o| o.kind == "Deployment" && o.name == deployment);
+        let owned = rs.metadata.owner_references.iter().any(|o| {
+            o.kind == "Deployment"
+                && o.name == deployment
+                && o.api_version.as_deref() == Some("apps/v1")
+                && o.controller == Some(true)
+                && match (deployment_uid, o.uid.as_deref()) {
+                    (Some(want), Some(got)) => want == got,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                }
+        });
         if !owned {
             continue;
         }
@@ -396,15 +443,12 @@ pub fn parse_pod_template_hash(
                 "{POD_TEMPLATE_HASH_LABEL} inválido en {deployment} revisión {revision}"
             ));
         }
-        match &found {
-            None => found = Some(hash.clone()),
-            Some(prev) if prev == hash => {}
-            Some(_) => {
-                return Err(format!(
-                    "múltiples {POD_TEMPLATE_HASH_LABEL} para {deployment} revisión {revision}"
-                ));
-            }
+        if found.is_some() {
+            return Err(format!(
+                "múltiples ReplicaSets ambiguos para {deployment} revisión {revision}"
+            ));
         }
+        found = Some(hash.clone());
     }
     found.ok_or_else(|| {
         format!("no se encontró ReplicaSet para deployment/{deployment} revisión {revision}")
@@ -507,7 +551,9 @@ pub fn judge(sample: &Sample, expected_revision: u64, slos: &[SloSpec]) -> Optio
         });
     }
     if !state.ready() {
-        return Some(Cause::NotReady { state: *state });
+        return Some(Cause::NotReady {
+            state: state.clone(),
+        });
     }
     for spec in slos {
         let value = sample
@@ -679,6 +725,7 @@ impl CanaryCheck {
         &self,
         exec: &SandboxExec,
         revision: u64,
+        deployment_uid: Option<&str>,
     ) -> Result<String, String> {
         let mut args = vec!["get".to_owned(), "replicasets".to_owned()];
         args.extend(self.ns_args());
@@ -688,7 +735,7 @@ impl CanaryCheck {
             .await;
         match out.status {
             ExecStatus::Exited(Some(0)) if !out.stdout_truncated => {
-                parse_pod_template_hash(&out.stdout, &self.deployment, revision)
+                parse_pod_template_hash(&out.stdout, &self.deployment, deployment_uid, revision)
                     .map_err(|e| exec.redact(&e))
             }
             ExecStatus::Exited(Some(0)) => Err("replicasets demasiado grande".to_owned()),
@@ -755,7 +802,10 @@ impl CanaryCheck {
         let first = self.read_state(exec).await;
         obs.deployed = first.as_ref().ok().map(|s| s.revision);
         if let Ok(state) = &first {
-            obs.deployed_hash = self.read_pod_template_hash(exec, state.revision).await.ok();
+            obs.deployed_hash = self
+                .read_pod_template_hash(exec, state.revision, state.uid.as_deref())
+                .await
+                .ok();
         }
         match rollout {
             Ok(()) => {}
@@ -849,7 +899,10 @@ impl CanaryCheck {
                         verify_error =
                             Some("deployment no quedó listo tras el rollback".to_owned());
                     } else {
-                        match self.read_pod_template_hash(&exec, state.revision).await {
+                        match self
+                            .read_pod_template_hash(&exec, state.revision, state.uid.as_deref())
+                            .await
+                        {
                             Ok(hash) => {
                                 hash_matched = hash == pinned.pod_template_hash;
                                 if !hash_matched {
@@ -944,38 +997,104 @@ impl CanaryCheck {
         };
         let exec = sandbox
             .with_network()
-            .with_secret_env(CANARY_TOKEN_ENV, secret.value())
-            .with_cancel(CancelFlag::new());
+            .with_secret_env(CANARY_TOKEN_ENV, secret.value());
         let (ok, detail, deployed_rev, deployed_hash) = match self.read_state(&exec).await {
-            Ok(state) if state.ready() => {
-                match self.read_pod_template_hash(&exec, state.revision).await {
-                    Ok(hash) if hash == pinned.pod_template_hash => (
-                        true,
-                        serde_json::json!({
-                            "to_revision": pinned.revision,
-                            "expected_pod_template_hash": pinned.pod_template_hash,
-                            "observed_pod_template_hash": hash,
-                            "post_revision": state.revision,
-                            "hash_matched": true,
-                            "already_at_pinned_hash": true,
-                        }),
-                        Some(state.revision),
-                        Some(hash),
-                    ),
-                    Ok(hash) => {
-                        let (ok, detail) = self.rollback(&exec, pinned).await;
-                        (ok, detail, Some(state.revision), Some(hash))
+            Ok(state) => match self
+                .read_pod_template_hash(&exec, state.revision, state.uid.as_deref())
+                .await
+            {
+                Ok(hash) if hash == pinned.pod_template_hash && state.ready() => (
+                    true,
+                    serde_json::json!({
+                        "to_revision": pinned.revision,
+                        "expected_pod_template_hash": pinned.pod_template_hash,
+                        "observed_pod_template_hash": hash,
+                        "post_revision": state.revision,
+                        "hash_matched": true,
+                        "already_at_pinned_hash": true,
+                    }),
+                    Some(state.revision),
+                    Some(hash),
+                ),
+                Ok(hash) if hash == pinned.pod_template_hash => {
+                    // Un `rollout undo` previo ya renumeró el ReplicaSet bueno y sigue
+                    // desplegando: no re-ejecutar `undo --to-revision=N` (la revisión N ya fue
+                    // consumida por K8s); esperar `rollout status` y reconfirmar salud + hash
+                    // (RH-26 B3).
+                    let status = self.rollout_status(&exec).await;
+                    let status_ok = status.is_ok();
+                    let mut post_revision = Some(state.revision);
+                    let mut observed_hash = Some(hash.clone());
+                    let mut hash_matched = false;
+                    let mut verify_error: Option<String> = None;
+                    if status_ok {
+                        match self.read_state(&exec).await {
+                            Ok(post) => {
+                                post_revision = Some(post.revision);
+                                if !post.ready() {
+                                    verify_error = Some(
+                                        "deployment no quedó listo tras esperar rollback en progreso"
+                                            .to_owned(),
+                                    );
+                                } else {
+                                    match self
+                                        .read_pod_template_hash(
+                                            &exec,
+                                            post.revision,
+                                            post.uid.as_deref(),
+                                        )
+                                        .await
+                                    {
+                                        Ok(post_hash) => {
+                                            hash_matched = post_hash == pinned.pod_template_hash;
+                                            if !hash_matched {
+                                                verify_error = Some(format!(
+                                                    "pod-template-hash cambió mientras progresaba el rollback: esperado {}, observado {post_hash}",
+                                                    pinned.pod_template_hash
+                                                ));
+                                            }
+                                            observed_hash = Some(post_hash);
+                                        }
+                                        Err(err) => {
+                                            verify_error = Some(format!(
+                                                "no se pudo confirmar pod-template-hash tras rollback en progreso: {err}"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                verify_error = Some(format!(
+                                    "no se pudo leer el deployment tras rollback en progreso: {err}"
+                                ));
+                            }
+                        }
                     }
-                    Err(_) => {
-                        let (ok, detail) = self.rollback(&exec, pinned).await;
-                        (ok, detail, Some(state.revision), None)
-                    }
+                    let ok = status_ok && hash_matched && verify_error.is_none();
+                    let detail = serde_json::json!({
+                        "to_revision": pinned.revision,
+                        "expected_pod_template_hash": pinned.pod_template_hash,
+                        "observed_pod_template_hash": observed_hash,
+                        "post_revision": post_revision,
+                        "hash_matched": hash_matched,
+                        "rollback_in_progress_awaited": true,
+                        "error": verify_error,
+                        "status": match status {
+                            Ok(()) => "ok".to_owned(),
+                            Err(e) => e.unwrap_or_else(|| "cancelado".to_owned()),
+                        },
+                    });
+                    (ok, detail, Some(state.revision), Some(hash))
                 }
-            }
-            Ok(state) => {
-                let (ok, detail) = self.rollback(&exec, pinned).await;
-                (ok, detail, Some(state.revision), None)
-            }
+                Ok(hash) => {
+                    let (ok, detail) = self.rollback(&exec, pinned).await;
+                    (ok, detail, Some(state.revision), Some(hash))
+                }
+                Err(_) => {
+                    let (ok, detail) = self.rollback(&exec, pinned).await;
+                    (ok, detail, Some(state.revision), None)
+                }
+            },
             Err(_) => {
                 let (ok, detail) = self.rollback(&exec, pinned).await;
                 (ok, detail, None, None)
@@ -1008,7 +1127,7 @@ impl CanaryCheck {
             run_id: sandbox.run_id(),
             verifier: self.name.clone(),
             platform: self.platform.as_str(),
-            server: self.server.clone(),
+            server: crate::spec::canonicalize_https_url(&self.server),
             namespace: self.namespace.clone(),
             deployment: self.deployment.clone(),
             credential: self.credential.clone(),
@@ -1036,9 +1155,38 @@ impl CanaryCheck {
                         return Err(Cause::Cancelled);
                     }
                 }
+                Ok(CanaryLockAcquire::RollbackFailed { pinned_hash }) => {
+                    return Err(Cause::LockUnavailable {
+                        detail: format!(
+                            "el último canary quedó en rollback_failed (pinned_hash esperado {pinned_hash}); no se puede abrir otro canary sobre un deploy sin revertir"
+                        ),
+                    });
+                }
                 Err(detail) => return Err(Cause::LockUnavailable { detail }),
             }
         }
+    }
+
+    async fn release_lock_with_retry(
+        &self,
+        locks: &dyn CanaryLock,
+        run_id: RunId,
+        outcome: CanaryLockClose,
+    ) -> Result<bool, String> {
+        const RETRIES: usize = 3;
+        let mut last_err = String::new();
+        for attempt in 0..RETRIES {
+            match locks.release(run_id, &self.name, outcome).await {
+                Ok(released) => return Ok(released),
+                Err(err) => {
+                    last_err = err;
+                    if attempt + 1 < RETRIES {
+                        tokio::time::sleep(Duration::from_millis(100 * (attempt as u64 + 1))).await;
+                    }
+                }
+            }
+        }
+        Err(last_err)
     }
 
     fn base_evidence(&self) -> serde_json::Map<String, serde_json::Value> {
@@ -1119,16 +1267,16 @@ impl CanaryCheck {
             Ok(secret) if token_ok(secret.value()) => secret,
             Ok(secret) => {
                 credentials.release(secret).await;
-                let _ = locks
-                    .release(run_id, &self.name, CanaryLockClose::Released)
+                let _ = self
+                    .release_lock_with_retry(locks.as_ref(), run_id, CanaryLockClose::Released)
                     .await;
                 return self.unavailable(Cause::CredentialDenied {
                     detail: "el token no es de una línea con [A-Za-z0-9._~+/=-]".to_owned(),
                 });
             }
             Err(detail) => {
-                let _ = locks
-                    .release(run_id, &self.name, CanaryLockClose::Released)
+                let _ = self
+                    .release_lock_with_retry(locks.as_ref(), run_id, CanaryLockClose::Released)
                     .await;
                 return self.unavailable(Cause::CredentialDenied { detail });
             }
@@ -1236,15 +1384,39 @@ impl CanaryCheck {
             }
         };
         credentials.release(secret).await;
-        if let Err(err) = locks.release(run_id, &self.name, lock_close).await {
-            tracing::error!(
-                run_id = %run_id,
-                verifier = %self.name,
-                error = %err,
-                "no se pudo liberar el candado del deployment canary"
-            );
+        match self
+            .release_lock_with_retry(locks.as_ref(), run_id, lock_close)
+            .await
+        {
+            Ok(true) => result,
+            Ok(false) => {
+                tracing::warn!(
+                    run_id = %run_id,
+                    verifier = %self.name,
+                    "candado canary ya fue reclamado por recuperación: se descarta veredicto tardío"
+                );
+                let mut lost_e = self.base_evidence();
+                lost_e.insert("outcome".into(), "unobserved".into());
+                lost_e.insert("cause".into(), Cause::Cancelled.to_json());
+                CheckResult::fail(
+                    &self.name,
+                    Self::KIND,
+                    FailReason::VerificationLost,
+                    serde_json::Value::Object(lost_e),
+                )
+            }
+            Err(detail) => {
+                tracing::error!(
+                    run_id = %run_id,
+                    verifier = %self.name,
+                    error = %detail,
+                    "no se pudo liberar el candado del deployment canary tras reintentos; falla cerrado"
+                );
+                self.unavailable(Cause::LockUnavailable {
+                    detail: format!("no se pudo liberar el candado del deployment: {detail}"),
+                })
+            }
         }
-        result
     }
 
     async fn record(
@@ -1294,14 +1466,40 @@ impl CanaryCheck {
             .with_secret_env(CANARY_TOKEN_ENV, secret.value());
         let state = self.read_state(&exec).await;
         let pin = match state {
-            Ok(state) => match self.read_pod_template_hash(&exec, state.revision).await {
-                Ok(pod_template_hash) => BasePin::Pinned(
-                    CanaryBasePin {
-                        revision: state.revision,
-                        pod_template_hash,
+            Ok(state) if !state.ready() => BasePin::Unpinned(format!(
+                "deployment/{} no está listo para fijar base (revisión {}, disponibles {}/{}, no disponibles {})",
+                self.deployment, state.revision, state.available, state.replicas, state.unavailable
+            )),
+            Ok(state) => match self
+                .read_pod_template_hash(&exec, state.revision, state.uid.as_deref())
+                .await
+            {
+                Ok(pod_template_hash) => {
+                    let allowed = if let Some(locks) = &self.locks {
+                        locks
+                            .check_pin(
+                                sandbox.run_id(),
+                                self.platform.as_str(),
+                                &crate::spec::canonicalize_https_url(&self.server),
+                                &self.namespace,
+                                &self.deployment,
+                                &pod_template_hash,
+                            )
+                            .await
+                    } else {
+                        Ok(())
+                    };
+                    match allowed {
+                        Ok(()) => BasePin::Pinned(
+                            CanaryBasePin {
+                                revision: state.revision,
+                                pod_template_hash,
+                            }
+                            .encode(),
+                        ),
+                        Err(detail) => BasePin::Unpinned(detail),
                     }
-                    .encode(),
-                ),
+                }
                 Err(detail) => BasePin::Unpinned(detail),
             },
             Err(detail) => BasePin::Unpinned(detail),
@@ -1339,6 +1537,7 @@ mod tests {
 
     fn state(revision: u64) -> DeploymentState {
         DeploymentState {
+            uid: None,
             revision,
             generation: 2,
             observed_generation: 2,
@@ -1461,6 +1660,8 @@ mod tests {
         assert!(CanaryBasePin::parse("3:").is_err());
         assert!(CanaryBasePin::parse("3:BAD_HASH").is_err());
         assert!(CanaryBasePin::parse("abc:7f8b9c6d5").is_err());
+        assert!(CanaryBasePin::parse("0:7f8b9c6d5").is_err());
+        assert!(CanaryBasePin::parse("+3:7f8b9c6d5").is_err());
 
         let rs_json = br#"{
             "items": [
@@ -1468,26 +1669,62 @@ mod tests {
                     "metadata": {
                         "annotations": {"deployment.kubernetes.io/revision": "3"},
                         "labels": {"pod-template-hash": "7f8b9c6d5"},
-                        "ownerReferences": [{"kind": "Deployment", "name": "api"}]
+                        "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "api", "uid": "uid-api", "controller": true}]
                     }
                 },
                 {
                     "metadata": {
                         "annotations": {"deployment.kubernetes.io/revision": "3"},
                         "labels": {"pod-template-hash": "other123"},
-                        "ownerReferences": [{"kind": "Deployment", "name": "billing"}]
+                        "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "billing", "uid": "uid-billing", "controller": true}]
                     }
                 }
             ]
         }"#;
         assert_eq!(
-            parse_pod_template_hash(rs_json, "api", 3).unwrap(),
+            parse_pod_template_hash(rs_json, "api", Some("uid-api"), 3).unwrap(),
             "7f8b9c6d5"
         );
         assert_eq!(
-            parse_pod_template_hash(rs_json, "billing", 3).unwrap(),
+            parse_pod_template_hash(rs_json, "billing", Some("uid-billing"), 3).unwrap(),
             "other123"
         );
-        assert!(parse_pod_template_hash(rs_json, "api", 4).is_err());
+        assert!(parse_pod_template_hash(rs_json, "api", Some("uid-wrong"), 3).is_err());
+        assert!(parse_pod_template_hash(rs_json, "api", Some("uid-api"), 4).is_err());
+
+        // Rechaza >1 RS ambiguo para la misma revisión (incluso con el mismo hash).
+        let dup_rs = br#"{
+            "items": [
+                {
+                    "metadata": {
+                        "annotations": {"deployment.kubernetes.io/revision": "3"},
+                        "labels": {"pod-template-hash": "7f8b9c6d5"},
+                        "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "api", "uid": "uid-api", "controller": true}]
+                    }
+                },
+                {
+                    "metadata": {
+                        "annotations": {"deployment.kubernetes.io/revision": "3"},
+                        "labels": {"pod-template-hash": "7f8b9c6d5"},
+                        "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "api", "uid": "uid-api", "controller": true}]
+                    }
+                }
+            ]
+        }"#;
+        assert!(parse_pod_template_hash(dup_rs, "api", Some("uid-api"), 3).is_err());
+
+        // Rechaza ownerRef sin controller=true o sin apiVersion=apps/v1.
+        let non_controller = br#"{
+            "items": [
+                {
+                    "metadata": {
+                        "annotations": {"deployment.kubernetes.io/revision": "3"},
+                        "labels": {"pod-template-hash": "7f8b9c6d5"},
+                        "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "api", "uid": "uid-api", "controller": false}]
+                    }
+                }
+            ]
+        }"#;
+        assert!(parse_pod_template_hash(non_controller, "api", Some("uid-api"), 3).is_err());
     }
 }

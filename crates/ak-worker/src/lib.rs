@@ -3624,7 +3624,13 @@ impl Worker {
             };
             let state = match self
                 .scheduler
-                .record_verification(lease.run_id, lease.issue_id, false, &verdict.to_json())
+                .record_verification_for_worker(
+                    lease.run_id,
+                    lease.issue_id,
+                    &lease.worker_id,
+                    false,
+                    &verdict.to_json(),
+                )
                 .await
             {
                 Ok(state) => state,
@@ -3900,9 +3906,10 @@ impl Worker {
                     .collect();
                 let state = match self
                     .scheduler
-                    .block_verification_secret_detected(
+                    .block_verification_secret_detected_for_worker(
                         lease.run_id,
                         lease.issue_id,
+                        &lease.worker_id,
                         &verdict.to_json(),
                         &scan_report.repo,
                         &classes,
@@ -3952,9 +3959,10 @@ impl Worker {
             if let Some(failure) = push_block {
                 let state = match self
                     .scheduler
-                    .block_verification_push_failed(
+                    .block_verification_push_failed_for_worker(
                         lease.run_id,
                         lease.issue_id,
+                        &lease.worker_id,
                         &verdict.to_json(),
                         &failure.repo,
                         &failure.commit,
@@ -4116,9 +4124,10 @@ impl Worker {
                                 .await
                         } else {
                             self.scheduler
-                                .record_verification(
+                                .record_verification_for_worker(
                                     lease.run_id,
                                     lease.issue_id,
+                                    &lease.worker_id,
                                     verdict.passed,
                                     &verdict.to_json(),
                                 )
@@ -4127,9 +4136,10 @@ impl Worker {
                     }
                     Some(_) | None => {
                         self.scheduler
-                            .record_verification(
+                            .record_verification_for_worker(
                                 lease.run_id,
                                 lease.issue_id,
+                                &lease.worker_id,
                                 verdict.passed,
                                 &verdict.to_json(),
                             )
@@ -4202,7 +4212,7 @@ impl Worker {
     ) -> Result<RunReport, WorkerError> {
         let state = match self
             .scheduler
-            .abort_verification_for_halt(lease.run_id, lease.issue_id)
+            .abort_verification_for_halt_for_worker(lease.run_id, lease.issue_id, &lease.worker_id)
             .await
         {
             Ok(state) => state,

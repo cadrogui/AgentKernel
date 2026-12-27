@@ -206,8 +206,82 @@ pub async fn extend_lease(
     .await?)
 }
 
-/// Borra el lease de verificación de `run_id`; `false` si no había (otro lo cerró).
+/// Bloquea `FOR UPDATE` el lease de verificación de `run_id` (y opcionalmente exige `worker_id`)
+/// sin borrarlo ni disparar `event_seq` todavía (ADR-0014, RH-26 B2/B5).
+pub async fn lock_lease(
+    conn: &mut PgConnection,
+    run_id: RunId,
+    worker_id: Option<&str>,
+) -> Result<bool, StoreError> {
+    let found: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM verification_leases
+         WHERE run_id = $1 AND ($2::text IS NULL OR worker_id = $2)
+         FOR UPDATE",
+    )
+    .bind(run_id.as_uuid())
+    .bind(worker_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(found.is_some())
+}
+
+/// `true` si la corrida todavía tiene un canary abierto (`active` o `rollback_pending`).
+pub async fn has_open_canary(conn: &mut PgConnection, run_id: RunId) -> Result<bool, StoreError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM canary_deployments
+             WHERE run_id = $1 AND state IN ('active', 'rollback_pending')
+         )",
+    )
+    .bind(run_id.as_uuid())
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Borra el lease de verificación de `run_id` solo si no hay un canary abierto; `false` si no
+/// había lease o si el canary sigue abierto (`active`/`rollback_pending`, RH-26 B2).
 pub async fn take_lease(conn: &mut PgConnection, run_id: RunId) -> Result<bool, StoreError> {
+    take_lease_checked(conn, run_id, None).await
+}
+
+/// Como [`take_lease`], exigiendo además que el lease pertenezca a `worker_id` (RH-26 B2).
+pub async fn take_lease_for_worker(
+    conn: &mut PgConnection,
+    run_id: RunId,
+    worker_id: &str,
+) -> Result<bool, StoreError> {
+    take_lease_checked(conn, run_id, Some(worker_id)).await
+}
+
+async fn take_lease_checked(
+    conn: &mut PgConnection,
+    run_id: RunId,
+    worker_id: Option<&str>,
+) -> Result<bool, StoreError> {
+    Ok(sqlx::query(
+        "DELETE FROM verification_leases
+         WHERE run_id = $1
+           AND ($2::text IS NULL OR worker_id = $2)
+           AND NOT EXISTS (
+               SELECT 1 FROM canary_deployments c
+               WHERE c.run_id = $1 AND c.state IN ('active', 'rollback_pending')
+           )",
+    )
+    .bind(run_id.as_uuid())
+    .bind(worker_id)
+    .execute(conn)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Borra el lease de verificación de `run_id` sin exigir que `canary_deployments` esté cerrado.
+/// Reservado para `claim_stale_canary_rollback`, que reemplaza el lease del worker muerto por el
+/// del recuperador en la misma transacción.
+pub async fn take_lease_for_recovery_claim(
+    conn: &mut PgConnection,
+    run_id: RunId,
+) -> Result<bool, StoreError> {
     Ok(
         sqlx::query("DELETE FROM verification_leases WHERE run_id = $1")
             .bind(run_id.as_uuid())
@@ -224,13 +298,23 @@ pub async fn take_lease(conn: &mut PgConnection, run_id: RunId) -> Result<bool, 
 /// lease de verificación y devuelve el issue a `queued` con `requeue_reason = 'platform_halted'`
 /// sin contar intento, sin veredicto y dejando `runs.progressed = NULL`.
 ///
-/// Devuelve `false` si el lease de verificación ya no existía (el reaper lo cerró antes).
+/// Devuelve `false` si el lease de verificación ya no existía, pertenece a otro worker o hay un
+/// canary abierto (RH-26 B2).
 pub async fn abort_for_halt(
     conn: &mut PgConnection,
     run_id: RunId,
     issue_id: IssueId,
+    worker_id: Option<&str>,
 ) -> Result<bool, StoreError> {
     let issue = issues::get_for_update(conn, issue_id).await?;
+    if has_open_canary(conn, run_id).await? {
+        return Ok(false);
+    }
+    if let Some(worker_id) = worker_id
+        && !lock_lease(conn, run_id, Some(worker_id)).await?
+    {
+        return Ok(false);
+    }
     if issue.state == IssueState::Verifying {
         let next = issue.state.apply(IssueEvent::ReleaseLease)?;
         debug_assert_eq!(next, IssueState::Queued);
@@ -250,17 +334,28 @@ pub async fn abort_for_halt(
 /// bloquea el issue con `block_reason = 'secret_detected'`, fija `runs.progressed = false` y emite
 /// `repo.secret_detected` sin contenido del secreto.
 ///
-/// Devuelve `false` si el lease de verificación ya no existía (el reaper lo cerró antes).
+/// Devuelve `false` si el lease de verificación ya no existía, pertenece a otro worker o hay un
+/// canary abierto (RH-26 B2).
+#[allow(clippy::too_many_arguments)]
 pub async fn block_for_secret_detected(
     conn: &mut PgConnection,
     run_id: RunId,
     issue_id: IssueId,
+    worker_id: Option<&str>,
     verdict: &serde_json::Value,
     repo: &str,
     classes: &[String],
     total_findings: i32,
 ) -> Result<bool, StoreError> {
     let issue = issues::get_for_update(conn, issue_id).await?;
+    if has_open_canary(conn, run_id).await? {
+        return Ok(false);
+    }
+    if let Some(worker_id) = worker_id
+        && !lock_lease(conn, run_id, Some(worker_id)).await?
+    {
+        return Ok(false);
+    }
     if issue.state == IssueState::Verifying {
         let next = issue.state.apply(IssueEvent::Block)?;
         debug_assert_eq!(next, IssueState::Blocked);
@@ -286,12 +381,14 @@ pub async fn block_for_secret_detected(
 /// `block_reason = 'push_failed'`, fija `runs.progressed = false` y emite `repo.push_failed` sin
 /// texto de git.
 ///
-/// Devuelve `false` si el lease de verificación ya no existía (el reaper lo cerró antes).
+/// Devuelve `false` si el lease de verificación ya no existía, pertenece a otro worker o hay un
+/// canary abierto (RH-26 B2).
 #[allow(clippy::too_many_arguments)]
 pub async fn block_for_push_failed(
     conn: &mut PgConnection,
     run_id: RunId,
     issue_id: IssueId,
+    worker_id: Option<&str>,
     verdict: &serde_json::Value,
     repo: &str,
     commit: &str,
@@ -300,6 +397,14 @@ pub async fn block_for_push_failed(
     pr_number: Option<i64>,
 ) -> Result<bool, StoreError> {
     let issue = issues::get_for_update(conn, issue_id).await?;
+    if has_open_canary(conn, run_id).await? {
+        return Ok(false);
+    }
+    if let Some(worker_id) = worker_id
+        && !lock_lease(conn, run_id, Some(worker_id)).await?
+    {
+        return Ok(false);
+    }
     if issue.state == IssueState::Verifying {
         let next = issue.state.apply(IssueEvent::Block)?;
         debug_assert_eq!(next, IssueState::Blocked);
@@ -389,6 +494,29 @@ pub async fn obligations(
 
 // --- RH-26: candado por deployment y recuperación de canarios huérfanos -------------------------
 
+/// Canoniza una URL `https://host[:puerto][/ruta]` para identidad de candado por deployment
+/// (esquema/host en minúsculas, sin `:443` por defecto y sin `/` final redundante). Coincide
+/// exactamente con `canonicalize_canary_server` en Postgres (RH-26 B5).
+pub fn canonicalize_canary_server(server: &str) -> String {
+    let trimmed = server.trim_end_matches('/');
+    let Some(rest) = trimmed
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .map(|_| &trimmed[8..])
+    else {
+        return trimmed.to_owned();
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let authority_lower = authority.to_ascii_lowercase();
+    let authority_norm = authority_lower
+        .strip_suffix(":443")
+        .unwrap_or(&authority_lower);
+    format!("https://{authority_norm}{path}")
+}
+
 /// Estado terminal al cerrar un candado canary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanaryLockState {
@@ -407,6 +535,23 @@ impl CanaryLockState {
             Self::Released => "released",
         }
     }
+}
+
+/// Resultado de comprobar antes de fijar la base (`pin_base`) si el deployment admite un canary
+/// nuevo (RH-26 B4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CanaryPinStatus {
+    Allowed,
+    ActiveCanary,
+    RollbackFailed { pinned_hash: String },
+}
+
+/// Resultado de intentar adquirir el candado por deployment en Postgres (RH-26 B4/B5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CanaryLockAcquireResult {
+    Acquired,
+    Busy,
+    RollbackFailed { pinned_hash: String },
 }
 
 /// Parámetros para tomar el candado de un deployment canary.
@@ -445,14 +590,86 @@ pub struct StaleCanaryRollback {
     pub rollout_timeout_secs: u64,
     pub timeout_secs: u64,
     pub previous_worker_id: Option<String>,
+    pub recovery_attempts: i32,
 }
 
-/// Toma el candado del deployment para `run_id` + `verifier_name`. Devuelve `true` si se adquirió
-/// o `false` si otro canary está activo o pendiente de rollback sobre el mismo deployment.
+/// Comprueba antes de `pin_base` si el deployment tiene un canary abierto o quedó en
+/// `rollback_failed` sin haber vuelto al `pinned_hash` bueno (RH-26 B4).
+pub async fn check_canary_pin(
+    conn: &mut PgConnection,
+    run_id: RunId,
+    platform: &str,
+    server: &str,
+    namespace: &str,
+    deployment: &str,
+    observed_hash: &str,
+) -> Result<CanaryPinStatus, StoreError> {
+    let canonical = canonicalize_canary_server(server);
+    let latest: Option<(String, String)> = sqlx::query_as(
+        "SELECT c.state, c.pinned_hash
+         FROM canary_deployments c
+         JOIN runs r ON r.id = $1
+         WHERE c.tenant_id = r.tenant_id
+           AND c.platform = $2
+           AND c.server = $3
+           AND c.namespace = $4
+           AND c.deployment = $5
+         ORDER BY c.created_at DESC, c.id DESC
+         LIMIT 1",
+    )
+    .bind(run_id.as_uuid())
+    .bind(platform)
+    .bind(&canonical)
+    .bind(namespace)
+    .bind(deployment)
+    .fetch_optional(conn)
+    .await?;
+    match latest.as_ref().map(|(s, h)| (s.as_str(), h.as_str())) {
+        Some(("active" | "rollback_pending", _)) => Ok(CanaryPinStatus::ActiveCanary),
+        Some(("rollback_failed", pinned_hash)) if pinned_hash != observed_hash => {
+            Ok(CanaryPinStatus::RollbackFailed {
+                pinned_hash: pinned_hash.to_owned(),
+            })
+        }
+        _ => Ok(CanaryPinStatus::Allowed),
+    }
+}
+
+/// Toma el candado del deployment para `run_id` + `verifier_name`.
+/// Devuelve `Acquired`, `Busy` (otro canary abierto) o `RollbackFailed` si el último canary del
+/// deployment falló el rollback y la base propuesta no coincide con el `pinned_hash` bueno.
 pub async fn acquire_canary_lock(
     conn: &mut PgConnection,
     spec: &CanaryLockSpec<'_>,
-) -> Result<bool, StoreError> {
+) -> Result<CanaryLockAcquireResult, StoreError> {
+    let canonical_server = canonicalize_canary_server(spec.server);
+    let latest: Option<(String, String)> = sqlx::query_as(
+        "SELECT c.state, c.pinned_hash
+         FROM canary_deployments c
+         JOIN runs r ON r.id = $1
+         WHERE c.tenant_id = r.tenant_id
+           AND c.platform = $2
+           AND c.server = $3
+           AND c.namespace = $4
+           AND c.deployment = $5
+         ORDER BY c.created_at DESC, c.id DESC
+         LIMIT 1",
+    )
+    .bind(spec.run_id.as_uuid())
+    .bind(spec.platform)
+    .bind(&canonical_server)
+    .bind(spec.namespace)
+    .bind(spec.deployment)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((ref state, ref pinned_hash)) = latest
+        && state == "rollback_failed"
+        && pinned_hash != spec.pinned_hash
+    {
+        return Ok(CanaryLockAcquireResult::RollbackFailed {
+            pinned_hash: pinned_hash.clone(),
+        });
+    }
     let rows = sqlx::query(
         "INSERT INTO canary_deployments (
              tenant_id, run_id, issue_id, verifier_name, platform, server, namespace, deployment,
@@ -470,7 +687,7 @@ pub async fn acquire_canary_lock(
     .bind(spec.issue_id.as_uuid())
     .bind(spec.verifier_name)
     .bind(spec.platform)
-    .bind(spec.server)
+    .bind(&canonical_server)
     .bind(spec.namespace)
     .bind(spec.deployment)
     .bind(spec.credential)
@@ -482,7 +699,11 @@ pub async fn acquire_canary_lock(
     .execute(conn)
     .await?
     .rows_affected();
-    Ok(rows > 0)
+    Ok(if rows > 0 {
+        CanaryLockAcquireResult::Acquired
+    } else {
+        CanaryLockAcquireResult::Busy
+    })
 }
 
 /// Cierra un candado canary que estaba en `active`, liberando el deployment.
@@ -507,11 +728,13 @@ pub async fn close_active_canary_lock(
     Ok(rows > 0)
 }
 
-/// Bloquea (`FOR UPDATE OF i SKIP LOCKED`) un canary abierto cuyo lease venció antes de `cutoff`.
-/// Orden de locks: `issues` primero (coherente con `lock_stale` y `record_verification`).
+/// Bloquea (`FOR UPDATE OF i, c SKIP LOCKED`) un canary abierto cuyo lease (incluyendo
+/// `recovery_lease_until`) venció antes de `cutoff` y cuyo backoff ya venció (RH-26 B3/B5).
+/// Orden de locks: `issues` → `canary_deployments` (ADR-0014).
 pub async fn lock_stale_canary(
     conn: &mut PgConnection,
     cutoff: DateTime<Utc>,
+    now: DateTime<Utc>,
 ) -> Result<Option<StaleCanaryRollback>, StoreError> {
     type Row = (
         Uuid,
@@ -529,23 +752,26 @@ pub async fn lock_stale_canary(
         i64,
         i64,
         Option<String>,
+        i32,
     );
     let row: Option<Row> = sqlx::query_as(
         "SELECT c.id, c.run_id, c.issue_id, c.verifier_name, c.platform, c.server, c.namespace,
                 c.deployment, c.credential, c.ca_data, c.pinned_revision, c.pinned_hash,
-                c.rollout_timeout_secs, c.timeout_secs, l.worker_id
+                c.rollout_timeout_secs, c.timeout_secs, l.worker_id, c.recovery_attempts
          FROM canary_deployments c
          JOIN issues i ON i.id = c.issue_id
          LEFT JOIN verification_leases l ON l.run_id = c.run_id
          WHERE c.state IN ('active', 'rollback_pending')
            AND i.state = 'verifying'
            AND NOT EXISTS (SELECT 1 FROM verifications v WHERE v.run_id = c.run_id)
-           AND COALESCE(l.lease_until, c.updated_at) < $1
-         ORDER BY COALESCE(l.lease_until, c.updated_at), c.id
+           AND COALESCE(GREATEST(l.lease_until, c.recovery_lease_until), c.updated_at) < $1
+           AND (c.recovery_next_attempt_at IS NULL OR c.recovery_next_attempt_at <= $2)
+         ORDER BY COALESCE(GREATEST(l.lease_until, c.recovery_lease_until), c.updated_at), c.id
          LIMIT 1
-         FOR UPDATE OF i SKIP LOCKED",
+         FOR UPDATE OF i, c SKIP LOCKED",
     )
     .bind(cutoff)
+    .bind(now)
     .fetch_optional(conn)
     .await?;
     Ok(row.map(
@@ -565,6 +791,7 @@ pub async fn lock_stale_canary(
             rollout_timeout_secs,
             timeout_secs,
             previous_worker_id,
+            recovery_attempts,
         )| StaleCanaryRollback {
             id,
             run_id: RunId::from_uuid(run_id),
@@ -576,16 +803,18 @@ pub async fn lock_stale_canary(
             deployment,
             credential,
             ca_data,
-            pinned_revision: u64::try_from(pinned_revision).unwrap_or(0),
+            pinned_revision: u64::try_from(pinned_revision).unwrap_or(1),
             pinned_hash,
             rollout_timeout_secs: u64::try_from(rollout_timeout_secs).unwrap_or(300),
             timeout_secs: u64::try_from(timeout_secs).unwrap_or(60),
             previous_worker_id,
+            recovery_attempts,
         },
     ))
 }
 
-/// Pasa el canary a `rollback_pending` asignado al worker de recuperación, manteniendo el candado.
+/// Pasa el canary a `rollback_pending` asignado al worker de recuperación, manteniendo el candado
+/// e incrementando `recovery_attempts`.
 pub async fn mark_canary_rollback_pending(
     conn: &mut PgConnection,
     id: Uuid,
@@ -594,7 +823,11 @@ pub async fn mark_canary_rollback_pending(
 ) -> Result<(), StoreError> {
     sqlx::query(
         "UPDATE canary_deployments
-         SET state = 'rollback_pending', recovery_worker_id = $2, recovery_lease_until = $3
+         SET state = 'rollback_pending',
+             recovery_worker_id = $2,
+             recovery_lease_until = $3,
+             recovery_attempts = recovery_attempts + 1,
+             recovery_next_attempt_at = NULL
          WHERE id = $1 AND state IN ('active', 'rollback_pending')",
     )
     .bind(id)
@@ -603,6 +836,73 @@ pub async fn mark_canary_rollback_pending(
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Renueva `recovery_lease_until` y el `verification_leases` del worker recuperador en orden
+/// `canary_deployments` → `verification_leases` (RH-26 B3/B5). `None` si ya perdió la propiedad.
+pub async fn extend_canary_recovery_lease(
+    conn: &mut PgConnection,
+    run_id: RunId,
+    verifier_name: &str,
+    worker_id: &str,
+    lease_until: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, StoreError> {
+    let updated = sqlx::query(
+        "UPDATE canary_deployments
+         SET recovery_lease_until = $4
+         WHERE run_id = $1 AND verifier_name = $2
+           AND state = 'rollback_pending' AND recovery_worker_id = $3",
+    )
+    .bind(run_id.as_uuid())
+    .bind(verifier_name)
+    .bind(worker_id)
+    .bind(lease_until)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        return Ok(None);
+    }
+    extend_lease(conn, run_id, worker_id, lease_until).await
+}
+
+/// Pospone el siguiente intento de recuperación con backoff tras un fallo transitorio al cerrar
+/// el rollback (RH-26 B3).
+pub async fn defer_canary_recovery(
+    conn: &mut PgConnection,
+    id: Uuid,
+    worker_id: &str,
+    next_attempt_at: DateTime<Utc>,
+) -> Result<bool, StoreError> {
+    let rows = sqlx::query(
+        "UPDATE canary_deployments
+         SET recovery_next_attempt_at = $3
+         WHERE id = $1 AND state = 'rollback_pending' AND recovery_worker_id = $2",
+    )
+    .bind(id)
+    .bind(worker_id)
+    .bind(next_attempt_at)
+    .execute(conn)
+    .await?
+    .rows_affected();
+    Ok(rows > 0)
+}
+
+/// Cierra en `rollback_failed` un canary que agotó el tope de intentos de recuperación (RH-26 B3).
+pub async fn force_close_canary_rollback_failed(
+    conn: &mut PgConnection,
+    id: Uuid,
+) -> Result<bool, StoreError> {
+    let rows = sqlx::query(
+        "UPDATE canary_deployments
+         SET state = 'rollback_failed'
+         WHERE id = $1 AND state IN ('active', 'rollback_pending')",
+    )
+    .bind(id)
+    .execute(conn)
+    .await?
+    .rows_affected();
+    Ok(rows > 0)
 }
 
 /// Cierra un canary en `rollback_pending` tras completar (o fallar) el rollback de recuperación.

@@ -689,7 +689,7 @@ impl Scheduler {
     /// Veredicto de los verificadores de `run_id` (E8-S1, ADR-0042): registra la fila de
     /// `verifications` y aplica `verification_passed` o `verification_failed` en la misma
     /// transacción. Sin fila no hay transición, y viceversa. Consume el lease de la
-    /// verificación; si ya no está, `VerificationLost` (E8-S7).
+    /// verificación; si ya no está o hay un canary abierto, `VerificationLost` (E8-S7, RH-26 B2).
     pub async fn record_verification(
         &self,
         run_id: RunId,
@@ -697,15 +697,58 @@ impl Scheduler {
         passed: bool,
         verdict: &serde_json::Value,
     ) -> Result<IssueState, SchedulerError> {
+        self.record_verification_inner(run_id, issue_id, None, passed, verdict)
+            .await
+    }
+
+    /// Como [`Self::record_verification`], exigiendo además que el lease de verificación siga
+    /// perteneciendo a `worker_id` (impide que un worker zombi robe el lease de un recuperador,
+    /// RH-26 B2).
+    pub async fn record_verification_for_worker(
+        &self,
+        run_id: RunId,
+        issue_id: IssueId,
+        worker_id: &WorkerId,
+        passed: bool,
+        verdict: &serde_json::Value,
+    ) -> Result<IssueState, SchedulerError> {
+        self.record_verification_inner(run_id, issue_id, Some(worker_id.as_str()), passed, verdict)
+            .await
+    }
+
+    async fn record_verification_inner(
+        &self,
+        run_id: RunId,
+        issue_id: IssueId,
+        worker_id: Option<&str>,
+        passed: bool,
+        verdict: &serde_json::Value,
+    ) -> Result<IssueState, SchedulerError> {
         let mut tx = self.pool.begin().await?;
         issues::get_for_update(&mut tx, issue_id).await?;
-        // Sin lease, el reaper ya cerró esta verificación (y el issue pudo volver a
-        // `verifying` con otra corrida): el veredicto tardío no decide nada.
-        if !verifications::take_lease(&mut tx, run_id).await? {
+        // Orden global ADR-0014: `issues` → `canary_deployments` → `verification_leases` →
+        // `verifications` → `event_seq` al final (RH-26 B2/B5).
+        if verifications::has_open_canary(&mut tx, run_id).await? {
+            tx.rollback().await?;
+            return Err(SchedulerError::VerificationLost { run_id });
+        }
+        // Sin lease (o perteneciente a otro worker), el reaper o el recuperador ya tomó esta
+        // verificación: el veredicto tardío no decide nada.
+        if !verifications::lock_lease(&mut tx, run_id, worker_id).await? {
             tx.rollback().await?;
             return Err(SchedulerError::VerificationLost { run_id });
         }
         verifications::insert(&mut tx, run_id, issue_id, passed, verdict).await?;
+        let taken = match worker_id {
+            Some(worker_id) => {
+                verifications::take_lease_for_worker(&mut tx, run_id, worker_id).await?
+            }
+            None => verifications::take_lease(&mut tx, run_id).await?,
+        };
+        if !taken {
+            tx.rollback().await?;
+            return Err(SchedulerError::VerificationLost { run_id });
+        }
         if passed {
             self.passed_in(tx, issue_id).await
         } else {
@@ -722,8 +765,30 @@ impl Scheduler {
         run_id: RunId,
         issue_id: IssueId,
     ) -> Result<IssueState, SchedulerError> {
+        self.abort_verification_for_halt_inner(run_id, issue_id, None)
+            .await
+    }
+
+    /// Como [`Self::abort_verification_for_halt`], verificando que el lease pertenezca a
+    /// `worker_id` (RH-26 B2).
+    pub async fn abort_verification_for_halt_for_worker(
+        &self,
+        run_id: RunId,
+        issue_id: IssueId,
+        worker_id: &WorkerId,
+    ) -> Result<IssueState, SchedulerError> {
+        self.abort_verification_for_halt_inner(run_id, issue_id, Some(worker_id.as_str()))
+            .await
+    }
+
+    async fn abort_verification_for_halt_inner(
+        &self,
+        run_id: RunId,
+        issue_id: IssueId,
+        worker_id: Option<&str>,
+    ) -> Result<IssueState, SchedulerError> {
         let mut tx = self.pool.begin().await?;
-        if !verifications::abort_for_halt(&mut tx, run_id, issue_id).await? {
+        if !verifications::abort_for_halt(&mut tx, run_id, issue_id, worker_id).await? {
             tx.rollback().await?;
             return Err(SchedulerError::VerificationLost { run_id });
         }
@@ -744,6 +809,54 @@ impl Scheduler {
         &self,
         run_id: RunId,
         issue_id: IssueId,
+        verdict: &serde_json::Value,
+        repo: &str,
+        classes: &[String],
+        total_findings: usize,
+    ) -> Result<IssueState, SchedulerError> {
+        self.block_verification_secret_detected_inner(
+            run_id,
+            issue_id,
+            None,
+            verdict,
+            repo,
+            classes,
+            total_findings,
+        )
+        .await
+    }
+
+    /// Como [`Self::block_verification_secret_detected`], exigiendo que el lease pertenezca a
+    /// `worker_id` (RH-26 B2).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn block_verification_secret_detected_for_worker(
+        &self,
+        run_id: RunId,
+        issue_id: IssueId,
+        worker_id: &WorkerId,
+        verdict: &serde_json::Value,
+        repo: &str,
+        classes: &[String],
+        total_findings: usize,
+    ) -> Result<IssueState, SchedulerError> {
+        self.block_verification_secret_detected_inner(
+            run_id,
+            issue_id,
+            Some(worker_id.as_str()),
+            verdict,
+            repo,
+            classes,
+            total_findings,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn block_verification_secret_detected_inner(
+        &self,
+        run_id: RunId,
+        issue_id: IssueId,
+        worker_id: Option<&str>,
         verdict: &serde_json::Value,
         repo: &str,
         classes: &[String],
@@ -773,7 +886,7 @@ impl Scheduler {
             })?;
         let mut tx = self.pool.begin().await?;
         if !verifications::block_for_secret_detected(
-            &mut tx, run_id, issue_id, verdict, repo, classes, total,
+            &mut tx, run_id, issue_id, worker_id, verdict, repo, classes, total,
         )
         .await?
         {
@@ -797,6 +910,54 @@ impl Scheduler {
         &self,
         run_id: RunId,
         issue_id: IssueId,
+        verdict: &serde_json::Value,
+        repo: &str,
+        commit: &str,
+        reason: &str,
+        attempts: u32,
+        pr_number: Option<u64>,
+    ) -> Result<IssueState, SchedulerError> {
+        self.block_verification_push_failed_inner(
+            run_id, issue_id, None, verdict, repo, commit, reason, attempts, pr_number,
+        )
+        .await
+    }
+
+    /// Como [`Self::block_verification_push_failed`], exigiendo que el lease pertenezca a
+    /// `worker_id` (RH-26 B2).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn block_verification_push_failed_for_worker(
+        &self,
+        run_id: RunId,
+        issue_id: IssueId,
+        worker_id: &WorkerId,
+        verdict: &serde_json::Value,
+        repo: &str,
+        commit: &str,
+        reason: &str,
+        attempts: u32,
+        pr_number: Option<u64>,
+    ) -> Result<IssueState, SchedulerError> {
+        self.block_verification_push_failed_inner(
+            run_id,
+            issue_id,
+            Some(worker_id.as_str()),
+            verdict,
+            repo,
+            commit,
+            reason,
+            attempts,
+            pr_number,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn block_verification_push_failed_inner(
+        &self,
+        run_id: RunId,
+        issue_id: IssueId,
+        worker_id: Option<&str>,
         verdict: &serde_json::Value,
         repo: &str,
         commit: &str,
@@ -847,6 +1008,7 @@ impl Scheduler {
             &mut tx,
             run_id,
             issue_id,
+            worker_id,
             verdict,
             repo,
             commit,
@@ -1346,7 +1508,6 @@ impl Scheduler {
                 tx.rollback().await?;
                 break;
             };
-            verifications::take_lease(&mut tx, stale.run_id).await?;
             let verdict = serde_json::json!({
                 "passed": false,
                 "checks": [{
@@ -1361,6 +1522,7 @@ impl Scheduler {
                 }],
             });
             verifications::insert(&mut tx, stale.run_id, stale.issue_id, false, &verdict).await?;
+            verifications::take_lease(&mut tx, stale.run_id).await?;
             let state = self.failed_in(tx, stale.issue_id).await?;
             self.metrics.verifications_lost_total.inc();
             tracing::warn!(

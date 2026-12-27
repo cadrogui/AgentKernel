@@ -702,3 +702,69 @@ async fn dead_worker_mid_canary_window_is_rolled_back_on_recovery(pool: PgPool) 
         0
     );
 }
+
+/// RH-26 B4: tras `rollback_failed`, un segundo wake (u otro issue en cola) sobre el mismo
+/// deployment NO fija el hash roto como `pinned_hash` ni apila un segundo canary encima.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn second_wake_after_rollback_failed_does_not_poison_pinned_hash_or_stack_canary(
+    pool: PgPool,
+) {
+    let cluster = Cluster::new(3);
+    cluster.set("hash.3", "good3hash");
+    cluster.set("hash.4", "broken4hash");
+    cluster.set("undo_fail", "1");
+    let (s, _prom) = canary_setup(&pool, &cluster, vec![0.001, 0.4, 0.001]).await;
+    let id = new_issue(&pool, "Deploy con rollback fallido", None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    // Primer wake: despliega rev 4 (`broken4hash`), falla SLO, falla `rollout undo` ->
+    // `rollback_failed` y el issue vuelve a `queued`.
+    let mut first_report = None;
+    for _ in 0..5 {
+        if let Some(run) = w.tick().await.unwrap().runs.pop() {
+            first_report = Some(run);
+            break;
+        }
+    }
+    let first = first_report.expect("primera corrida");
+    assert_eq!(
+        first.verdict.as_ref().unwrap().checks[0].reason,
+        Some(ak_verifiers::FailReason::RollbackFailed)
+    );
+    assert_eq!(issue(&pool, id).await.state, IssueState::Queued);
+
+    // Segundo wake con el clúster todavía en el hash roto (`broken4hash`): `pin_base` debe
+    // rechazar fijar `broken4hash` como base sana y no debe abrir otra fila en
+    // `canary_deployments`.
+    let mut second_report = None;
+    for _ in 0..5 {
+        if let Some(run) = w.tick().await.unwrap().runs.pop() {
+            second_report = Some(run);
+            break;
+        }
+    }
+    let second = second_report.expect("segunda corrida");
+    let verdict = second.verdict.clone().unwrap();
+    assert!(!verdict.passed, "{verdict:?}");
+    assert_eq!(
+        verdict.checks[0].reason,
+        Some(ak_verifiers::FailReason::CanaryUnavailable),
+        "{verdict:?}"
+    );
+    assert_eq!(
+        verdict.checks[0].evidence["cause"]["cause"], "base_unpinned",
+        "{verdict:?}"
+    );
+    assert!(
+        verdict.checks[0].evidence["cause"]["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("rollback_failed"),
+        "{verdict:?}"
+    );
+    // Solo debe existir la fila original de `canary_deployments` (no se apiló un segundo canary).
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM canary_deployments").await,
+        1
+    );
+}

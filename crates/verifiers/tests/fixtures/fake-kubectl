@@ -87,8 +87,8 @@ case "$1 $2" in
         fi
         un=$(cat "$st/unavailable" 2>/dev/null || echo 0)
         av=$((3 - un))
-        printf '{"metadata":{"name":"%s","generation":%s,"annotations":{"deployment.kubernetes.io/revision":"%s"}},"spec":{"replicas":3},"status":{"observedGeneration":%s,"replicas":3,"updatedReplicas":3,"availableReplicas":%s,"unavailableReplicas":%s}}\n' \
-            "$dep" "$rev" "$rev" "$rev" "$av" "$un"
+        printf '{"metadata":{"name":"%s","uid":"dep-uid-%s","generation":%s,"annotations":{"deployment.kubernetes.io/revision":"%s"}},"spec":{"replicas":3},"status":{"observedGeneration":%s,"replicas":3,"updatedReplicas":3,"availableReplicas":%s,"unavailableReplicas":%s}}\n' \
+            "$dep" "$dep" "$rev" "$rev" "$rev" "$av" "$un"
         if [ -f "$st/bump_after_first_get" ]; then
             # `bump_after_first_get` se dispara después de que `pin` leyó tanto el deployment como
             # el ReplicaSet, o al leer por primera vez el deployment (guardamos el hash de `rev`).
@@ -118,8 +118,8 @@ case "$1 $2" in
                 printf ','
             fi
             first=0
-            printf '{"metadata":{"name":"%s-%s","annotations":{"deployment.kubernetes.io/revision":"%s"},"labels":{"pod-template-hash":"%s"},"ownerReferences":[{"kind":"Deployment","name":"%s"}]}}' \
-                "$dep" "$h" "$rev" "$h" "$dep"
+            printf '{"metadata":{"name":"%s-%s","annotations":{"deployment.kubernetes.io/revision":"%s"},"labels":{"pod-template-hash":"%s"},"ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"%s","uid":"dep-uid-%s","controller":true}]}}' \
+                "$dep" "$h" "$rev" "$h" "$dep" "$dep"
         done
         printf ']}\n'
         if [ -f "$st/.pending_bump" ]; then
@@ -136,6 +136,8 @@ case "$1 $2" in
         code=$(cat "$st/status_exit" 2>/dev/null || echo 0)
         if [ "$code" != 0 ]; then
             echo "error: deployment \"api\" exceeded its progress deadline" >&2
+        elif [ -f "$st/clear_unavailable_on_status" ]; then
+            rm -f "$st/unavailable" "$st/clear_unavailable_on_status"
         fi
         rm -f "$st/status_exit"
         exit "$code"
@@ -154,6 +156,10 @@ case "$1 $2" in
                 --to-revision=*) target="${arg#--to-revision=}" ;;
             esac
         done
+        if [ -n "$target" ] && { [ -f "$st/consumed.$dep.$target" ] || [ -f "$st/consumed.$target" ]; }; then
+            echo "error: unable to find specified revision $target in history" >&2
+            exit 1
+        fi
         next=$((rev + 1))
         if [ -f "$st/undo_wrong_hash" ]; then
             wrong=$(cat "$st/undo_wrong_hash")
@@ -163,6 +169,7 @@ case "$1 $2" in
             th=$(hash_for "$dep" "$target")
             printf '%s' "$th" > "$st/hash.$next"
             printf '%s' "$th" > "$st/dep.$dep.hash.$next"
+            touch "$st/consumed.$dep.$target"
         fi
         echo "$next" > "$rf"
         rm -f "$st/unavailable"

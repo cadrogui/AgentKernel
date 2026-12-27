@@ -44,7 +44,7 @@ pub use sandbox::{ExecStatus, Execution, SandboxExec};
 pub use spec::{
     CanaryPlatform, DEFAULT_FINDINGS_FILE, DEFAULT_MAX_FINDINGS, DEFAULT_MIN_FINDINGS,
     MAX_CANARY_SLOS, MAX_FINDINGS_CAP, MAX_SAFE_PATH_BYTES, MAX_VERIFIERS, RequiredCheck, SloSpec,
-    SpecError, VerifierSpec, is_safe_path, load_role_file, parse_role,
+    SpecError, VerifierSpec, canonicalize_https_url, is_safe_path, load_role_file, parse_role,
 };
 
 /// Tope de cada salida (stdout o stderr) que entra en la evidencia: lo demás se descarta al

@@ -598,7 +598,11 @@ pub(crate) fn is_k8s_name(s: &str, max: usize, dots: bool) -> bool {
 
 /// `https://host[:puerto][/ruta]` con caracteres que no necesitan escape en un script ni en YAML.
 pub(crate) fn is_https_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
+    let Some(rest) = url
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+    else {
         return false;
     };
     let host = rest.split(['/', ':']).next().unwrap_or_default();
@@ -610,6 +614,28 @@ pub(crate) fn is_https_url(url: &str) -> bool {
         && rest
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._/:".contains(&b))
+}
+
+/// Canoniza una URL `https://host[:puerto][/ruta]` (esquema y host en minúsculas, sin `:443` por
+/// defecto y sin `/` final) para identidad del candado por deployment (RH-26 B5).
+pub fn canonicalize_https_url(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    let Some(rest) = trimmed
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .map(|_| &trimmed[8..])
+    else {
+        return trimmed.to_owned();
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let authority_lower = authority.to_ascii_lowercase();
+    let authority_norm = authority_lower
+        .strip_suffix(":443")
+        .unwrap_or(&authority_lower);
+    format!("https://{authority_norm}{path}")
 }
 
 /// Nombre de una credencial del catálogo (ADR-0043).

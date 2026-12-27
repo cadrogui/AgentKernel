@@ -215,7 +215,7 @@ impl CanaryLock for MemLocks {
         run_id: RunId,
         _verifier: &'a str,
         _outcome: CanaryLockClose,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    ) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
             let mut active = self.active.lock().unwrap();
             let before = active.len();
@@ -225,7 +225,7 @@ impl CanaryLock for MemLocks {
                 let mut cur = self.current_total.lock().unwrap();
                 *cur = cur.saturating_sub(removed);
             }
-            Ok(())
+            Ok(removed > 0)
         })
     }
 }
@@ -404,8 +404,21 @@ async fn a_rollout_that_does_not_finish_is_rolled_back() {
 async fn failing_probes_roll_back() {
     let cluster = Cluster::new(3);
     let ports = Ports::new(vec![Ok(0.0)]);
+    let suite = Suite::from_specs(&spec(1, 1), &ports.deps());
+    let pins = suite
+        .pin_bases(&cluster.sandbox(), &cluster.root.join("work"))
+        .await;
+    cluster.set("revision", "4");
     cluster.set("unavailable", "2");
-    let check = canary(&cluster, &ports, &spec(1, 1), Some(4)).await;
+    let exec = cluster.sandbox();
+    let head: Option<String> = None;
+    let ctx = VerifyContext {
+        sandbox: &exec,
+        head_ref: &head,
+        base_pins: &pins,
+    };
+    let verdict = suite.run(&RunOutcome::Completed, &ctx).await;
+    let check = verdict.checks.into_iter().next().unwrap();
     assert_eq!(check.reason, Some(FailReason::DeployUnhealthy));
     assert_eq!(check.evidence["cause"]["cause"], "not_ready");
     assert_undo_to(&cluster, 3);
@@ -911,4 +924,141 @@ slo = [{{ name = "error_rate", query = 'sum(rate(http_requests_total{{code=~"5..
         "deployments distintos (api y billing) deben correr en paralelo"
     );
     assert!(shared_locks.active.lock().unwrap().is_empty());
+}
+
+/// RH-26 B3: si un `rollout undo --to-revision=3` previo ya renumeró el ReplicaSet bueno a la
+/// revisión 5 (consumiendo la revisión 3 en K8s) pero el despliegue todavía no está `ready()`,
+/// `recover_rollback_with_credentials` NO re-ejecuta `undo`: espera `rollout status` y reconfirma
+/// salud + `pod-template-hash == pinned_hash`.
+#[tokio::test]
+async fn recovery_awaits_in_progress_rollback_without_re_running_undo() {
+    let cluster = Cluster::new(5);
+    cluster.set("hash.5", "good3hash");
+    cluster.set("consumed.api.3", "1");
+    cluster.set("unavailable", "1");
+    cluster.set("clear_unavailable_on_status", "1");
+    let ports = Ports::new(vec![Ok(0.001)]);
+    let check = ak_verifiers::CanaryCheck {
+        name: "canary".to_owned(),
+        platform: ak_verifiers::CanaryPlatform::Kubernetes,
+        namespace: "prod".to_owned(),
+        deployment: "api".to_owned(),
+        server: "https://k8s.example.internal:6443".to_owned(),
+        ca_data: None,
+        credential: "k8s-prod".to_owned(),
+        rollout_timeout: Duration::from_secs(5),
+        window: Duration::from_secs(0),
+        interval: Duration::from_secs(1),
+        slo: Vec::new(),
+        timeout: Duration::from_secs(5),
+        slo_source: None,
+        credentials: Some(Arc::clone(&ports.creds) as Arc<dyn ak_verifiers::VerifierCredentials>),
+        recorder: Some(Arc::clone(&ports.recorder) as Arc<dyn ak_verifiers::DeployRecorder>),
+        locks: None,
+    };
+    let pinned = ak_verifiers::CanaryBasePin {
+        revision: 3,
+        pod_template_hash: "good3hash".to_owned(),
+    };
+
+    let (ok, detail) = check
+        .recover_rollback_with_credentials(&cluster.sandbox(), &pinned)
+        .await;
+
+    assert!(
+        ok,
+        "recuperación debe esperar el rollback en progreso: {detail}"
+    );
+    assert_eq!(detail["rollback_in_progress_awaited"], true);
+    assert_eq!(detail["hash_matched"], true);
+    assert_eq!(detail["observed_pod_template_hash"], "good3hash");
+    let calls = cluster.calls();
+    assert!(
+        !calls.contains("rollout undo"),
+        "no debe re-ejecutar undo si el hash ya coincide: {calls}"
+    );
+    assert!(
+        calls.contains("rollout status"),
+        "debe esperar rollout status del rollback en progreso: {calls}"
+    );
+}
+
+/// RH-26 B4: `pin_base` exige `state.ready()` y rechaza fijar un deployment no listo.
+#[tokio::test]
+async fn pin_base_rejects_unready_deployment() {
+    let cluster = Cluster::new(3);
+    cluster.set("unavailable", "1");
+    let ports = Ports::new(vec![Ok(0.001)]);
+    let suite = Suite::from_specs(&spec(1, 1), &ports.deps());
+
+    let pins = suite
+        .pin_bases(&cluster.sandbox(), &cluster.root.join("work"))
+        .await;
+
+    match pins.get("canary") {
+        Some(BasePin::Unpinned(msg)) => {
+            assert!(
+                msg.contains("no está listo"),
+                "motivo inesperado en pin_base: {msg}"
+            );
+        }
+        other => panic!("pin_base debía rechazar deployment no listo, devolvió {other:?}"),
+    }
+}
+
+/// RH-26 B2: si `locks.release` devuelve `Ok(false)` (reclamado por recuperación) devuelve
+/// `VerificationLost`; si devuelve `Err` falla cerrado con `CanaryUnavailable`.
+#[tokio::test]
+async fn lock_release_lost_or_error_fails_closed() {
+    struct StubReleaseLock {
+        release_result: Result<bool, String>,
+    }
+    impl CanaryLock for StubReleaseLock {
+        fn acquire<'a>(
+            &'a self,
+            _req: &'a CanaryLockRequest,
+        ) -> BoxFuture<'a, Result<CanaryLockAcquire, String>> {
+            Box::pin(async { Ok(CanaryLockAcquire::Acquired) })
+        }
+        fn release<'a>(
+            &'a self,
+            _run_id: RunId,
+            _verifier: &'a str,
+            _outcome: CanaryLockClose,
+        ) -> BoxFuture<'a, Result<bool, String>> {
+            let res = self.release_result.clone();
+            Box::pin(async move { res })
+        }
+    }
+
+    for (release_result, expected_reason) in [
+        (Ok(false), FailReason::VerificationLost),
+        (Err("db down".to_owned()), FailReason::CanaryUnavailable),
+    ] {
+        let cluster = Cluster::new(3);
+        let ports = Ports::new(vec![Ok(0.001)]);
+        let mut deps = ports.deps();
+        deps.canary_locks = Some(Arc::new(StubReleaseLock { release_result }));
+        let suite = Suite::from_specs(&spec(1, 1), &deps);
+        let mut pins = BasePins::new();
+        pins.insert(
+            "canary".to_owned(),
+            BasePin::Pinned("3:rev3hash".to_owned()),
+        );
+        cluster.set("revision", "4");
+        let exec = cluster.sandbox();
+        let head: Option<String> = None;
+        let ctx = VerifyContext {
+            sandbox: &exec,
+            head_ref: &head,
+            base_pins: &pins,
+        };
+        let verdict = suite.run(&RunOutcome::Completed, &ctx).await;
+        assert!(!verdict.passed, "{verdict:?}");
+        assert_eq!(
+            verdict.checks[0].reason,
+            Some(expected_reason),
+            "{verdict:?}"
+        );
+    }
 }
