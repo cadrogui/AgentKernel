@@ -1251,7 +1251,7 @@ fn host_rule_unwrapped_body(
             } else {
                 &args[..]
             };
-            let isolate_eval = unwrapped.external_wrapper || first.contains('/');
+            let isolate_eval = unwrapped.external_wrapper || first != "eval";
             return budget.with_isolated_cwd_if(isolate_eval, |budget| {
                 host_rule_in_text(&eval_args.join(" "), redirects, depth, budget)
             });
@@ -2828,6 +2828,20 @@ fn track_and_check_symlinks(
     None
 }
 
+fn parse_stack_offset(s: &str) -> Option<(bool, usize)> {
+    let (from_left, digits) = if let Some(d) = s.strip_prefix('+') {
+        (true, d)
+    } else if let Some(d) = s.strip_prefix('-') {
+        (false, d)
+    } else {
+        return None;
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<usize>().ok().map(|n| (from_left, n))
+}
+
 fn update_symlink_cwd(words: &[String], budget: &mut HostBudget) -> Result<bool, ()> {
     let Some((first, rest)) = words.split_first() else {
         return Ok(false);
@@ -2839,20 +2853,168 @@ fn update_symlink_cwd(words: &[String], budget: &mut HostBudget) -> Result<bool,
     }
     let prog = first.as_str();
     if prog == "popd" {
-        if !budget.symlink_dir_stack.is_empty() {
-            if Rc::strong_count(&budget.symlink_dir_stack) > 1
-                && !budget.consume(budget.symlink_dir_stack.len().max(1))
-            {
-                return Err(());
+        let mut no_cd = false;
+        let mut offset: Option<(bool, usize)> = None;
+        let mut after_dd = false;
+        for a in rest {
+            if !after_dd && a == "--" {
+                after_dd = true;
+                continue;
             }
-            if let Some(prev) = Rc::make_mut(&mut budget.symlink_dir_stack).pop() {
+            if !after_dd && a == "-n" {
+                no_cd = true;
+                continue;
+            }
+            if let Some(parsed) = parse_stack_offset(a) {
+                if offset.is_some() {
+                    return Ok(false);
+                }
+                offset = Some(parsed);
+                continue;
+            }
+            return Ok(false);
+        }
+        let stack_len = budget.symlink_dir_stack.len();
+        let total = 1 + stack_len;
+        let pos = match offset {
+            None => 0,
+            Some((true, n)) if n < total => n,
+            Some((false, n)) if n < total => total - 1 - n,
+            Some(_) => return Ok(false),
+        };
+        if stack_len == 0 {
+            return Ok(false);
+        }
+        if Rc::strong_count(&budget.symlink_dir_stack) > 1 && !budget.consume(stack_len.max(1)) {
+            return Err(());
+        }
+        let stack = Rc::make_mut(&mut budget.symlink_dir_stack);
+        if pos == 0 {
+            if let Some(prev) = stack.pop()
+                && !no_cd
+            {
                 budget.symlink_cwd = prev;
                 budget.bump_symlink_state();
             }
+        } else {
+            stack.remove(stack_len - pos);
         }
         return Ok(true);
     }
-    if !matches!(prog, "cd" | "chdir" | "pushd") {
+    if prog == "pushd" {
+        enum PushdTarget<'a> {
+            Dir(&'a str),
+            Rotate(bool, usize),
+        }
+        let mut no_cd = false;
+        let mut target: Option<PushdTarget<'_>> = None;
+        let mut after_dd = false;
+        for a in rest {
+            if !after_dd && a == "--" {
+                after_dd = true;
+                continue;
+            }
+            if !after_dd && a == "-n" {
+                no_cd = true;
+                continue;
+            }
+            if !after_dd && let Some((from_left, n)) = parse_stack_offset(a) {
+                if target.is_some() {
+                    return Ok(false);
+                }
+                target = Some(PushdTarget::Rotate(from_left, n));
+                continue;
+            }
+            if !after_dd && a.starts_with('-') && a != "-" {
+                return Ok(false);
+            }
+            if target.is_some() {
+                return Ok(false);
+            }
+            target = Some(PushdTarget::Dir(a.as_str()));
+        }
+        match target {
+            Some(PushdTarget::Dir(dir)) => {
+                if no_cd {
+                    if budget.symlink_dir_stack.len() < 256 {
+                        let mut pushed = budget.symlink_cwd.clone();
+                        pushed.apply_dir_budgeted(dir, budget.lex_mode, &mut budget.remaining)?;
+                        if Rc::strong_count(&budget.symlink_dir_stack) > 1
+                            && !budget.consume(budget.symlink_dir_stack.len().max(1))
+                        {
+                            return Err(());
+                        }
+                        Rc::make_mut(&mut budget.symlink_dir_stack).push(pushed);
+                    }
+                    return Ok(true);
+                }
+                if budget.symlink_dir_stack.len() < 256 {
+                    if Rc::strong_count(&budget.symlink_dir_stack) > 1
+                        && !budget.consume(budget.symlink_dir_stack.len().max(1))
+                    {
+                        return Err(());
+                    }
+                    let cur = budget.symlink_cwd.clone();
+                    Rc::make_mut(&mut budget.symlink_dir_stack).push(cur);
+                }
+                budget.symlink_cwd.apply_dir_budgeted(
+                    dir,
+                    budget.lex_mode,
+                    &mut budget.remaining,
+                )?;
+                budget.bump_symlink_state();
+                return Ok(true);
+            }
+            Some(PushdTarget::Rotate(from_left, n)) => {
+                let total = 1 + budget.symlink_dir_stack.len();
+                let k = if from_left {
+                    if n >= total {
+                        return Ok(false);
+                    }
+                    n
+                } else {
+                    if n >= total {
+                        return Ok(false);
+                    }
+                    total - 1 - n
+                };
+                if k == 0 || no_cd {
+                    return Ok(true);
+                }
+                if Rc::strong_count(&budget.symlink_dir_stack) > 1 && !budget.consume(total) {
+                    return Err(());
+                }
+                let mut dirs = Vec::with_capacity(total);
+                dirs.push(budget.symlink_cwd.clone());
+                dirs.extend(budget.symlink_dir_stack.iter().rev().cloned());
+                dirs.rotate_left(k);
+                budget.symlink_cwd = dirs.remove(0);
+                dirs.reverse();
+                *Rc::make_mut(&mut budget.symlink_dir_stack) = dirs;
+                budget.bump_symlink_state();
+                return Ok(true);
+            }
+            None => {
+                if budget.symlink_dir_stack.is_empty() {
+                    return Ok(false);
+                }
+                if no_cd {
+                    return Ok(true);
+                }
+                if Rc::strong_count(&budget.symlink_dir_stack) > 1
+                    && !budget.consume(budget.symlink_dir_stack.len().max(1))
+                {
+                    return Err(());
+                }
+                if let Some(top) = Rc::make_mut(&mut budget.symlink_dir_stack).last_mut() {
+                    std::mem::swap(&mut budget.symlink_cwd, top);
+                }
+                budget.bump_symlink_state();
+                return Ok(true);
+            }
+        }
+    }
+    if !matches!(prog, "cd" | "chdir") {
         return Ok(false);
     }
     let mut target: Option<&str> = None;
@@ -2863,37 +3025,18 @@ fn update_symlink_cwd(words: &[String], budget: &mut HostBudget) -> Result<bool,
             continue;
         }
         if !after_dd && a.starts_with('-') && a != "-" {
+            let valid_cd_opt = !a.starts_with("--")
+                && a.len() > 1
+                && a[1..].chars().all(|c| matches!(c, 'L' | 'P' | 'e' | '@'));
+            if !valid_cd_opt {
+                return Ok(false);
+            }
             continue;
         }
-        target = Some(a.as_str());
-        break;
-    }
-    if prog == "pushd" {
-        if let Some(dir) = target {
-            if budget.symlink_dir_stack.len() < 256 {
-                if Rc::strong_count(&budget.symlink_dir_stack) > 1
-                    && !budget.consume(budget.symlink_dir_stack.len().max(1))
-                {
-                    return Err(());
-                }
-                let cur = budget.symlink_cwd.clone();
-                Rc::make_mut(&mut budget.symlink_dir_stack).push(cur);
-            }
-            budget
-                .symlink_cwd
-                .apply_dir_budgeted(dir, budget.lex_mode, &mut budget.remaining)?;
-        } else if !budget.symlink_dir_stack.is_empty() {
-            if Rc::strong_count(&budget.symlink_dir_stack) > 1
-                && !budget.consume(budget.symlink_dir_stack.len().max(1))
-            {
-                return Err(());
-            }
-            if let Some(top) = Rc::make_mut(&mut budget.symlink_dir_stack).last_mut() {
-                std::mem::swap(&mut budget.symlink_cwd, top);
-            }
+        if target.is_some() {
+            return Ok(false);
         }
-        budget.bump_symlink_state();
-        return Ok(true);
+        target = Some(a.as_str());
     }
     let dir = target.unwrap_or("~");
     budget
@@ -4788,6 +4931,58 @@ mod tests {
         // `chdir /tmp` en primer plano sí cambia el directorio del shell actual (`zsh`).
         assert_eq!(
             check_command("ln -s ~ x && chdir /tmp && rm -rf x/"),
+            HostVerdict::Allow
+        );
+    }
+
+    /// RH-16 r8 B4: redirecciones posteriores a grupos compuestos (`{ …; }`, `( … )`, `if …; fi`,
+    /// `<<EOF`, `< <(…)`) en `start_cmd_idx` y allowlist estricta de `symlink_cwd` ante `EVAL`,
+    /// `pushd -n`/`+N`, `cd -Z`/posicionales extra, `popd extra` y `time`/`builtin`/`command`
+    /// con flags desconocidos.
+    #[test]
+    fn rh16_r8_b4_compound_redirects_and_strict_symlink_cwd() {
+        let must_deny = [
+            // Redirecciones posteriores a grupos compuestos evaluadas antes del cuerpo.
+            r#"{ rm -rf x/; } <<< "$(ln -s ~ x)""#,
+            r#"{ rm -rf x/; }<<<"$(ln -s ~ x)""#,
+            r#"( rm -rf x/ ) <<< "$(ln -s ~ x)""#,
+            r#"if true; then rm -rf x/; fi <<< "$(ln -s ~ x)""#,
+            "{ rm -rf x/; } <<EOF\n: $(ln -s ~ x)\nEOF",
+            r#"ln -s ~ x && { cd /tmp; } <<< "$(rm -rf x/)""#,
+            "ln -s ~ x && { cd /tmp; } < <(rm -rf x/)",
+            r#"ln -s ~ x && if true; then cd /tmp; fi <<< "$(rm -rf x/)""#,
+            // `EVAL` en mayúsculas no es builtin `eval`.
+            r#"ln -s ~ x && EVAL "cd /tmp" && rm -rf x/"#,
+            // `pushd -n`, `pushd +1`, `cd -Z`, posicionales extra y `popd extra`.
+            "ln -s ~ x && pushd -n /tmp && rm -rf x/",
+            "ln -s ~ x && pushd +1 && rm -rf x/",
+            "ln -s ~ x && pushd /tmp && pushd +1 && rm -rf x/",
+            "ln -s ~ x && cd -Z /tmp && rm -rf x/",
+            "ln -s ~ x && cd /tmp extra && rm -rf x/",
+            "ln -s ~ /tmp/x && pushd /tmp && popd extra; rm -rf x/",
+            // Envoltorios `time`/`builtin`/`command` con flags no-builtin o desconocidos.
+            "ln -s ~ x && time -o /dev/null cd /tmp && rm -rf x/",
+            "ln -s ~ x && builtin -u cd /tmp && rm -rf x/",
+            "ln -s ~ x && builtin -u X cd /tmp && rm -rf x/",
+            "ln -s ~ x && command -Z cd /tmp && rm -rf x/",
+        ];
+        for cmd in must_deny {
+            assert!(
+                matches!(check_command(cmd), HostVerdict::Deny(_)),
+                "r8 B4 debe ser Deny: {cmd}"
+            );
+        }
+        // Casos válidos de `cd`/`pushd`/`time -p`/`builtin`/`command -p` siguen permitidos.
+        assert_eq!(
+            check_command("ln -s ~ x && cd -P /tmp && rm -rf x/"),
+            HostVerdict::Allow
+        );
+        assert_eq!(
+            check_command("ln -s ~ x && time -p cd /tmp && rm -rf x/"),
+            HostVerdict::Allow
+        );
+        assert_eq!(
+            check_command("ln -s ~ x && command -p cd /tmp && rm -rf x/"),
             HostVerdict::Allow
         );
     }

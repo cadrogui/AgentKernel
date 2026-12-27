@@ -5678,11 +5678,15 @@ fn strip_wrappers_scan(
             // `command -v` / `command -V` consulta el PATH sin ejecutar el argumento.
             let mut j = i + 1;
             let mut lookup = false;
+            let mut non_builtin_flag = false;
             while j < words.len() && words[j].starts_with('-') {
                 let flag = words[j].as_str();
                 if flag == "--" {
                     j += 1;
                     break;
+                }
+                if flag != "-p" {
+                    non_builtin_flag = true;
                 }
                 if !flag.starts_with("--") && flag[1..].contains(['v', 'V']) {
                     lookup = true;
@@ -5694,6 +5698,8 @@ fn strip_wrappers_scan(
             }
             if has_path {
                 has_floor = true;
+                external_wrapper = true;
+            } else if non_builtin_flag {
                 external_wrapper = true;
             }
             stripped_wrapper = true;
@@ -5722,6 +5728,9 @@ fn strip_wrappers_scan(
                 if flag == "--" {
                     i += 1;
                     break;
+                }
+                if base == "builtin" || (base == "time" && flag != "-p") {
+                    external_wrapper = true;
                 }
                 if base == "sudo" && sudo_flag_spawns_shell(flag) {
                     spawns_shell_when_empty = true;

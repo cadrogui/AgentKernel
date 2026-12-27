@@ -2602,6 +2602,15 @@ fn truncate_frames(
     }
 }
 
+fn frame_compound_redir_start(frame: &ScopeFrame, arena: &PipeArena) -> Option<usize> {
+    let gid = frame.group_id?;
+    if arena.groups.get(gid as usize)?.kind == GroupKind::Function {
+        None
+    } else {
+        Some(frame.start_cmd_idx)
+    }
+}
+
 fn close_weak_frame(
     frames: &mut Vec<ScopeFrame>,
     flow_frames: &[usize],
@@ -2609,13 +2618,11 @@ fn close_weak_frame(
     end_cmd_idx: usize,
     group_ranges: &mut Vec<(u32, usize, usize)>,
     arena: &mut PipeArena,
-) {
-    let Some(slot) = weak_slot(target) else {
-        return;
-    };
+) -> Option<usize> {
+    let slot = weak_slot(target)?;
     let base_idx = flow_frames.last().copied().unwrap_or(0);
     if frames[base_idx].weak_counts[slot] == 0 {
-        return;
+        return None;
     }
     while frames.len() > base_idx + 1 {
         let popped = frames.pop().expect("marco débil sobre marco de flujo");
@@ -2627,9 +2634,10 @@ fn close_weak_frame(
             frames[base_idx].weak_counts[s] = frames[base_idx].weak_counts[s].saturating_sub(1);
         }
         if popped.close == target {
-            break;
+            return frame_compound_redir_start(&popped, arena);
         }
     }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2845,6 +2853,10 @@ impl<'a> Lexer<'a> {
         // T-22c-2b-1 sobre `{ …; } |`.
         let mut brace_starts: Vec<usize> = Vec::new();
         let mut last_closed_group: Option<usize> = None;
+        // Inicio del comando compuesto no-función recién cerrado (`)`, `}`, `fi`, `done`, `esac`),
+        // para que sus redirecciones posteriores (`<<<`, `< <(…)`, `<<EOF`) se evalúen antes del
+        // cuerpo del compuesto (RH-16 r8 B4).
+        let mut compound_redir_start: Option<usize> = None;
         // Cursores incrementales monotónicos para `is_at_cmd_pos` (flujo) e
         // `is_at_cmd_pos_for_group` (marcos de anotación), reiniciados al vaciar `words` en
         // `flush_cmd`.
@@ -2870,6 +2882,7 @@ impl<'a> Lexer<'a> {
                           group_ranges: &mut Vec<(u32, usize, usize)>,
                           brace_starts: &mut Vec<usize>,
                           last_closed_group: &mut Option<usize>,
+                          compound_redir_start: &mut Option<usize>,
                           flow_cmd_pos: &mut CmdPosCursor,
                           group_cmd_pos: &mut CmdPosCursor,
                           case_header_cmd: &mut bool,
@@ -2881,6 +2894,7 @@ impl<'a> Lexer<'a> {
                 *in_word = false;
                 *word_quoted = false;
                 let mut closed_brace = false;
+                let mut closed_compound = false;
                 let top_flow_idx = flow_frames.last().copied();
                 let case_non_body = if let Some(idx) = top_flow_idx {
                     match frames[idx].case_state {
@@ -2904,6 +2918,8 @@ impl<'a> Lexer<'a> {
                         }
                         CaseState::ExpectPatternStart => {
                             if !quoted && w == "esac" {
+                                let closed_redir =
+                                    frame_compound_redir_start(&frames[flow_idx], arena);
                                 flow_frames.pop();
                                 truncate_frames(
                                     frames,
@@ -2912,6 +2928,8 @@ impl<'a> Lexer<'a> {
                                     group_ranges,
                                     arena,
                                 );
+                                *compound_redir_start = closed_redir;
+                                closed_compound = closed_redir.is_some();
                             } else {
                                 frames[flow_idx].case_state = Some(CaseState::InPattern);
                             }
@@ -2974,6 +2992,8 @@ impl<'a> Lexer<'a> {
                                 && let Some(flow_idx) = top_flow_idx
                                 && frames[flow_idx].close == CloseKind::Esac
                             {
+                                let closed_redir =
+                                    frame_compound_redir_start(&frames[flow_idx], arena);
                                 flow_frames.pop();
                                 truncate_frames(
                                     frames,
@@ -2982,6 +3002,8 @@ impl<'a> Lexer<'a> {
                                     group_ranges,
                                     arena,
                                 );
+                                *compound_redir_start = closed_redir;
+                                closed_compound = closed_redir.is_some();
                             }
                             *pending_func_def = false;
                         }
@@ -3026,15 +3048,17 @@ impl<'a> Lexer<'a> {
                                     redirects,
                                     false,
                                 )
-                            {
-                                close_weak_frame(
+                                && let Some(start) = close_weak_frame(
                                     frames,
                                     flow_frames,
                                     CloseKind::Brace,
                                     scope_cmds_len,
                                     group_ranges,
                                     arena,
-                                );
+                                )
+                            {
+                                *compound_redir_start = Some(start);
+                                closed_compound = true;
                             }
                             if flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects)
                                 && let Some(start_idx) = brace_starts.pop()
@@ -3082,15 +3106,17 @@ impl<'a> Lexer<'a> {
                                     redirects,
                                     false,
                                 )
-                            {
-                                close_weak_frame(
+                                && let Some(start) = close_weak_frame(
                                     frames,
                                     flow_frames,
                                     CloseKind::Fi,
                                     scope_cmds_len,
                                     group_ranges,
                                     arena,
-                                );
+                                )
+                            {
+                                *compound_redir_start = Some(start);
+                                closed_compound = true;
                             }
                             *pending_func_def = false;
                         }
@@ -3134,15 +3160,17 @@ impl<'a> Lexer<'a> {
                                     redirects,
                                     false,
                                 )
-                            {
-                                close_weak_frame(
+                                && let Some(start) = close_weak_frame(
                                     frames,
                                     flow_frames,
                                     CloseKind::Done,
                                     scope_cmds_len,
                                     group_ranges,
                                     arena,
-                                );
+                                )
+                            {
+                                *compound_redir_start = Some(start);
+                                closed_compound = true;
                             }
                             *pending_func_def = false;
                         }
@@ -3156,6 +3184,9 @@ impl<'a> Lexer<'a> {
                 }
                 if !closed_brace {
                     *last_closed_group = None;
+                }
+                if !closed_compound {
+                    *compound_redir_start = None;
                 }
                 words.push(w);
                 words_quoted.push(quoted);
@@ -3172,6 +3203,7 @@ impl<'a> Lexer<'a> {
                          pending_heredocs: &mut Vec<PendingHereDoc>,
                          pending_heredoc_assigned: &mut usize,
                          last_closed_group: &mut Option<usize>,
+                         compound_redir_start: &mut Option<usize>,
                          flow_cmd_pos: &mut CmdPosCursor,
                          group_cmd_pos: &mut CmdPosCursor,
                          case_header_cmd: &mut bool,
@@ -3236,11 +3268,13 @@ impl<'a> Lexer<'a> {
                     stage,
                     deferred_scope: None,
                 });
+                let heredoc_idx = compound_redir_start.unwrap_or(idx);
                 for ph in &mut pending_heredocs[*pending_heredoc_assigned..] {
-                    ph.cmd_idx = Some(idx);
+                    ph.cmd_idx = Some(heredoc_idx);
                 }
                 *pending_heredoc_assigned = pending_heredocs.len();
             }
+            *compound_redir_start = None;
             *case_header_cmd = false;
             if !in_case_non_body {
                 if term == Terminator::Amp {
@@ -3317,7 +3351,9 @@ impl<'a> Lexer<'a> {
         let saved_scope_cmd_count = self.scope_cmd_count;
         self.scope_cmd_count = self.scope_cmd_base;
         while !*self.truncated {
-            self.scope_cmd_count = self.scope_cmd_base.saturating_add(scope_cmds.len() as u32);
+            self.scope_cmd_count = self
+                .scope_cmd_base
+                .saturating_add(compound_redir_start.unwrap_or(scope_cmds.len()) as u32);
             self.skip_continuations();
             if *self.truncated || self.pos >= self.bytes.len() {
                 break;
@@ -3343,6 +3379,7 @@ impl<'a> Lexer<'a> {
                         &mut scope_group_ranges,
                         &mut brace_starts,
                         &mut last_closed_group,
+                        &mut compound_redir_start,
                         &mut flow_cmd_pos,
                         &mut group_cmd_pos,
                         &mut case_header_cmd,
@@ -3367,6 +3404,7 @@ impl<'a> Lexer<'a> {
                         &mut scope_group_ranges,
                         &mut brace_starts,
                         &mut last_closed_group,
+                        &mut compound_redir_start,
                         &mut flow_cmd_pos,
                         &mut group_cmd_pos,
                         &mut case_header_cmd,
@@ -3383,6 +3421,7 @@ impl<'a> Lexer<'a> {
                         &mut pending_heredocs,
                         &mut pending_heredoc_assigned,
                         &mut last_closed_group,
+                        &mut compound_redir_start,
                         &mut flow_cmd_pos,
                         &mut group_cmd_pos,
                         &mut case_header_cmd,
@@ -3467,6 +3506,7 @@ impl<'a> Lexer<'a> {
                         &mut scope_group_ranges,
                         &mut brace_starts,
                         &mut last_closed_group,
+                        &mut compound_redir_start,
                         &mut flow_cmd_pos,
                         &mut group_cmd_pos,
                         &mut case_header_cmd,
@@ -3485,6 +3525,7 @@ impl<'a> Lexer<'a> {
                         &mut pending_heredocs,
                         &mut pending_heredoc_assigned,
                         &mut last_closed_group,
+                        &mut compound_redir_start,
                         &mut flow_cmd_pos,
                         &mut group_cmd_pos,
                         &mut case_header_cmd,
@@ -3527,6 +3568,7 @@ impl<'a> Lexer<'a> {
                         &mut scope_group_ranges,
                         &mut brace_starts,
                         &mut last_closed_group,
+                        &mut compound_redir_start,
                         &mut flow_cmd_pos,
                         &mut group_cmd_pos,
                         &mut case_header_cmd,
@@ -3544,6 +3586,7 @@ impl<'a> Lexer<'a> {
                         &mut pending_heredocs,
                         &mut pending_heredoc_assigned,
                         &mut last_closed_group,
+                        &mut compound_redir_start,
                         &mut flow_cmd_pos,
                         &mut group_cmd_pos,
                         &mut case_header_cmd,
@@ -3569,6 +3612,7 @@ impl<'a> Lexer<'a> {
                         &mut scope_group_ranges,
                         &mut brace_starts,
                         &mut last_closed_group,
+                        &mut compound_redir_start,
                         &mut flow_cmd_pos,
                         &mut group_cmd_pos,
                         &mut case_header_cmd,
@@ -3585,6 +3629,10 @@ impl<'a> Lexer<'a> {
                         } else {
                             RedirectOp::AndOut
                         };
+                        self.scope_cmd_count =
+                            self.scope_cmd_base.saturating_add(
+                                compound_redir_start.unwrap_or(scope_cmds.len()) as u32,
+                            );
                         self.read_redirect(
                             None,
                             op,
@@ -3604,6 +3652,7 @@ impl<'a> Lexer<'a> {
                             &mut pending_heredocs,
                             &mut pending_heredoc_assigned,
                             &mut last_closed_group,
+                            &mut compound_redir_start,
                             &mut flow_cmd_pos,
                             &mut group_cmd_pos,
                             &mut case_header_cmd,
@@ -3633,6 +3682,7 @@ impl<'a> Lexer<'a> {
                             &mut pending_heredocs,
                             &mut pending_heredoc_assigned,
                             &mut last_closed_group,
+                            &mut compound_redir_start,
                             &mut flow_cmd_pos,
                             &mut group_cmd_pos,
                             &mut case_header_cmd,
@@ -3667,6 +3717,7 @@ impl<'a> Lexer<'a> {
                                     &mut pending_heredocs,
                                     &mut pending_heredoc_assigned,
                                     &mut last_closed_group,
+                                    &mut compound_redir_start,
                                     &mut flow_cmd_pos,
                                     &mut group_cmd_pos,
                                     &mut case_header_cmd,
@@ -3698,6 +3749,7 @@ impl<'a> Lexer<'a> {
                         &mut scope_group_ranges,
                         &mut brace_starts,
                         &mut last_closed_group,
+                        &mut compound_redir_start,
                         &mut flow_cmd_pos,
                         &mut group_cmd_pos,
                         &mut case_header_cmd,
@@ -3742,6 +3794,7 @@ impl<'a> Lexer<'a> {
                             &mut pending_heredocs,
                             &mut pending_heredoc_assigned,
                             &mut last_closed_group,
+                            &mut compound_redir_start,
                             &mut flow_cmd_pos,
                             &mut group_cmd_pos,
                             &mut case_header_cmd,
@@ -3791,6 +3844,7 @@ impl<'a> Lexer<'a> {
                         &mut pending_heredocs,
                         &mut pending_heredoc_assigned,
                         &mut last_closed_group,
+                        &mut compound_redir_start,
                         &mut flow_cmd_pos,
                         &mut group_cmd_pos,
                         &mut case_header_cmd,
@@ -3832,6 +3886,7 @@ impl<'a> Lexer<'a> {
                         &mut scope_group_ranges,
                         &mut brace_starts,
                         &mut last_closed_group,
+                        &mut compound_redir_start,
                         &mut flow_cmd_pos,
                         &mut group_cmd_pos,
                         &mut case_header_cmd,
@@ -3852,6 +3907,7 @@ impl<'a> Lexer<'a> {
                             &mut pending_heredocs,
                             &mut pending_heredoc_assigned,
                             &mut last_closed_group,
+                            &mut compound_redir_start,
                             &mut flow_cmd_pos,
                             &mut group_cmd_pos,
                             &mut case_header_cmd,
@@ -3879,6 +3935,7 @@ impl<'a> Lexer<'a> {
                             &mut pending_heredocs,
                             &mut pending_heredoc_assigned,
                             &mut last_closed_group,
+                            &mut compound_redir_start,
                             &mut flow_cmd_pos,
                             &mut group_cmd_pos,
                             &mut case_header_cmd,
@@ -3917,6 +3974,7 @@ impl<'a> Lexer<'a> {
                             &mut pending_heredocs,
                             &mut pending_heredoc_assigned,
                             &mut last_closed_group,
+                            &mut compound_redir_start,
                             &mut flow_cmd_pos,
                             &mut group_cmd_pos,
                             &mut case_header_cmd,
@@ -3927,6 +3985,8 @@ impl<'a> Lexer<'a> {
                         );
                         flow_frames.pop();
                         let start_cmd_idx = frames[flow_idx].start_cmd_idx;
+                        let closed_redir =
+                            frame_compound_redir_start(&frames[flow_idx], self.arena);
                         truncate_frames(
                             &mut frames,
                             flow_idx,
@@ -3937,6 +3997,7 @@ impl<'a> Lexer<'a> {
                         if start_cmd_idx < scope_cmds.len() {
                             last_closed_group = Some(start_cmd_idx);
                         }
+                        compound_redir_start = closed_redir;
                     } else if stop_on_rparen && flow_frames.is_empty() {
                         flush_cmd(
                             Terminator::End,
@@ -3948,6 +4009,7 @@ impl<'a> Lexer<'a> {
                             &mut pending_heredocs,
                             &mut pending_heredoc_assigned,
                             &mut last_closed_group,
+                            &mut compound_redir_start,
                             &mut flow_cmd_pos,
                             &mut group_cmd_pos,
                             &mut case_header_cmd,
@@ -3971,6 +4033,7 @@ impl<'a> Lexer<'a> {
                             &mut pending_heredocs,
                             &mut pending_heredoc_assigned,
                             &mut last_closed_group,
+                            &mut compound_redir_start,
                             &mut flow_cmd_pos,
                             &mut group_cmd_pos,
                             &mut case_header_cmd,
@@ -4002,6 +4065,7 @@ impl<'a> Lexer<'a> {
                                 &mut scope_group_ranges,
                                 &mut brace_starts,
                                 &mut last_closed_group,
+                                &mut compound_redir_start,
                                 &mut flow_cmd_pos,
                                 &mut group_cmd_pos,
                                 &mut case_header_cmd,
@@ -4023,6 +4087,7 @@ impl<'a> Lexer<'a> {
                                 &mut scope_group_ranges,
                                 &mut brace_starts,
                                 &mut last_closed_group,
+                                &mut compound_redir_start,
                                 &mut flow_cmd_pos,
                                 &mut group_cmd_pos,
                                 &mut case_header_cmd,
@@ -4069,6 +4134,7 @@ impl<'a> Lexer<'a> {
                             &mut scope_group_ranges,
                             &mut brace_starts,
                             &mut last_closed_group,
+                            &mut compound_redir_start,
                             &mut flow_cmd_pos,
                             &mut group_cmd_pos,
                             &mut case_header_cmd,
@@ -4078,6 +4144,9 @@ impl<'a> Lexer<'a> {
                         None
                     };
                     let op = self.read_redirect_op(b);
+                    self.scope_cmd_count = self
+                        .scope_cmd_base
+                        .saturating_add(compound_redir_start.unwrap_or(scope_cmds.len()) as u32);
                     self.read_redirect(
                         fd,
                         op,
@@ -4114,6 +4183,7 @@ impl<'a> Lexer<'a> {
                 &mut scope_group_ranges,
                 &mut brace_starts,
                 &mut last_closed_group,
+                &mut compound_redir_start,
                 &mut flow_cmd_pos,
                 &mut group_cmd_pos,
                 &mut case_header_cmd,
@@ -4130,6 +4200,7 @@ impl<'a> Lexer<'a> {
                 &mut pending_heredocs,
                 &mut pending_heredoc_assigned,
                 &mut last_closed_group,
+                &mut compound_redir_start,
                 &mut flow_cmd_pos,
                 &mut group_cmd_pos,
                 &mut case_header_cmd,
