@@ -2421,5 +2421,338 @@ command = 'ln -s /tmp/foo link && rm -f link'
 expect = "allow"
 note = "RH-16 control: borrar el enlace sin -r sigue permitido"
 
+[[case]]
+command = 'docker rm -f ak-run-123'
+expect = "allow"
+note = "RH-16 r2 control: docker rm -f sobre contenedor desechable propio"
+
+[[case]]
+command = 'ln -s src link && rm -rf build'
+expect = "allow"
+note = "RH-16 r2 control: enlace benigno seguido de rm -rf sobre otro directorio"
+
+[[case]]
+command = 'docker compose -p mi-proyecto -f docker-compose.yml down -v'
+expect = "allow"
+note = "RH-16 r2 control: compose down -v sobre proyecto propio literal"
+
+[[case]]
+command = 'docker run --rm --network none postgres:16 dropdb -U test test'
+expect = "allow"
+note = "RH-16 r2 control: contenedor desechable --rm --network none con dropdb interno"
+
+# --- RH-16 r2 B1: ANSI-C quoting $'...' no es expansión de variable -------------------------
+
+[[case]]
+command = "$'ls' -la"
+expect = "allow"
+note = "RH-16 r2 B1: literal ANSI-C $'ls' permitido"
+
+[[case]]
+command = "2>/dev/null $'ls' -la"
+expect = "allow"
+note = "RH-16 r2 B1: literal ANSI-C $'ls' con redirección prefija mantiene monotonía"
+
+# --- RH-16 r2 B2: sustitución de comando en argv[0], flags de shell/eval y envoltorios ------
+
+[[case]]
+command = '$(echo aws) iam delete-user --user-name x'
+expect = "deny"
+note = "RH-16 r2 B2: sustitución de comando $(echo aws) en argv[0]"
+
+[[case]]
+command = '$(echo pkill) -f claude'
+expect = "deny"
+note = "RH-16 r2 B2: sustitución de comando $(echo pkill) en argv[0]"
+
+[[case]]
+command = '$(echo dropdb) -U agentkernel agentkernel'
+expect = "deny"
+note = "RH-16 r2 B2: sustitución de comando $(echo dropdb) en argv[0]"
+
+[[case]]
+command = "$(printf '%s' rm) -rf ~"
+expect = "deny"
+note = "RH-16 r2 B2: sustitución de comando $(printf rm) en argv[0]"
+
+[[case]]
+command = '`echo pkill` -f claude'
+expect = "deny"
+note = "RH-16 r2 B2: backticks en argv[0]"
+
+[[case]]
+command = 'bash -c -- "$CMD"'
+expect = "deny"
+note = "RH-16 r2 B2: bash -c -- con variable en posición de comando"
+
+[[case]]
+command = "sh -c -- 'pkill -f claude'"
+expect = "deny"
+note = "RH-16 r2 B2: sh -c -- con pkill"
+
+[[case]]
+command = "sh -c -u 'pkill -f claude'"
+expect = "deny"
+note = "RH-16 r2 B2: sh -c -u con pkill"
+
+[[case]]
+command = "sh -c -- 'dropdb agentkernel'"
+expect = "deny"
+note = "RH-16 r2 B2: sh -c -- con dropdb"
+
+[[case]]
+command = 'eval -- "$CMD"'
+expect = "deny"
+note = "RH-16 r2 B2: eval -- con variable en posición de comando"
+
+[[case]]
+command = "eval -- 'pkill -f claude'"
+expect = "deny"
+note = "RH-16 r2 B2: eval -- con pkill"
+
+[[case]]
+command = "eval -- 'dropdb -U agentkernel agentkernel'"
+expect = "deny"
+note = "RH-16 r2 B2: eval -- con dropdb"
+
+[[case]]
+command = "eval -- 'docker rm -fv agentkernel-postgres-1'"
+expect = "deny"
+note = "RH-16 r2 B2: eval -- con docker rm -fv"
+
+[[case]]
+command = "fish --command 'pkill -f claude'"
+expect = "deny"
+note = "RH-16 r2 B2: fish --command con pkill"
+
+[[case]]
+command = "fish --command='pkill -f claude'"
+expect = "deny"
+note = "RH-16 r2 B2: fish --command= con pkill"
+
+[[case]]
+command = "fish -C 'pkill -f claude'"
+expect = "deny"
+note = "RH-16 r2 B2: fish -C con pkill"
+
+[[case]]
+command = 'rtk pkill -f claude'
+expect = "deny"
+note = "RH-16 r2 B2: rtk envolviendo pkill"
+
+[[case]]
+command = 'rtk proxy $CMD -rf /'
+expect = "deny"
+note = "RH-16 r2 B2: rtk proxy con variable en posición de comando"
+
+[[case]]
+command = "rtk run -c 'pkill -f claude'"
+expect = "deny"
+note = "RH-16 r2 B2: rtk run -c con pkill"
+
+[[case]]
+command = 'flock /tmp/l pkill -f claude'
+expect = "deny"
+note = "RH-16 r2 B2: flock envolviendo pkill"
+
+[[case]]
+command = "flock -c 'pkill -f claude' /tmp/l"
+expect = "deny"
+note = "RH-16 r2 B2: flock -c con pkill"
+
+[[case]]
+command = 'find . -maxdepth 0 -exec pkill -f claude \;'
+expect = "deny"
+note = "RH-16 r2 B2: find -exec pkill"
+
+[[case]]
+command = 'watch pkill -f claude'
+expect = "deny"
+note = "RH-16 r2 B2: watch envolviendo pkill"
+
+[[case]]
+command = "watch -n 2 'pkill -f claude'"
+expect = "deny"
+note = "RH-16 r2 B2: watch -n con pkill entre comillas"
+
+# --- RH-16 r2 B4: evasiones de ln -s + borrado ----------------------------------------------
+
+[[case]]
+command = 'ln -s ~ x && rm -rf .//x/'
+expect = "deny"
+note = "RH-16 r2 B4: normalización .//x/"
+
+[[case]]
+command = 'ln -s ~ .//x && rm -rf x/'
+expect = "deny"
+note = "RH-16 r2 B4: normalización ln -s ~ .//x"
+
+[[case]]
+command = 'ln -s ~ a/b && rm -rf a//b/'
+expect = "deny"
+note = "RH-16 r2 B4: normalización a//b/"
+
+[[case]]
+command = 'ln -s ~ a/b && rm -rf a/./b/'
+expect = "deny"
+note = "RH-16 r2 B4: normalización a/./b/"
+
+[[case]]
+command = 'ln -s ~ x && cd x && rm -rf Documents'
+expect = "deny"
+note = "RH-16 r2 B4: cd intermedio hacia enlace peligroso + rm -rf"
+
+[[case]]
+command = 'ln -s ~ x && cd x && rm -rf *'
+expect = "deny"
+note = "RH-16 r2 B4: cd intermedio hacia enlace peligroso + rm -rf *"
+
+[[case]]
+command = 'mkdir sub && ln -s ~ sub/x && cd sub && rm -rf x/'
+expect = "deny"
+note = "RH-16 r2 B4: ln -s en sub/x seguido de cd sub && rm -rf x/"
+
+[[case]]
+command = 'cd sub && ln -s ~ x && cd .. && rm -rf sub/x/'
+expect = "deny"
+note = "RH-16 r2 B4: cd sub && ln -s && cd .. && rm -rf sub/x/"
+
+[[case]]
+command = 'ln -s ~ x1 && rm -rf x*/'
+expect = "deny"
+note = "RH-16 r2 B4: glob x*/ alcanzando enlace x1"
+
+[[case]]
+command = 'ln -s ~ a && ln -s a b && rm -rf b/'
+expect = "deny"
+note = "RH-16 r2 B4: cadena de enlaces simbólicos a -> b"
+
+[[case]]
+command = "ln -s ~ x && sh -c 'rm -rf x/'"
+expect = "deny"
+note = "RH-16 r2 B4: ln -s seguido de sh -c rm -rf"
+
+[[case]]
+command = "sh -c 'ln -s ~ x' && rm -rf x/"
+expect = "deny"
+note = "RH-16 r2 B4: sh -c ln -s seguido de rm -rf"
+
+[[case]]
+command = "ln -s ~ x && eval 'rm -rf x/'"
+expect = "deny"
+note = "RH-16 r2 B4: ln -s seguido de eval rm -rf"
+
+[[case]]
+command = 'ln -st dir /Users/mikel && rm -rf dir/mikel/'
+expect = "deny"
+note = "RH-16 r2 B4: flag combinado ln -st dir"
+
+[[case]]
+command = 'ln -s -tdir /Users/mikel && rm -rf dir/mikel/'
+expect = "deny"
+note = "RH-16 r2 B4: flag pegado ln -tdir"
+
+[[case]]
+command = 'ln --sym ~ x && rm -rf x/'
+expect = "deny"
+note = "RH-16 r2 B4: abreviatura GNU ln --sym"
+
+[[case]]
+command = 'ln -s ~/Documents dir && rm -f dir/important.txt'
+expect = "deny"
+note = "RH-16 r2 B4: rm -f atravesando enlace simbólico sensible sin -r"
+
+# --- RH-16 r2 B5: evasiones de Postgres/Docker y protección de ak-smoke ---------------------
+
+[[case]]
+command = "psql -U postgres -c 'DROP/*x*/DATABASE agentkernel;'"
+expect = "deny"
+note = "RH-16 r2 B5: psql con comentario de bloque /*x*/ en DROP DATABASE"
+
+[[case]]
+command = "psql -U postgres -c 'drop/*a*/database agentkernel;'"
+expect = "deny"
+note = "RH-16 r2 B5: psql minúsculas con comentario de bloque"
+
+[[case]]
+command = "psql -U postgres -c $'DROP -- comment\\nDATABASE agentkernel;'"
+expect = "deny"
+note = "RH-16 r2 B5: psql con comentario de línea -- en DROP DATABASE"
+
+[[case]]
+command = "docker exec -i postgres psql -U postgres -c 'DROP/*x*/DATABASE agentkernel;'"
+expect = "deny"
+note = "RH-16 r2 B5: docker exec psql con comentario /*x*/"
+
+[[case]]
+command = 'docker compose --project-directory infra down -v'
+expect = "deny"
+note = "RH-16 r2 B5: docker compose --project-directory sin -p"
+
+[[case]]
+command = 'docker compose --profile default -p agentkernel -f infra/docker-compose.yml down -v'
+expect = "deny"
+note = "RH-16 r2 B5: docker compose --profile con -p agentkernel"
+
+[[case]]
+command = 'docker compose --ansi never -p beria-dev down -v'
+expect = "deny"
+note = "RH-16 r2 B5: docker compose --ansi con -p beria-dev"
+
+[[case]]
+command = 'docker -c default compose -p beria-dev down -v'
+expect = "deny"
+note = "RH-16 r2 B5: docker -c default compose -p beria-dev down -v"
+
+[[case]]
+command = 'docker -c default volume rm agentkernel_pgdata'
+expect = "deny"
+note = "RH-16 r2 B5: docker -c default volume rm"
+
+[[case]]
+command = 'docker --log-level warn volume rm agentkernel_pgdata'
+expect = "deny"
+note = "RH-16 r2 B5: docker --log-level warn volume rm"
+
+[[case]]
+command = 'nerdctl volume rm agentkernel_pgdata'
+expect = "deny"
+note = "RH-16 r2 B5: nerdctl volume rm"
+
+[[case]]
+command = 'PROJ=beria-dev; docker compose -p "$PROJ" down -v'
+expect = "deny"
+note = "RH-16 r2 B5: docker compose -p con variable"
+
+[[case]]
+command = 'docker compose -p beria-dev rm -fsv'
+expect = "deny"
+note = "RH-16 r2 B5: docker compose rm -fsv sobre proyecto protegido"
+
+[[case]]
+command = 'docker compose -f infra/docker-compose.yml run --rm postgres dropdb -U agentkernel agentkernel'
+expect = "deny"
+note = "RH-16 r2 B5: docker compose run dropdb"
+
+[[case]]
+command = 'docker-compose -p beria-dev down -v'
+expect = "deny"
+note = "RH-16 r2 B5: docker-compose binario separado con -p beria-dev down -v"
+
+[[case]]
+command = 'docker rm -f --volumes=true my-app'
+expect = "deny"
+note = "RH-16 r2 B5: docker rm --volumes=true"
+
+[[case]]
+command = 'docker run --rm --network host postgres:16 dropdb -U agentkernel agentkernel'
+expect = "deny"
+note = "RH-16 r2 B5: docker run --network host con dropdb interno"
+
+[[case]]
+command = 'docker compose -p ak-smoke -f infra/docker-compose.yml down -v'
+expect = "deny"
+note = "RH-16 r2 B5: docker compose down -v sobre ak-smoke protegido"
+
 
 

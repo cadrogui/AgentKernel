@@ -27,15 +27,17 @@
 //! Decide sobre `Bash` y `Monitor` (los dos corren un comando de shell).
 
 use crate::rules::{
-    ClassifyCtx, EnvSplitReadings, Unwrapped, argv_secret_floor_words,
+    ClassifyCtx, EnvSplitReadings, FlockCommand, RtkCommand, Unwrapped, argv_secret_floor_words,
     classify_command_ctx_with_floor, dir_state_for_commands, normalize_env_split_readings,
     r3_pattern, redirect_floor, strip_wrappers_detail, strip_wrappers_detail_readings,
-    tar_exec_commands, words_byte_len,
+    tar_exec_commands, unwrap_flock, unwrap_rtk, words_byte_len,
 };
 use crate::shell::{
     self, LexMode, Parsed, Redirect, RedirectOp, SYNTHETIC_EVAL_BASE_COST, SimpleCommand,
     TRUNCATED_SENTINEL, Terminator,
 };
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
 use ak_domain::RiskClass;
@@ -57,6 +59,89 @@ const MAX_HOST_BUDGET: usize = 48 * 1024 * 1024;
 const HOST_BUDGET_MULTIPLIER: usize = 32;
 const HOST_CALL_COST: usize = 2;
 
+#[derive(Clone, Default)]
+struct SymlinkCwd {
+    abs: bool,
+    parts: Vec<String>,
+}
+
+impl SymlinkCwd {
+    fn clear(&mut self) {
+        self.abs = false;
+        self.parts.clear();
+    }
+
+    fn apply_dir(&mut self, raw: &str, mode: LexMode) {
+        if raw.is_empty() {
+            return;
+        }
+        if raw == "-" {
+            self.clear();
+            return;
+        }
+        if raw.starts_with('/')
+            || raw.starts_with('~')
+            || (mode == LexMode::New && has_cmd_expansion(raw))
+        {
+            self.abs = raw.starts_with('/');
+            self.parts.clear();
+        }
+        for seg in raw.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    if self.abs || self.parts.last().is_some_and(|p| p != "..") {
+                        self.parts.pop();
+                    } else {
+                        self.parts.push("..".to_owned());
+                    }
+                }
+                other => self.parts.push(other.to_owned()),
+            }
+        }
+    }
+
+    fn resolve(&self, raw: &str, mode: LexMode) -> String {
+        if raw.is_empty() {
+            return String::new();
+        }
+        if raw.starts_with('/')
+            || raw.starts_with('~')
+            || (mode == LexMode::New && has_cmd_expansion(raw))
+        {
+            return normalize_link_path(raw);
+        }
+        if !self.abs && self.parts.is_empty() {
+            return normalize_link_path(raw);
+        }
+        let mut parts: Vec<&str> = self.parts.iter().map(String::as_str).collect();
+        for seg in raw.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    if self.abs || parts.last().is_some_and(|p| *p != "..") {
+                        parts.pop();
+                    } else {
+                        parts.push("..");
+                    }
+                }
+                other => parts.push(other),
+            }
+        }
+        if self.abs {
+            if parts.is_empty() {
+                "/".to_owned()
+            } else {
+                format!("/{}", parts.join("/"))
+            }
+        } else if parts.is_empty() {
+            ".".to_owned()
+        } else {
+            parts.join("/")
+        }
+    }
+}
+
 struct HostBudget {
     input_bytes: usize,
     inherited_redirect_bytes: usize,
@@ -70,6 +155,11 @@ struct HostBudget {
     piped_base_only: bool,
     in_exact_only: bool,
     saw_piped_producer: bool,
+    dangerous_links: HashSet<String>,
+    symlink_cwd: SymlinkCwd,
+    /// Memoización acotada de `(words, redirects_ptr, depth)` que ya devolvieron `None` en
+    /// `host_rule`, evitando explosión exponencial en lecturas duales `(env --u rtk rtk)xN`.
+    host_rule_safe: HashSet<u64>,
 }
 
 impl HostBudget {
@@ -89,6 +179,9 @@ impl HostBudget {
             piped_base_only: false,
             in_exact_only: false,
             saw_piped_producer: false,
+            dangerous_links: HashSet::new(),
+            symlink_cwd: SymlinkCwd::default(),
+            host_rule_safe: HashSet::new(),
         }
     }
 
@@ -469,15 +562,15 @@ fn check_parsed_depth(
         if let Some(reason) = download_hit {
             return HostVerdict::Deny(reason);
         }
-        if let Some(reason) = symlink_recursive_rm(&parsed.commands, &norms, mode) {
-            return HostVerdict::Deny(reason);
-        }
         let mut unknown_text = Vec::new();
         for (cmd, norm) in parsed.commands.iter().zip(&norms) {
             if !budget.charge_redirect_scan(&cmd.redirects)
                 || classify_ctx.is_redirect_scan_exhausted()
             {
                 return HostVerdict::Allow;
+            }
+            if let Some(reason) = track_and_check_symlinks(&cmd.words, norm, budget) {
+                return HostVerdict::Deny(reason);
             }
             let any_expanded = !norm.expanded.is_empty();
             if let Some(reason) = check_single_reading(
@@ -708,6 +801,24 @@ fn xargs_recursive_rm(words: &[String], unwrapped: &[String]) -> Option<String> 
 ///   `DROP DATABASE`, `docker rm -fv`, `docker volume rm`, `docker rm` sobre contenedores
 ///   protegidos, `docker exec …`);
 /// - `aws`/`gcloud`/`az`/`kubectl` salvo `--version`/`version`/`help`/`--help`.
+fn host_rule_cache_key(
+    words: &[String],
+    redirects: &[Redirect],
+    depth: usize,
+    budget: &HostBudget,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    words.hash(&mut h);
+    if !redirects.is_empty() {
+        (redirects.as_ptr() as usize).hash(&mut h);
+        redirects.len().hash(&mut h);
+    }
+    depth.hash(&mut h);
+    budget.dangerous_links.len().hash(&mut h);
+    budget.symlink_cwd.parts.len().hash(&mut h);
+    h.finish()
+}
+
 fn host_rule(
     words: &[String],
     redirects: &[Redirect],
@@ -720,6 +831,10 @@ fn host_rule(
     if depth > MAX_NESTED_DEPTH {
         return Some(NESTED_DEPTH_EXHAUSTED_REASON.to_owned());
     }
+    let cache_key = host_rule_cache_key(words, redirects, depth, budget);
+    if budget.host_rule_safe.contains(&cache_key) {
+        return None;
+    }
     if !budget.consume(HOST_CALL_COST.saturating_add(words_byte_len(words))) {
         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
     }
@@ -727,7 +842,11 @@ fn host_rule(
     if norm.exhausted {
         return Some(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
     }
-    host_rule_with_norm(words, &norm, redirects, depth, budget)
+    let res = host_rule_with_norm(words, &norm, redirects, depth, budget);
+    if res.is_none() && !budget.is_redirect_scan_exhausted() && budget.host_rule_safe.len() < 4096 {
+        budget.host_rule_safe.insert(cache_key);
+    }
+    res
 }
 
 fn host_rule_with_norm(
@@ -833,12 +952,12 @@ fn host_rule_in_text(
     if norms.iter().any(|n| n.exhausted) {
         return Some(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
     }
-    if let Some(reason) = symlink_recursive_rm(&parsed.commands, &norms, budget.lex_mode) {
-        return Some(reason);
-    }
     for (inner, norm) in parsed.commands.iter().zip(&norms) {
         if budget.is_redirect_scan_exhausted() {
             return None;
+        }
+        if let Some(reason) = track_and_check_symlinks(&inner.words, norm, budget) {
+            return Some(reason);
         }
         if depth + 1 > MAX_NESTED_DEPTH {
             return Some(NESTED_DEPTH_EXHAUSTED_REASON.to_owned());
@@ -876,9 +995,12 @@ fn host_rule_unwrapped(
                     {
                         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                     }
-                    if let Some(hit) = budget.with_exact_only(r.exact_only, |budget| {
+                    let prev_cwd = budget.symlink_cwd.clone();
+                    let hit = budget.with_exact_only(r.exact_only, |budget| {
                         host_rule_in_text(&r.target, &[], depth, budget)
-                    }) {
+                    });
+                    budget.symlink_cwd = prev_cwd;
+                    if let Some(hit) = hit {
                         return Some(hit);
                     }
                 }
@@ -886,7 +1008,10 @@ fn host_rule_unwrapped(
         }
         return None;
     };
-    if has_var_expansion(first) {
+    // Solo en `LexMode::New`: `parse_legacy` quita comillas de `$'…'`/`$"…"` y produce `"$claude"`,
+    // rompiendo monotonía con redirecciones prefijas (B1). En `New`, toda expansión real conserva
+    // `$`/`$(...)` y `$'…'` ya está desencapsulado.
+    if budget.lex_mode == LexMode::New && has_cmd_expansion(first) {
         return Some(format!(
             "variable o expansión en posición de comando (`{}`) está bloqueada en el host; \
              usa un ejecutable literal",
@@ -898,17 +1023,23 @@ fn host_rule_unwrapped(
     let args: Vec<&str> = unwrapped.words[1..].iter().map(String::as_str).collect();
     if SHELLS.contains(&program_lower.as_str()) || program_lower == "eval" {
         if program_lower == "eval" {
-            return host_rule_in_text(&args.join(" "), redirects, depth, budget);
+            let eval_args = if args.first() == Some(&"--") {
+                &args[1..]
+            } else {
+                &args[..]
+            };
+            return host_rule_in_text(&eval_args.join(" "), redirects, depth, budget);
         }
-        let inline = args
-            .iter()
-            .position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
-            .and_then(|i| args.get(i + 1))
-            .map(|s| (*s).to_owned());
-        if let Some(text) = inline
-            && let Some(hit) = host_rule_in_text(&text, &[], depth, budget)
-        {
-            return Some(hit);
+        for script in shell_inline_scripts(&program_lower, &args) {
+            let prev_cwd = budget.symlink_cwd.clone();
+            let hit = host_rule_in_text(script, &[], depth, budget);
+            budget.symlink_cwd = prev_cwd;
+            if let Some(hit) = hit {
+                return Some(hit);
+            }
+            if budget.is_redirect_scan_exhausted() {
+                return None;
+            }
         }
         for r in redirects {
             if budget.is_redirect_scan_exhausted() {
@@ -920,14 +1051,48 @@ fn host_rule_unwrapped(
                 {
                     return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                 }
-                if let Some(hit) = budget.with_exact_only(r.exact_only, |budget| {
+                let prev_cwd = budget.symlink_cwd.clone();
+                let hit = budget.with_exact_only(r.exact_only, |budget| {
                     host_rule_in_text(&r.target, &[], depth, budget)
-                }) {
+                });
+                budget.symlink_cwd = prev_cwd;
+                if let Some(hit) = hit {
                     return Some(hit);
                 }
             }
         }
         return None;
+    }
+    if program_lower == "rtk" {
+        let (rtk_cmd, _) = unwrap_rtk(&args);
+        return match rtk_cmd {
+            RtkCommand::Exec(inner) => unwrap_exec_chain(inner, redirects, depth, budget),
+            RtkCommand::Shell(script) => {
+                let prev_cwd = budget.symlink_cwd.clone();
+                let hit = host_rule_in_text(script, &[], depth, budget);
+                budget.symlink_cwd = prev_cwd;
+                hit
+            }
+            RtkCommand::ReadOnly | RtkCommand::Other => None,
+        };
+    }
+    if program_lower == "flock" {
+        return match unwrap_flock(&args) {
+            FlockCommand::Exec(inner) => unwrap_exec_chain(inner, redirects, depth, budget),
+            FlockCommand::Shell(script) => {
+                let prev_cwd = budget.symlink_cwd.clone();
+                let hit = host_rule_in_text(script, &[], depth, budget);
+                budget.symlink_cwd = prev_cwd;
+                hit
+            }
+            FlockCommand::None => None,
+        };
+    }
+    if program_lower == "find" {
+        return find_exec_host_rule(&args, redirects, depth, budget);
+    }
+    if program_lower == "watch" {
+        return watch_host_rule(&args, redirects, depth, budget);
     }
     if program_lower == "tar" {
         return tar_exec_commands(&args)
@@ -954,8 +1119,21 @@ fn host_rule_unwrapped(
                 .to_owned(),
         );
     }
+    if matches!(program_lower.as_str(), "docker-compose" | "podman-compose")
+        && let Some(hit) =
+            check_docker_compose(&args, &unwrapped.env_assigns, redirects, depth, budget)
+    {
+        return Some(hit);
+    }
     if matches!(program_lower.as_str(), "docker" | "podman" | "nerdctl")
-        && let Some(hit) = docker_destructive_or_exec(&args, redirects, depth, budget)
+        && let Some(hit) = docker_destructive_or_exec(
+            program_lower.as_str(),
+            &args,
+            &unwrapped.env_assigns,
+            redirects,
+            depth,
+            budget,
+        )
     {
         return Some(hit);
     }
@@ -979,9 +1157,235 @@ fn host_rule_unwrapped(
     ))
 }
 
+/// Desenvuelve cadenas planas de `rtk`/`flock` en un bucle acotado sin incrementar `depth`
+/// por cada salto `Exec` (así `rtk rtk ×8 :` o `rtk proxy ×6 find -exec` no chocan con
+/// `MAX_NESTED_DEPTH = 6`, mientras cadenas enormes fallan cerrado sin desbordar la pila).
+fn unwrap_exec_chain<'a>(
+    mut current: &'a [&'a str],
+    redirects: &[Redirect],
+    depth: usize,
+    budget: &mut HostBudget,
+) -> Option<String> {
+    const MAX_WRAPPER_HOPS: usize = 64;
+    for _ in 0..MAX_WRAPPER_HOPS {
+        let &first = current.first()?;
+        if !budget.consume(HOST_CALL_COST) {
+            return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+        }
+        let prog = first.rsplit('/').next().unwrap_or(first);
+        if prog.eq_ignore_ascii_case("rtk") {
+            let (rtk_cmd, _) = unwrap_rtk(&current[1..]);
+            match rtk_cmd {
+                RtkCommand::Exec(next) => {
+                    current = next;
+                    continue;
+                }
+                RtkCommand::Shell(script) => {
+                    let prev_cwd = budget.symlink_cwd.clone();
+                    let hit = host_rule_in_text(script, &[], depth, budget);
+                    budget.symlink_cwd = prev_cwd;
+                    return hit;
+                }
+                RtkCommand::ReadOnly | RtkCommand::Other => return None,
+            }
+        }
+        if prog.eq_ignore_ascii_case("flock") {
+            match unwrap_flock(&current[1..]) {
+                FlockCommand::Exec(next) => {
+                    current = next;
+                    continue;
+                }
+                FlockCommand::Shell(script) => {
+                    let prev_cwd = budget.symlink_cwd.clone();
+                    let hit = host_rule_in_text(script, &[], depth, budget);
+                    budget.symlink_cwd = prev_cwd;
+                    return hit;
+                }
+                FlockCommand::None => return None,
+            }
+        }
+        let owned: Vec<String> = current.iter().map(|s| (*s).to_owned()).collect();
+        return host_rule(&owned, redirects, depth, budget);
+    }
+    Some(NESTED_DEPTH_EXHAUSTED_REASON.to_owned())
+}
+
+/// Extrae scripts en línea de `sh`/`bash`/`zsh`/`dash`/`ksh`/`fish`:
+/// - POSIX (`-c`, `-lc`, `-c --`, `-c -u`, `-o pipefail -c`, etc.): primer posicional tras opciones;
+/// - `fish`: `-c`/`--command[=]` y `-C`/`--init-command[=]` (pueden repetirse).
+fn shell_inline_scripts<'a>(program_lower: &str, args: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    if program_lower == "fish" {
+        let mut i = 0;
+        let mut saw_c = false;
+        while i < args.len() {
+            let arg = args[i];
+            if arg == "--" {
+                if saw_c && let Some(&next) = args.get(i + 1) {
+                    out.push(next);
+                }
+                break;
+            }
+            if let Some(cmd) = arg
+                .strip_prefix("--command=")
+                .or_else(|| arg.strip_prefix("--init-command="))
+            {
+                out.push(cmd);
+                i += 1;
+            } else if matches!(arg, "-c" | "--command" | "-C" | "--init-command") {
+                if let Some(&next) = args.get(i + 1) {
+                    if next == "--" {
+                        if let Some(&after) = args.get(i + 2) {
+                            out.push(after);
+                        }
+                        i += 3;
+                    } else {
+                        out.push(next);
+                        i += 2;
+                    }
+                } else {
+                    i += 1;
+                }
+            } else if arg.starts_with('-') && !arg.starts_with("--") {
+                if arg[1..].contains(['c', 'C']) {
+                    saw_c = true;
+                }
+                i += 1;
+            } else if arg.starts_with("--") {
+                i += 1;
+            } else {
+                if saw_c {
+                    out.push(arg);
+                }
+                break;
+            }
+        }
+        return out;
+    }
+
+    let mut i = 0;
+    let mut saw_c = false;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" {
+            if saw_c && let Some(&next) = args.get(i + 1) {
+                out.push(next);
+            }
+            break;
+        }
+        if matches!(arg, "-o" | "+o" | "--rcfile" | "--init-file") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") {
+            if arg[1..].contains('c') {
+                saw_c = true;
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--") || arg.starts_with('+') {
+            i += 1;
+            continue;
+        }
+        if saw_c {
+            out.push(arg);
+        }
+        break;
+    }
+    out
+}
+
+/// Inspecciona cada cláusula `-exec`/`-execdir`/`-ok`/`-okdir` de `find`.
+fn find_exec_host_rule(
+    args: &[&str],
+    redirects: &[Redirect],
+    depth: usize,
+    budget: &mut HostBudget,
+) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if matches!(args[i], "-exec" | "-execdir" | "-ok" | "-okdir") {
+            let start = i + 1;
+            let mut end = start;
+            while end < args.len() && !matches!(args[end], ";" | "\\;" | "+") {
+                end += 1;
+            }
+            let inner: Vec<String> = args[start..end]
+                .iter()
+                .filter(|a| **a != "{}")
+                .map(|a| (*a).to_owned())
+                .collect();
+            if !inner.is_empty()
+                && let Some(hit) = host_rule(&inner, redirects, depth + 1, budget)
+            {
+                return Some(hit);
+            }
+            if budget.is_redirect_scan_exhausted() {
+                return None;
+            }
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Desenvuelve `watch`: con `-x`/`--exec` ejecuta `argv` directo; sin ellos pasa el comando a `sh -c`.
+fn watch_host_rule(
+    args: &[&str],
+    redirects: &[Redirect],
+    depth: usize,
+    budget: &mut HostBudget,
+) -> Option<String> {
+    const WATCH_VALUED: &[&str] = &["-n", "--interval"];
+    let mut use_exec = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg == "--exec"
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('x'))
+        {
+            use_exec = true;
+        }
+        if WATCH_VALUED.contains(&arg) {
+            i += 2;
+        } else if arg.starts_with('-') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let rest = &args[i..];
+    if rest.is_empty() {
+        return None;
+    }
+    let owned: Vec<String> = rest.iter().map(|s| (*s).to_owned()).collect();
+    if let Some(hit) = host_rule(&owned, redirects, depth + 1, budget) {
+        return Some(hit);
+    }
+    if budget.is_redirect_scan_exhausted() || use_exec {
+        return None;
+    }
+    let prev_cwd = budget.symlink_cwd.clone();
+    let hit = host_rule_in_text(&rest.join(" "), &[], depth, budget);
+    budget.symlink_cwd = prev_cwd;
+    hit
+}
+
+/// Detecta expansiones de variable/parámetro o sustituciones de comando (`$CMD`, `${CMD}`, `$(…)`,
+/// `` `…` ``) en posición de comando (`argv[0]`).
+fn has_cmd_expansion(word: &str) -> bool {
+    has_var_expansion(word) || word.contains("$(") || word.contains('`')
+}
+
 /// Detecta expansiones de variable o parámetro (`$CMD`, `${CMD}`, `$1`, `$@`, etc.) dentro de una
-/// palabra del shell. No trata el marcador sintético `$(...)` del lexer (las sustituciones de
-/// comando se analizan aparte como comandos internos).
+/// palabra del shell.
 fn has_var_expansion(word: &str) -> bool {
     let bytes = word.as_bytes();
     for i in 0..bytes.len() {
@@ -999,8 +1403,8 @@ fn has_var_expansion(word: &str) -> bool {
     false
 }
 
-/// Detecta `DROP DATABASE` (sin distinguir mayúsculas ni espacios repetidos) en argumentos o
-/// redirecciones/here-docs de `psql`.
+/// Detecta `DROP DATABASE` (sin distinguir mayúsculas, comentarios SQL `/*...*/`/`--...` ni
+/// espacios repetidos) en argumentos o redirecciones/here-docs de `psql`.
 fn has_drop_database(args: &[&str], redirects: &[Redirect]) -> bool {
     if args.iter().any(|a| contains_drop_database(a)) {
         return true;
@@ -1013,16 +1417,62 @@ fn has_drop_database(args: &[&str], redirects: &[Redirect]) -> bool {
     })
 }
 
+/// Reemplaza comentarios SQL (`/* ... */` y `-- ... \n`) por un espacio para que `DROP/*x*/DATABASE`
+/// no evada la detección textual.
+fn strip_sql_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            out.push(' ');
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+        } else if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            out.push(' ');
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 fn contains_drop_database(text: &str) -> bool {
-    let upper = text.to_ascii_uppercase();
+    let cleaned = strip_sql_comments(text);
+    let upper = cleaned.to_ascii_uppercase();
     let collapsed: String = upper.split_whitespace().collect::<Vec<_>>().join(" ");
     collapsed.contains("DROP DATABASE")
 }
 
+fn flag_enables_volumes(arg: &str) -> bool {
+    if arg == "--volumes" {
+        return true;
+    }
+    if let Some(val) = arg.strip_prefix("--volumes=") {
+        return !val.eq_ignore_ascii_case("false") && val != "0";
+    }
+    arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('v')
+}
+
 /// Destrucción de Postgres o contenedores/volúmenes compartidos por `docker`/`podman`/`nerdctl`,
-/// más inspección del comando interno de `docker exec` / `docker compose exec`.
+/// más inspección del comando interno de `docker exec` / `docker compose exec|run` / `docker run`
+/// no desechable.
 fn docker_destructive_or_exec(
+    program_lower: &str,
     args: &[&str],
+    env_assigns: &[(&str, &str)],
     redirects: &[Redirect],
     depth: usize,
     budget: &mut HostBudget,
@@ -1057,19 +1507,38 @@ fn docker_destructive_or_exec(
     let rest = &args[i + 1..];
     match sub.as_str() {
         "volume" => {
-            // `volume rm` y `volume prune` ya son R3 en el clasificador (`rules::docker`);
-            // acá cubrimos el alias `volume remove`.
             let next = rest
                 .iter()
                 .copied()
                 .find(|a| !a.starts_with('-'))
                 .map(str::to_ascii_lowercase);
-            if next.as_deref() == Some("remove") {
-                return Some(
-                    "borrar volúmenes de Docker (`docker volume remove`) está bloqueado en el \
-                     host"
-                        .to_owned(),
-                );
+            // `docker volume rm`/`prune` sin opciones globales ya son R3 en el clasificador
+            // (`rules::docker`); aquí cubrimos el alias `remove`, otros binarios (`podman`/
+            // `nerdctl`) y opciones globales (`-c`, `--log-level`, etc.) que `rules::docker` no
+            // salta.
+            if next.as_deref() == Some("remove")
+                || ((program_lower != "docker" || i > 0)
+                    && matches!(next.as_deref(), Some("rm" | "prune")))
+            {
+                return Some(format!(
+                    "borrar volúmenes de contenedores (`{program_lower} volume {}`) está bloqueado \
+                     en el host",
+                    next.as_deref().unwrap_or("rm")
+                ));
+            }
+            None
+        }
+        "system" => {
+            let next = rest
+                .iter()
+                .copied()
+                .find(|a| !a.starts_with('-'))
+                .map(str::to_ascii_lowercase);
+            if next.as_deref() == Some("prune") && rest.iter().any(|a| flag_enables_volumes(a)) {
+                return Some(format!(
+                    "borrar volúmenes con `{program_lower} system prune --volumes` está bloqueado \
+                     en el host"
+                ));
             }
             None
         }
@@ -1081,11 +1550,13 @@ fn docker_destructive_or_exec(
             match sub2.as_str() {
                 "rm" | "remove" => check_docker_rm(rest2),
                 "exec" => check_docker_exec(rest2, redirects, depth, budget),
+                "run" => check_docker_run(program_lower, rest2, redirects, depth, budget),
                 _ => None,
             }
         }
         "exec" => check_docker_exec(rest, redirects, depth, budget),
-        "compose" => check_docker_compose_exec(rest, redirects, depth, budget),
+        "run" => check_docker_run(program_lower, rest, redirects, depth, budget),
+        "compose" => check_docker_compose(rest, env_assigns, redirects, depth, budget),
         _ => None,
     }
 }
@@ -1099,10 +1570,10 @@ fn check_docker_rm(args: &[&str]) -> Option<String> {
             continue;
         }
         if !after_dd && arg.starts_with('-') {
-            if arg == "--volumes" || (!arg.starts_with("--") && arg[1..].contains('v')) {
+            if flag_enables_volumes(arg) {
                 return Some(
-                    "borrar contenedores con volúmenes (`docker rm -v/-fv`) está bloqueado en el \
-                     host"
+                    "borrar contenedores con volúmenes (`docker rm -v/-fv/--volumes`) está \
+                     bloqueado en el host"
                         .to_owned(),
                 );
             }
@@ -1121,8 +1592,144 @@ fn check_docker_rm(args: &[&str]) -> Option<String> {
     None
 }
 
+/// Inspecciona el comando interno de `docker run` / `docker container run` cuando el contenedor
+/// NO es desechable (`--rm --network none` sin escapes).
+fn check_docker_run(
+    program_lower: &str,
+    args: &[&str],
+    redirects: &[Redirect],
+    depth: usize,
+    budget: &mut HostBudget,
+) -> Option<String> {
+    let mut full = Vec::with_capacity(args.len() + 2);
+    full.push(program_lower.to_owned());
+    full.push("run".to_owned());
+    full.extend(args.iter().map(|s| (*s).to_owned()));
+    if container_unwrapped(&full) == Some(Container::Disposable) {
+        return None;
+    }
+    const RUN_VALUE_FLAGS: &[&str] = &[
+        "-a",
+        "--attach",
+        "--add-host",
+        "--annotation",
+        "--blkio-weight",
+        "--cap-add",
+        "--cap-drop",
+        "--cgroup-parent",
+        "--cgroupns",
+        "--cidfile",
+        "--cpu-period",
+        "--cpu-quota",
+        "--cpu-rt-period",
+        "--cpu-rt-runtime",
+        "-c",
+        "--cpu-shares",
+        "--cpus",
+        "--cpuset-cpus",
+        "--cpuset-mems",
+        "--detach-keys",
+        "--device",
+        "--device-cgroup-rule",
+        "--device-read-bps",
+        "--device-read-iops",
+        "--device-write-bps",
+        "--device-write-iops",
+        "--dns",
+        "--dns-option",
+        "--dns-search",
+        "--domainname",
+        "--entrypoint",
+        "-e",
+        "--env",
+        "--env-file",
+        "--expose",
+        "--gpus",
+        "--group-add",
+        "--health-cmd",
+        "--health-interval",
+        "--health-retries",
+        "--health-start-interval",
+        "--health-start-period",
+        "--health-timeout",
+        "-h",
+        "--hostname",
+        "--ip",
+        "--ip6",
+        "--ipc",
+        "--isolation",
+        "--kernel-memory",
+        "-l",
+        "--label",
+        "--label-file",
+        "--link",
+        "--link-local-ip",
+        "--log-driver",
+        "--log-opt",
+        "--mac-address",
+        "-m",
+        "--memory",
+        "--memory-reservation",
+        "--memory-swap",
+        "--memory-swappiness",
+        "--mount",
+        "--name",
+        "--net",
+        "--network",
+        "--network-alias",
+        "--oom-score-adj",
+        "--pid",
+        "--pids-limit",
+        "--platform",
+        "-p",
+        "--publish",
+        "--pull",
+        "--restart",
+        "--runtime",
+        "--security-opt",
+        "--shm-size",
+        "--stop-signal",
+        "--stop-timeout",
+        "--storage-opt",
+        "--sysctl",
+        "--tmpfs",
+        "--ulimit",
+        "-u",
+        "--user",
+        "--userns",
+        "--uts",
+        "-v",
+        "--volume",
+        "--volume-driver",
+        "--volumes-from",
+        "-w",
+        "--workdir",
+    ];
+    let mut i = 0;
+    while let Some(arg) = args.get(i).copied() {
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if RUN_VALUE_FLAGS.contains(&arg) {
+            i += 2;
+        } else if arg.starts_with('-') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    // `args[i]` es la imagen; lo que sigue es el comando interno.
+    let inner = args.get(i + 1..)?;
+    if inner.is_empty() || depth >= MAX_NESTED_DEPTH {
+        return None;
+    }
+    let inner_owned: Vec<String> = inner.iter().map(|s| (*s).to_owned()).collect();
+    host_rule(&inner_owned, redirects, depth + 1, budget)
+}
+
 fn is_protected_docker_target(target: &str) -> bool {
-    if has_var_expansion(target) || target.contains("$(...)") {
+    if has_cmd_expansion(target) {
         return true;
     }
     let t = target.trim_start_matches('/').to_ascii_lowercase();
@@ -1191,8 +1798,9 @@ fn check_docker_exec(
     host_rule(&inner_owned, redirects, depth + 1, budget)
 }
 
-fn check_docker_compose_exec(
+fn check_docker_compose(
     args: &[&str],
+    env_assigns: &[(&str, &str)],
     redirects: &[Redirect],
     depth: usize,
     budget: &mut HostBudget,
@@ -1200,8 +1808,6 @@ fn check_docker_compose_exec(
     const COMPOSE_VALUE_FLAGS: &[&str] = &[
         "-f",
         "--file",
-        "-p",
-        "--project-name",
         "--project-directory",
         "--env-file",
         "--profile",
@@ -1209,13 +1815,95 @@ fn check_docker_compose_exec(
         "--progress",
         "--parallel",
     ];
+    let mut projects: Vec<&str> = env_assigns
+        .iter()
+        .filter_map(|&(k, v)| (k == "COMPOSE_PROJECT_NAME").then_some(v))
+        .collect();
+    let mut sub_idx = None;
+    let mut i = 0;
+    while let Some(arg) = args.get(i).copied() {
+        if arg == "--" {
+            if sub_idx.is_none() && i + 1 < args.len() {
+                sub_idx = Some(i + 1);
+            }
+            break;
+        }
+        if matches!(arg, "-p" | "--project-name") {
+            projects.push(args.get(i + 1).copied().unwrap_or(""));
+            i += 2;
+        } else if let Some(p) = arg.strip_prefix("--project-name=") {
+            projects.push(p);
+            i += 1;
+        } else if let Some(p) = arg.strip_prefix("-p") {
+            projects.push(p.strip_prefix('=').unwrap_or(p));
+            i += 1;
+        } else if COMPOSE_VALUE_FLAGS.contains(&arg) {
+            i += 2;
+        } else if arg.starts_with('-') {
+            i += 1;
+        } else {
+            if sub_idx.is_none() {
+                sub_idx = Some(i);
+            }
+            i += 1;
+        }
+    }
+    let sub_pos = sub_idx?;
+    let sub = args[sub_pos].to_ascii_lowercase();
+    let sub_rest = &args[sub_pos + 1..];
+    match sub.as_str() {
+        "exec" => check_docker_exec(sub_rest, redirects, depth, budget),
+        "run" => check_docker_compose_run(sub_rest, redirects, depth, budget),
+        "down" => {
+            if sub_rest.iter().any(|a| flag_enables_volumes(a)) {
+                let own_ok = !projects.is_empty()
+                    && projects.iter().all(|p| is_allowed_own_compose_project(p));
+                if !own_ok {
+                    return Some(
+                        "`docker compose down -v` sobre un proyecto protegido, implícito o \
+                         dinámico está bloqueado en el host; indica `-p <proyecto-propio>` literal"
+                            .to_owned(),
+                    );
+                }
+            }
+            None
+        }
+        "rm" => check_docker_compose_rm(sub_rest, &projects),
+        _ => None,
+    }
+}
+
+fn check_docker_compose_run(
+    args: &[&str],
+    redirects: &[Redirect],
+    depth: usize,
+    budget: &mut HostBudget,
+) -> Option<String> {
+    const COMPOSE_RUN_VALUE_FLAGS: &[&str] = &[
+        "-e",
+        "--env",
+        "-l",
+        "--label",
+        "-u",
+        "--user",
+        "-w",
+        "--workdir",
+        "--entrypoint",
+        "-v",
+        "--volume",
+        "-p",
+        "--publish",
+        "--name",
+        "--cap-add",
+        "--cap-drop",
+    ];
     let mut i = 0;
     while let Some(arg) = args.get(i).copied() {
         if arg == "--" {
             i += 1;
             break;
         }
-        if COMPOSE_VALUE_FLAGS.contains(&arg) {
+        if COMPOSE_RUN_VALUE_FLAGS.contains(&arg) {
             i += 2;
         } else if arg.starts_with('-') {
             i += 1;
@@ -1223,53 +1911,146 @@ fn check_docker_compose_exec(
             break;
         }
     }
-    if args.get(i).is_some_and(|s| s.eq_ignore_ascii_case("exec")) {
-        return check_docker_exec(&args[i + 1..], redirects, depth, budget);
+    // `args[i]` es el servicio; lo que sigue es el comando interno.
+    let inner = args.get(i + 1..)?;
+    if inner.is_empty() {
+        return None;
+    }
+    let inner_owned: Vec<String> = inner.iter().map(|s| (*s).to_owned()).collect();
+    host_rule(&inner_owned, redirects, depth + 1, budget)
+}
+
+fn check_docker_compose_rm(args: &[&str], projects: &[&str]) -> Option<String> {
+    let mut after_dd = false;
+    let mut services = Vec::new();
+    for &arg in args {
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && arg.starts_with('-') {
+            if flag_enables_volumes(arg) {
+                return Some(
+                    "borrar contenedores y volúmenes con `docker compose rm -v` está bloqueado en \
+                     el host"
+                        .to_owned(),
+                );
+            }
+        } else {
+            services.push(arg);
+        }
+    }
+    if projects.iter().any(|p| !is_allowed_own_compose_project(p)) {
+        return Some(
+            "`docker compose rm` sobre un proyecto protegido o dinámico está bloqueado en el host"
+                .to_owned(),
+        );
+    }
+    for svc in services {
+        if is_protected_docker_target(svc) {
+            return Some(format!(
+                "`docker compose rm` sobre el servicio protegido `{}` está bloqueado en el host",
+                short(svc)
+            ));
+        }
     }
     None
 }
 
-/// Bloquea secuencias donde `ln -s` crea un enlace hacia una ruta sensible/absoluta (`~`, `$HOME`,
-/// `/…`, `..`) y un comando posterior hace un borrado recursivo (`rm -r`/`-rf`) sobre ese enlace.
-fn symlink_recursive_rm(
-    commands: &[SimpleCommand],
-    norms: &[EnvSplitReadings],
-    mode: LexMode,
+fn words_may_touch_symlinks(words: &[String], has_links: bool) -> bool {
+    words.iter().any(|w| {
+        let base = w.rsplit('/').next().unwrap_or(w);
+        base.eq_ignore_ascii_case("ln")
+            || matches!(base, "cd" | "pushd")
+            || (has_links && base.eq_ignore_ascii_case("rm"))
+    })
+}
+
+/// Rastrea `ln -s`, `cd`/`pushd` y valida `rm` sobre enlaces simbólicos peligrosos en el orden de
+/// ejecución, compartiendo estado en `HostBudget` (incluyendo fronteras `sh -c`/`eval`) con costo
+/// lineal (`HashSet`) y cobro explícito a `HostBudget`.
+fn track_and_check_symlinks(
+    words: &[String],
+    norm: &EnvSplitReadings,
+    budget: &mut HostBudget,
 ) -> Option<String> {
-    let mut dangerous_links: Vec<String> = Vec::new();
-    for (cmd, norm) in commands.iter().zip(norms) {
-        let mut readings: Vec<&[String]> = Vec::with_capacity(1 + norm.expanded.len());
-        readings.push(&cmd.words);
-        for exp in &norm.expanded {
-            readings.push(exp);
-        }
-        if !dangerous_links.is_empty() {
-            for words in &readings {
-                let (u0, u1) = strip_wrappers_detail_readings(words, mode);
-                for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
-                    if let Some(hit) = check_rm_on_links(u.words, &dangerous_links) {
-                        return Some(hit);
-                    }
+    let has_links = !budget.dangerous_links.is_empty();
+    if !words_may_touch_symlinks(words, has_links)
+        && !norm
+            .expanded
+            .iter()
+            .any(|exp| words_may_touch_symlinks(exp, has_links))
+    {
+        return None;
+    }
+    let mode = budget.lex_mode;
+    let mut readings: Vec<&[String]> = Vec::with_capacity(1 + norm.expanded.len());
+    readings.push(words);
+    for exp in &norm.expanded {
+        readings.push(exp);
+    }
+    if has_links {
+        for rwords in &readings {
+            let (u0, u1) = strip_wrappers_detail_readings(rwords, mode);
+            for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
+                if let Some(hit) = check_rm_on_links(u.words, budget) {
+                    return Some(hit);
                 }
             }
         }
-        for words in &readings {
-            let (u0, u1) = strip_wrappers_detail_readings(words, mode);
-            for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
-                collect_dangerous_symlinks(u.words, &mut dangerous_links);
+    }
+    let mut updated_cwd = false;
+    for rwords in &readings {
+        let (u0, u1) = strip_wrappers_detail_readings(rwords, mode);
+        for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
+            if let Some(err) = collect_dangerous_symlinks(u.words, budget) {
+                return Some(err);
+            }
+            if !updated_cwd && update_symlink_cwd(u.words, budget) {
+                updated_cwd = true;
             }
         }
     }
     None
 }
 
-fn collect_dangerous_symlinks(words: &[String], out: &mut Vec<String>) {
+fn update_symlink_cwd(words: &[String], budget: &mut HostBudget) -> bool {
     let Some((first, rest)) = words.split_first() else {
-        return;
+        return false;
     };
     let prog = first.rsplit('/').next().unwrap_or(first);
+    if !matches!(prog, "cd" | "pushd") {
+        return false;
+    }
+    let mut target: Option<&str> = None;
+    let mut after_dd = false;
+    for a in rest {
+        if !after_dd && a == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && a.starts_with('-') && a != "-" {
+            continue;
+        }
+        target = Some(a.as_str());
+        break;
+    }
+    if let Some(dir) = target {
+        budget.symlink_cwd.apply_dir(dir, budget.lex_mode);
+    } else {
+        budget.symlink_cwd.apply_dir("~", budget.lex_mode);
+    }
+    true
+}
+
+fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Option<String> {
+    let (first, rest) = words.split_first()?;
+    let prog = first.rsplit('/').next().unwrap_or(first);
     if !prog.eq_ignore_ascii_case("ln") {
-        return;
+        return None;
+    }
+    if !budget.consume(HOST_CALL_COST.saturating_add(rest.len())) {
+        return Some(BUDGET_EXHAUSTED_REASON.to_owned());
     }
     let mut symbolic = false;
     let mut target_dir: Option<&str> = None;
@@ -1283,22 +2064,47 @@ fn collect_dangerous_symlinks(words: &[String], out: &mut Vec<String>) {
             continue;
         }
         if !after_dd && arg.starts_with('-') {
-            if arg == "--symbolic" {
+            if arg.starts_with("--sym") && "--symbolic".starts_with(arg) {
                 symbolic = true;
                 i += 1;
-            } else if matches!(arg, "-t" | "--target-directory") {
+            } else if arg.starts_with("--target-dir") && "--target-directory".starts_with(arg) {
                 target_dir = rest.get(i + 1).map(String::as_str);
                 i += 2;
-            } else if let Some(dir) = arg.strip_prefix("--target-directory=") {
+            } else if let Some((opt, dir)) = arg.split_once('=')
+                && opt.starts_with("--target-dir")
+                && "--target-directory".starts_with(opt)
+            {
                 target_dir = Some(dir);
                 i += 1;
             } else if matches!(arg, "-S" | "--suffix") {
                 i += 2;
             } else if !arg.starts_with("--") {
-                if arg[1..].contains('s') {
-                    symbolic = true;
+                let chars = &arg[1..];
+                let mut consumed_next = false;
+                for (idx, ch) in chars.char_indices() {
+                    match ch {
+                        's' => symbolic = true,
+                        't' => {
+                            let tail = &chars[idx + ch.len_utf8()..];
+                            if tail.is_empty() {
+                                target_dir = rest.get(i + 1).map(String::as_str);
+                                consumed_next = true;
+                            } else {
+                                target_dir = Some(tail);
+                            }
+                            break;
+                        }
+                        'S' => {
+                            let tail = &chars[idx + ch.len_utf8()..];
+                            if tail.is_empty() {
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
-                i += 1;
+                i += if consumed_next { 2 } else { 1 };
             } else {
                 i += 1;
             }
@@ -1308,51 +2114,101 @@ fn collect_dangerous_symlinks(words: &[String], out: &mut Vec<String>) {
         }
     }
     if !symbolic || pos.is_empty() {
-        return;
+        return None;
     }
-    let mut push_norm = |raw: &str| {
-        let norm = normalize_link_path(raw);
-        if !norm.is_empty() && !out.contains(&norm) {
-            out.push(norm);
+    let cwd = budget.symlink_cwd.clone();
+    let mode = budget.lex_mode;
+    let insert_norm = |raw: &str, budget: &mut HostBudget| -> Option<String> {
+        let norm = cwd.resolve(raw, mode);
+        if !norm.is_empty() {
+            if !budget.consume(1) {
+                return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+            }
+            budget.dangerous_links.insert(norm);
         }
+        None
     };
     if let Some(dir) = target_dir {
         for &target in &pos {
-            if is_dangerous_symlink_target(target) {
-                push_norm(dir);
+            if is_dangerous_symlink_target(target, &cwd, &budget.dangerous_links, mode) {
+                if let Some(err) = insert_norm(dir, budget) {
+                    return Some(err);
+                }
                 if let Some(base) = path_basename(target) {
-                    push_norm(&format!("{dir}/{base}"));
+                    let combined = format!("{dir}/{base}");
+                    if let Some(err) = insert_norm(&combined, budget) {
+                        return Some(err);
+                    }
                 }
             }
         }
     } else if pos.len() == 1 {
         let target = pos[0];
-        if is_dangerous_symlink_target(target)
+        if is_dangerous_symlink_target(target, &cwd, &budget.dangerous_links, mode)
             && let Some(base) = path_basename(target)
+            && let Some(err) = insert_norm(base, budget)
         {
-            push_norm(base);
+            return Some(err);
         }
     } else {
         let dest = pos[pos.len() - 1];
         let targets = &pos[..pos.len() - 1];
-        if targets.iter().any(|t| is_dangerous_symlink_target(t)) {
-            push_norm(dest);
+        if targets
+            .iter()
+            .any(|t| is_dangerous_symlink_target(t, &cwd, &budget.dangerous_links, mode))
+        {
+            if let Some(err) = insert_norm(dest, budget) {
+                return Some(err);
+            }
             if targets.len() > 1 {
                 for &target in targets {
                     if let Some(base) = path_basename(target) {
-                        push_norm(&format!("{dest}/{base}"));
+                        let combined = format!("{dest}/{base}");
+                        if let Some(err) = insert_norm(&combined, budget) {
+                            return Some(err);
+                        }
                     }
                 }
             }
         }
     }
+    None
 }
 
-fn is_dangerous_symlink_target(target: &str) -> bool {
-    target.starts_with('~')
+fn is_dangerous_symlink_target(
+    target: &str,
+    cwd: &SymlinkCwd,
+    links: &HashSet<String>,
+    mode: LexMode,
+) -> bool {
+    if target.starts_with('~')
         || target.starts_with('/')
-        || has_var_expansion(target)
+        || (mode == LexMode::New && has_cmd_expansion(target))
         || target.split('/').any(|c| c == "..")
+    {
+        return true;
+    }
+    if links.is_empty() {
+        return false;
+    }
+    let resolved = cwd.resolve(target, mode);
+    links_contains_exact_or_prefix(links, &resolved)
+}
+
+fn links_contains_exact_or_prefix(links: &HashSet<String>, norm: &str) -> bool {
+    if links.contains(norm) {
+        return true;
+    }
+    links_contains_strict_prefix(links, norm)
+}
+
+fn links_contains_strict_prefix(links: &HashSet<String>, norm: &str) -> bool {
+    for (idx, b) in norm.bytes().enumerate() {
+        if b == b'/' && idx > 0 && links.contains(&norm[..idx]) {
+            return true;
+        }
+    }
+    false
 }
 
 fn path_basename(path: &str) -> Option<&str> {
@@ -1361,23 +2217,78 @@ fn path_basename(path: &str) -> Option<&str> {
 }
 
 fn normalize_link_path(path: &str) -> String {
-    let mut s = path;
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest;
+    if path.is_empty() {
+        return String::new();
     }
-    let trimmed = s.trim_end_matches('/');
-    if trimmed.is_empty() && path.starts_with('/') {
-        "/".to_owned()
+    let abs = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if abs || parts.last().is_some_and(|p| *p != "..") {
+                    parts.pop();
+                } else {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if abs {
+        if parts.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        ".".to_owned()
     } else {
-        trimmed.to_owned()
+        parts.join("/")
     }
 }
 
-fn check_rm_on_links(words: &[String], links: &[String]) -> Option<String> {
+fn has_glob_meta(path: &str) -> bool {
+    path.contains(['*', '?', '['])
+}
+
+/// Coincidencia simple de comodines (`*` y `?`) en tiempo lineal `O(|pat| + |text|)`.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn check_rm_on_links(words: &[String], budget: &mut HostBudget) -> Option<String> {
     let (first, rest) = words.split_first()?;
     let prog = first.rsplit('/').next().unwrap_or(first);
     if !prog.eq_ignore_ascii_case("rm") {
         return None;
+    }
+    if !budget.consume(HOST_CALL_COST.saturating_add(rest.len())) {
+        return Some(BUDGET_EXHAUSTED_REASON.to_owned());
     }
     let mut recursive = false;
     let mut paths = Vec::new();
@@ -1395,22 +2306,65 @@ fn check_rm_on_links(words: &[String], links: &[String]) -> Option<String> {
             paths.push(a.as_str());
         }
     }
-    if !recursive {
-        return None;
-    }
+    let mode = budget.lex_mode;
     for raw in paths {
-        let norm = normalize_link_path(raw);
-        let matches_link = has_var_expansion(raw)
-            || links.iter().any(|link| {
-                !link.is_empty()
-                    && (norm == *link || norm.starts_with(&format!("{link}/")) || norm == ".")
-            });
-        if matches_link {
-            return Some(format!(
-                "borrado recursivo sobre el enlace simbólico `{}` (creado en el mismo comando) \
-                 está bloqueado en el host",
-                short(raw)
-            ));
+        let norm = budget.symlink_cwd.resolve(raw, mode);
+        if norm.is_empty() {
+            continue;
+        }
+        if recursive {
+            let exact_or_prefix = (mode == LexMode::New && has_cmd_expansion(raw))
+                || norm == "."
+                || links_contains_exact_or_prefix(&budget.dangerous_links, &norm);
+            if exact_or_prefix {
+                return Some(format!(
+                    "borrado recursivo sobre el enlace simbólico `{}` (creado en el mismo \
+                     comando) está bloqueado en el host",
+                    short(raw)
+                ));
+            }
+            if has_glob_meta(&norm) {
+                if !budget.consume(budget.dangerous_links.len()) {
+                    return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                }
+                for link in &budget.dangerous_links {
+                    if glob_match(&norm, link) {
+                        return Some(format!(
+                            "borrado recursivo con patrón `{}` que alcanza el enlace simbólico \
+                             `{}` está bloqueado en el host",
+                            short(raw),
+                            short(link)
+                        ));
+                    }
+                }
+            }
+        } else {
+            // Sin `-r`, borrar el enlace mismo (`rm -f link`) es inocuo; atravesarlo (`rm -f
+            // link/archivo` o `cd link && rm -f archivo`) borra el destino real.
+            if links_contains_strict_prefix(&budget.dangerous_links, &norm) {
+                return Some(format!(
+                    "borrado a través del enlace simbólico `{}` (creado en el mismo comando) está \
+                     bloqueado en el host",
+                    short(raw)
+                ));
+            }
+            if has_glob_meta(&norm)
+                && let Some((dir_part, _)) = norm.rsplit_once('/')
+            {
+                if !budget.consume(budget.dangerous_links.len()) {
+                    return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                }
+                for link in &budget.dangerous_links {
+                    if glob_match(dir_part, link) {
+                        return Some(format!(
+                            "borrado a través del enlace simbólico `{}` (patrón `{}`) está \
+                             bloqueado en el host",
+                            short(link),
+                            short(raw)
+                        ));
+                    }
+                }
+            }
         }
     }
     None
@@ -1495,21 +2449,28 @@ fn compose_down_of_own_project(rest: &[&str], project_envs: &[&str]) -> bool {
     }
     subcommand == Some("down")
         && !projects.is_empty()
-        && projects.iter().all(|p| {
-            let name = normalized_project(p);
-            !name.is_empty() && !is_protected_compose_project(&name)
-        })
+        && projects.iter().all(|p| is_allowed_own_compose_project(p))
+}
+
+fn is_allowed_own_compose_project(raw: &str) -> bool {
+    if has_cmd_expansion(raw) {
+        return false;
+    }
+    let name = normalized_project(raw);
+    !name.is_empty() && !is_protected_compose_project(&name)
 }
 
 fn is_protected_compose_project(name: &str) -> bool {
     name == SHARED_COMPOSE_PROJECT
-        || matches!(name, "beria" | "valenthir" | "vdag")
+        || matches!(name, "beria" | "valenthir" | "vdag" | "ak-smoke")
         || name.starts_with("beria-")
         || name.starts_with("beria_")
         || name.starts_with("valenthir-")
         || name.starts_with("valenthir_")
         || name.starts_with("vdag-")
         || name.starts_with("vdag_")
+        || name.starts_with("ak-smoke-")
+        || name.starts_with("ak-smoke_")
 }
 
 /// Como compose: minúsculas, solo `[a-z0-9_-]` y sin `-`/`_` al principio (`AgentKernel.` es
@@ -2078,5 +3039,19 @@ mod tests {
         assert!(!budget_new.is_redirect_scan_exhausted());
         assert!(!classify_new.is_redirect_scan_exhausted());
         assert!(matches!(v_new, HostVerdict::Deny(_)));
+    }
+
+    /// RH-16 r2 B1: `$'...'` (ANSI-C quoting) no debe disparar `has_var_expansion` en `Legacy`.
+    #[test]
+    fn rh16_b1_ansi_c_quoting_is_not_var_expansion() {
+        assert_eq!(check_command("$'echo' hola"), HostVerdict::Allow);
+        assert_eq!(
+            check_command("2>/dev/null $'echo' hola"),
+            HostVerdict::Allow
+        );
+        assert_eq!(
+            check_command_with_mode("$'claude' -p x", LexMode::Legacy),
+            HostVerdict::Allow
+        );
     }
 }

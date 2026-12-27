@@ -1121,18 +1121,31 @@ fn t22c2a_lexer_cost_and_depth_limits_stay_linear() {
     );
     assert!(matches!(host_verdict, HostVerdict::Deny(_)));
 
-    // 2. Comillas invertidas repetidas (100 KiB bajo DEADLINE/5).
+    // 2. Comillas invertidas repetidas (100 KiB bajo DEADLINE/5). En host_guard, RH-16 B2 bloquea
+    //    sustituciones de comando en posición de `argv[0]` (`` `a` ``).
     let backticks = "`a` ".repeat(25_000);
-    assert_linear_matches_main(
-        &engine,
-        "backticks 100KiB",
-        &backticks,
-        MAX_EVAL_DURATION,
-        RiskClass::R2,
-        RiskReason::Unknown,
-        Verdict::Allow,
-        HostVerdict::Allow,
+    let inp_bt = serde_json::json!({ "command": &backticks });
+    let ((bt_class, bt_dec), bt_elapsed) = measure_bounded_limit(MAX_EVAL_DURATION, || {
+        engine
+            .evaluate_tool("Bash", &inp_bt, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        bt_elapsed <= MAX_EVAL_DURATION,
+        "backticks 100KiB (evaluate_tool) tardó {bt_elapsed:?}"
     );
+    assert_eq!(
+        (bt_class.class, bt_class.reason, bt_dec.decision),
+        (RiskClass::R2, RiskReason::Unknown, Verdict::Allow)
+    );
+    let (bt_host, bt_host_elapsed) = measure_bounded_limit(MAX_EVAL_DURATION, || {
+        ak_policy::host_guard::check_command(&backticks)
+    });
+    assert!(
+        bt_host_elapsed <= MAX_EVAL_DURATION,
+        "backticks 100KiB (host_guard) tardó {bt_host_elapsed:?}"
+    );
+    assert!(matches!(bt_host, HostVerdict::Deny(_)));
 
     // 3. Here-doc de 1 MiB.
     let hd_1m = format!("cat <<'EOF'\n{}EOF\n", "echo ok\n".repeat(131_072));
@@ -1252,31 +1265,56 @@ fn t22c2a_r1_heredoc_queue_and_nesting_cost() {
         text
     };
 
-    // Fila 4: 12 here-docs sin comillas anidados con carga de 100 KB.
+    // Fila 4: 12 here-docs sin comillas anidados con carga de 100 KB. En host_guard, RH-16 B2
+    // bloquea `$(...)` en posición de comando en las líneas del here-doc sin comillas.
     let nested_12_100k = build_nested(12, 100_000);
-    assert_linear_matches_main(
-        &engine,
-        "12 nested heredocs 100KB",
-        &nested_12_100k,
-        MAX_EVAL_DURATION,
-        RiskClass::R2,
-        RiskReason::Unknown,
-        Verdict::Allow,
-        HostVerdict::Allow,
+    let inp_12 = serde_json::json!({ "command": &nested_12_100k });
+    let ((c12, d12), dt12) = measure_bounded_limit(MAX_EVAL_DURATION, || {
+        engine
+            .evaluate_tool("Bash", &inp_12, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        dt12 <= MAX_EVAL_DURATION,
+        "12 nested heredocs 100KB tardó {dt12:?}"
     );
+    assert_eq!(
+        (c12.class, c12.reason, d12.decision),
+        (RiskClass::R2, RiskReason::Unknown, Verdict::Allow)
+    );
+    let (h12, hdt12) = measure_bounded_limit(MAX_EVAL_DURATION, || {
+        ak_policy::host_guard::check_command(&nested_12_100k)
+    });
+    assert!(
+        hdt12 <= MAX_EVAL_DURATION,
+        "12 nested heredocs 100KB (host_guard) tardó {hdt12:?}"
+    );
+    assert!(matches!(h12, HostVerdict::Deny(_)));
 
     // Fila 5: 8 here-docs sin comillas anidados con carga de 1 KB -> debe seguir en R2 (no R3).
     let nested_8_1k = build_nested(8, 1_000);
-    assert_linear_matches_main(
-        &engine,
-        "8 nested heredocs 1KB",
-        &nested_8_1k,
-        MAX_EVAL_DURATION,
-        RiskClass::R2,
-        RiskReason::Unknown,
-        Verdict::Allow,
-        HostVerdict::Allow,
+    let inp_8 = serde_json::json!({ "command": &nested_8_1k });
+    let ((c8, d8), dt8) = measure_bounded_limit(MAX_EVAL_DURATION, || {
+        engine
+            .evaluate_tool("Bash", &inp_8, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        dt8 <= MAX_EVAL_DURATION,
+        "8 nested heredocs 1KB tardó {dt8:?}"
     );
+    assert_eq!(
+        (c8.class, c8.reason, d8.decision),
+        (RiskClass::R2, RiskReason::Unknown, Verdict::Allow)
+    );
+    let (h8, hdt8) = measure_bounded_limit(MAX_EVAL_DURATION, || {
+        ak_policy::host_guard::check_command(&nested_8_1k)
+    });
+    assert!(
+        hdt8 <= MAX_EVAL_DURATION,
+        "8 nested heredocs 1KB (host_guard) tardó {hdt8:?}"
+    );
+    assert!(matches!(h8, HostVerdict::Deny(_)));
 }
 
 /// T-22c-2a ronda 4 (3d): los peores casos del lexer heredado (`"$((` anidado y repetido, miles
@@ -2857,4 +2895,44 @@ fn t22c2b2b_exact_graph_cost_nesting_groups_and_prop_cap() {
             cmd.len()
         );
     }
+}
+
+/// RH-16 r2 (B3): `ln -s -t d /0 … /N && rm -rf b0 … bN` (~257 KiB con N=20 000) debe mantenerse
+/// lineal (`HashSet` + prefijos por `'/'` + cobro a `HostBudget`), muy por debajo de `DEADLINE`.
+#[test]
+fn rh16_b3_symlink_recursive_rm_stays_linear_at_257kib() {
+    use std::fmt::Write;
+    const N: usize = 20_000;
+    let mut cmd = String::with_capacity(270_000);
+    cmd.push_str("ln -s -t d");
+    for i in 0..N {
+        let _ = write!(cmd, " /{i}");
+    }
+    cmd.push_str(" && rm -rf");
+    for i in 0..N {
+        let _ = write!(cmd, " b{i}");
+    }
+    assert!(
+        cmd.len() >= 250_000,
+        "entrada demasiado chica: {} B",
+        cmd.len()
+    );
+
+    let limit = if cfg!(debug_assertions) {
+        MAX_EVAL_DURATION
+    } else {
+        Duration::from_millis(500)
+    };
+    let (verdict, elapsed) =
+        measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+    assert!(
+        elapsed <= limit,
+        "RH-16 B3 ({} B) tardó {elapsed:?} (tope {limit:?})",
+        cmd.len()
+    );
+    assert_eq!(
+        verdict,
+        ak_policy::host_guard::HostVerdict::Allow,
+        "el comando benigno de 257 KiB debe seguir en Allow"
+    );
 }
