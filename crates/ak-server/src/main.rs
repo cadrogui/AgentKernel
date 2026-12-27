@@ -178,6 +178,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     };
     let metrics = ak_telemetry::Metrics::new()?;
     let (stop, stopped) = tokio::sync::watch::channel(false);
+    let objective_max_issues = planning.as_ref().map(|p| p.limits.max_issues);
     let mut bus_tasks = spawn_bus(
         &pool, routing, hooks, planning, reconcile, &metrics, &stopped,
     );
@@ -212,6 +213,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 traces,
                 operator,
                 metrics.clone(),
+                objective_max_issues,
             ),
             metrics,
         ),
@@ -579,6 +581,7 @@ fn spawn_bus(
     tasks
 }
 
+#[allow(clippy::too_many_arguments)]
 fn app(
     pool: PgPool,
     roles: Vec<ak_api::dto::Role>,
@@ -587,6 +590,7 @@ fn app(
     traces: Option<Arc<dyn ObjectStore>>,
     operator: Option<PgPool>,
     metrics: ak_telemetry::Metrics,
+    objective_max_issues: Option<u32>,
 ) -> Router {
     let api = ak_api::router(ak_api::ApiState {
         pool: pool.clone(),
@@ -595,6 +599,7 @@ fn app(
         traces,
         operator,
         metrics: Some(metrics.clone()),
+        objective_max_issues,
     });
     router(pool, ingress, Some(metrics)).merge(api)
 }

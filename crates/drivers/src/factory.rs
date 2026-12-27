@@ -144,7 +144,19 @@ struct RoleFile {
     /// `[agent]`: opciones del comportamiento del agente (E7-S5).
     #[serde(default)]
     agent: RoleAgent,
+    /// `[planning]` (RH-22, H22): lista `target_roles` del rol planner.
+    #[serde(default)]
+    planning: RolePlanning,
     profiles: Vec<ProfileEntry>,
+}
+
+/// `[planning]` de un rol planner (RH-22, H22): roles destino a los que puede asignar
+/// issues un plan. Un rol planner activo sin `target_roles` falla cerrado.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RolePlanning {
+    #[serde(default)]
+    pub target_roles: Vec<String>,
 }
 
 /// `[agent]` de un rol. `allow_needs_human` (ADR-0034 §4, apagado por defecto hasta que H12 lo
@@ -198,6 +210,8 @@ pub struct Role {
     /// Perfil declarado para reintentar en otro wake (ADR-0030). Siempre es uno de `profiles`.
     pub fallback_profile: Option<String>,
     pub agent: RoleAgent,
+    /// `[planning]` del rol (RH-22, H22): roles destino permitidos si este rol es el planner.
+    pub planning: RolePlanning,
     /// Tope de la guarda de `Read` del sandbox; `0` la apaga (E3-S6, ADR-0046).
     pub max_read_lines: u32,
     /// Nombres del catálogo de credenciales que la corrida pide al broker (E3-S2, ADR-0048).
@@ -404,6 +418,40 @@ impl ProfileFactory {
                 ),
             });
         }
+        let mut target_roles = Vec::with_capacity(file.planning.target_roles.len());
+        let mut seen_targets = std::collections::BTreeSet::new();
+        for raw in &file.planning.target_roles {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(FactoryError::Parse {
+                    origin: origin.to_owned(),
+                    message: format!(
+                        "el rol {:?} declara un rol vacío en [planning].target_roles",
+                        file.name
+                    ),
+                });
+            }
+            if trimmed == file.name {
+                return Err(FactoryError::Parse {
+                    origin: origin.to_owned(),
+                    message: format!(
+                        "el rol {:?} no puede incluirse a sí mismo en [planning].target_roles",
+                        file.name
+                    ),
+                });
+            }
+            if !seen_targets.insert(trimmed.to_owned()) {
+                return Err(FactoryError::Parse {
+                    origin: origin.to_owned(),
+                    message: format!(
+                        "el rol {:?} repite {trimmed:?} en [planning].target_roles",
+                        file.name
+                    ),
+                });
+            }
+            target_roles.push(trimmed.to_owned());
+        }
+        let planning = RolePlanning { target_roles };
         let profiles = file
             .profiles
             .into_iter()
@@ -428,6 +476,7 @@ impl ProfileFactory {
             breaker: file.breaker.unwrap_or_default(),
             fallback_profile: file.fallback_profile,
             agent: file.agent,
+            planning,
             max_read_lines: file.max_read_lines.unwrap_or(DEFAULT_MAX_READ_LINES),
             credentials: file.credentials,
             profiles,
@@ -587,5 +636,68 @@ fn validate_combination(spec: &ProfileSpec, origin: &str) -> Result<(), FactoryE
             | ProviderKind::OpenaiCompat
             | ProviderKind::Local,
         ) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HostLauncher;
+
+    fn test_factory() -> ProfileFactory {
+        ProfileFactory::new(FactoryConfig {
+            tenant: TenantId::INTERNAL,
+            internal_tenant: TenantId::INTERNAL,
+            claude_bin: PathBuf::from("claude"),
+            launcher: Arc::new(HostLauncher),
+            probe_env: SandboxEnv::new(),
+            allowed_env: Vec::new(),
+            own_loop: OwnLoopConfig::default(),
+        })
+    }
+
+    fn role_toml(extra: &str) -> String {
+        format!(
+            "name = \"planner\"\n\
+             tools = [\"Read\"]\n\
+             {extra}\n\
+             [[profiles]]\n\
+             name = \"p\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 5\n"
+        )
+    }
+
+    #[test]
+    fn planning_target_roles_parses_and_rejects_invalid_entries() {
+        let factory = test_factory();
+        let ok = factory
+            .load_role_str(
+                &role_toml("[planning]\ntarget_roles = [\"dev\", \"sre\"]"),
+                "planner.toml",
+            )
+            .unwrap();
+        assert_eq!(ok.planning.target_roles, vec!["dev", "sre"]);
+
+        let default = factory
+            .load_role_str(&role_toml(""), "planner.toml")
+            .unwrap();
+        assert!(default.planning.target_roles.is_empty());
+
+        for bad in [
+            "[planning]\ntarget_roles = [\"planner\"]",
+            "[planning]\ntarget_roles = [\"dev\", \"dev\"]",
+            "[planning]\ntarget_roles = [\"  \"]",
+            "[planning]\nunknown_key = true",
+        ] {
+            assert!(
+                factory
+                    .load_role_str(&role_toml(bad), "planner.toml")
+                    .is_err(),
+                "debe rechazar: {bad}"
+            );
+        }
     }
 }

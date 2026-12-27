@@ -936,6 +936,8 @@ async fn planning_verification_cut_by_halt_creates_no_child_issues(pool: PgPool)
         format!(
             "name = \"planner\"\n\
              tools = [\"Read\"]\n\
+             [planning]\n\
+             target_roles = [\"dev\"]\n\
              [[profiles]]\n\
              name = \"planner-subscription\"\n\
              harness = \"claude_code_cli\"\n\

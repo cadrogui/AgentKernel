@@ -105,6 +105,7 @@ impl Api {
             traces,
             operator: Some(pool.clone()),
             metrics: None,
+            objective_max_issues: None,
         });
         Self {
             router,
@@ -3783,6 +3784,7 @@ async fn objectives_are_human_defined_and_linked_from_issues(pool: PgPool) {
         operator: None,
         traces: None,
         metrics: None,
+        objective_max_issues: None,
     });
     let request = Request::post("/v1/objectives")
         .header("authorization", format!("Bearer {operate}"))
@@ -3870,6 +3872,7 @@ async fn channel_controls_record_the_key_owner_and_comments_are_deduplicated(poo
         traces: None,
         operator: None,
         metrics: None,
+        objective_max_issues: None,
     });
     let request = Request::builder()
         .method(Method::POST)
@@ -4001,6 +4004,7 @@ async fn platform_halt_and_resume_via_api_and_metrics(pool: PgPool) {
             traces: None,
             operator: Some(operator),
             metrics: Some(metrics.clone()),
+            objective_max_issues: None,
         }),
         metrics,
     );
@@ -4226,6 +4230,7 @@ async fn platform_halt_and_resume_via_api_and_metrics(pool: PgPool) {
         traces: None,
         operator: None,
         metrics: None,
+        objective_max_issues: None,
     });
     for (uri, body) in [
         ("/v1/platform/halt", Some(json!({ "reason": "x" }))),
@@ -4477,4 +4482,111 @@ async fn issues_api_exposes_awaiting_pr_review_rounds_and_block_reasons(pool: Pg
     assert_eq!(status, StatusCode::OK, "{blocked_closed}");
     assert_eq!(blocked_closed["state"], "blocked");
     assert_eq!(blocked_closed["block_reason"], "pr_closed");
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn concurrent_issue_create_with_objective_respects_cap_via_objective_lock(pool: PgPool) {
+    let mut api = Api::new(&pool).await;
+    let app_options = ak_store::app_options_for(&pool.connect_options()).unwrap();
+    let app = ak_store::connect_with(app_options, 6).await.unwrap();
+    api.app = app.clone();
+    api.router = ak_api::router(ApiState {
+        pool: app.clone(),
+        roles: Arc::from(Vec::new()),
+        repos: Arc::default(),
+        traces: None,
+        operator: Some(pool.clone()),
+        metrics: None,
+        // Cupo de 2 issues activos para el objetivo (RH-22).
+        objective_max_issues: Some(2),
+    });
+    let operate = api
+        .key(api.tenant, "ana", &[Scope::Read, Scope::Operate])
+        .await;
+
+    // Creamos el objetivo y 1 issue inicial (queda exactamente 1 cupo libre).
+    let (status, created_obj) = api
+        .call(
+            Method::POST,
+            "/v1/objectives",
+            Some(&operate),
+            Some(json!({
+                "title": "Objetivo con cupo",
+                "owner_role": "dev",
+                "key_results": [
+                    { "metric": "m", "comparator": ">=", "target": 1.0, "source": "verifier", "query": "issues_done_pct" }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created_obj}");
+    let obj_id: Uuid = created_obj["id"].as_str().unwrap().parse().unwrap();
+
+    let (status, first) = api
+        .call(
+            Method::POST,
+            "/v1/issues",
+            Some(&operate),
+            Some(json!({ "role": "dev", "title": "primero", "objective_id": obj_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+
+    // Tomamos el lock del objetivo en una transacción aparte para garantizar que ambas
+    // peticiones concurrentes queden encoladas en `FOR UPDATE` sobre `objectives` y corran a la
+    // vez apenas lo soltemos.
+    let mut hold_tx = pool.begin().await.unwrap();
+    ak_store::objectives::get_for_update(&mut hold_tx, obj_id)
+        .await
+        .unwrap();
+
+    let send = |router: axum::Router, token: String, title: &'static str| async move {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/issues")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "role": "dev", "title": title, "objective_id": obj_id }).to_string(),
+            ))
+            .unwrap();
+        let response = router.oneshot(req).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    };
+
+    let h1 = tokio::spawn(send(api.router.clone(), operate.clone(), "concurrente-1"));
+    let h2 = tokio::spawn(send(api.router.clone(), operate.clone(), "concurrente-2"));
+
+    // Esperamos brevemente para que ambas alcancen el `FOR UPDATE` sobre `objectives`.
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    assert!(
+        !h1.is_finished(),
+        "la petición 1 debe esperar el lock del objetivo"
+    );
+    assert!(
+        !h2.is_finished(),
+        "la petición 2 debe esperar el lock del objetivo"
+    );
+
+    hold_tx.commit().await.unwrap();
+    let (res1, res2) = tokio::join!(h1, h2);
+    let (s1, b1) = res1.unwrap();
+    let (s2, b2) = res2.unwrap();
+    let mut statuses = [s1, s2];
+    statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(
+        statuses,
+        [StatusCode::CREATED, StatusCode::CONFLICT],
+        "exactamente uno debe crearse y el otro fallar por cupo (409): ({s1}, {b1}) vs ({s2}, {b2})"
+    );
+
+    let mut conn = app.acquire().await.unwrap();
+    let active = ak_store::planning::active_linked_issues(&mut conn, obj_id)
+        .await
+        .unwrap();
+    assert_eq!(active, 2, "el cupo de 2 no debe sobrepasarse nunca");
 }

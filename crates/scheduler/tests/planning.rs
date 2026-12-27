@@ -10,8 +10,8 @@ mod common;
 use std::time::Duration;
 
 use ak_domain::{
-    Comparator, IssueId, MetricSource, ObjectiveStatus, PlannedIssue, PlanningLimits, RiskClass,
-    TenantId, ValidPlan,
+    Comparator, IssueId, IssueState, MetricSource, ObjectiveStatus, PlannedIssue, PlanningLimits,
+    RiskClass, TenantId, ValidPlan,
 };
 use ak_scheduler::objectives::{MetricSources, ObjectiveTracker};
 use ak_scheduler::{
@@ -153,6 +153,7 @@ impl Harness {
                     passed: true,
                     verdict: json!({"passed": true, "checks": []}),
                     plan: Some(plan),
+                    allowed_roles: &[DEV.to_owned()],
                     max_issues: self.limits.max_issues,
                 },
             )
@@ -709,5 +710,146 @@ async fn objective_with_awaiting_pr_issue_is_not_exhausted(pool: PgPool) {
             .await,
         1,
         "al bloquear el único issue vivo se emite objective.exhausted"
+    );
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_plan_depending_on_a_non_done_reused_issue_is_rejected_without_partial_children(
+    pool: PgPool,
+) {
+    let h = Harness::new(pool, PlanningLimits::new(3600, 5, 5).unwrap()).await;
+    let objective = h.objective(5.0, 30).await;
+    h.pump().await;
+    // Primer plan: crea "Medir el p99", que queda activo (no `done`).
+    let first = h
+        .run_planner(&plan(vec![issue("Medir el p99", vec![])]))
+        .await;
+    assert_eq!(first.created.len(), 1);
+    let before_count = h
+        .scalar("SELECT count(*) FROM issues WHERE role = 'coder'")
+        .await;
+    assert_eq!(before_count, 1);
+
+    // Disparamos una replanificación mientras "Medir el p99" todavía NO está `done`.
+    h.clock.advance(Duration::from_secs(2 * 3600));
+    h.emit(
+        objective,
+        "objective.stalled",
+        json!({"objective_id": objective}),
+    )
+    .await;
+    h.pump().await;
+
+    // El nuevo plan reutiliza "medir el P99" (índice 0, no `done`), propone un hijo
+    // independiente (índice 1) y otro que depende del reutilizado (índice 2 -> depends_on [0]).
+    // RH-22: debe rechazarse entero sin crear hijos parciales ni perder la dependencia.
+    let rejected = h
+        .run_planner(&plan(vec![
+            issue("medir el P99", vec![]),
+            issue("Hijo independiente", vec![]),
+            issue("Depende del reutilizado", vec![0]),
+        ]))
+        .await;
+    assert_eq!(rejected.state, IssueState::Queued);
+    assert!(rejected.created.is_empty(), "{rejected:?}");
+    assert!(rejected.reused.is_empty(), "{rejected:?}");
+    assert_eq!(
+        h.scalar("SELECT count(*) FROM issues WHERE role = 'coder'")
+            .await,
+        before_count,
+        "no se debe crear ningún hijo parcial cuando se rechaza el plan"
+    );
+    let verdict: Value = sqlx::query_scalar(
+        "SELECT verdict FROM verifications ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .fetch_one(&h.owner)
+    .await
+    .unwrap();
+    assert_eq!(verdict["passed"], false, "{verdict}");
+    let summary = verdict.to_string();
+    assert!(
+        summary.contains("reutilizado") && summary.contains("no en done"),
+        "el veredicto debe explicar el rechazo de la dependencia reutilizada: {summary}"
+    );
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn apply_plan_rejects_empty_or_disallowed_target_roles(pool: PgPool) {
+    let h = Harness::new(pool, PlanningLimits::new(3600, 5, 5).unwrap()).await;
+    let _objective = h.objective(5.0, 30).await;
+    h.pump().await;
+
+    h.scheduler.schedule_actionable().await.unwrap();
+    let lease = h
+        .scheduler
+        .checkout_for_roles(&WorkerId::new("w"), &[PLANNER.to_owned()])
+        .await
+        .unwrap()
+        .expect("hay una planificación en cola");
+    h.scheduler.start_run(&lease).await.unwrap();
+    h.scheduler
+        .finish(&lease, JobOutcome::Completed)
+        .await
+        .unwrap();
+
+    // Sin target_roles (`allowed_roles` vacío): falla cerrado y no crea hijos.
+    let valid = plan(vec![issue("Tarea", vec![])]);
+    let recorded = h
+        .scheduler
+        .record_planning(
+            lease.run_id,
+            lease.issue_id,
+            PlanVerdict {
+                passed: true,
+                verdict: json!({"passed": true, "checks": []}),
+                plan: Some(&valid),
+                allowed_roles: &[],
+                max_issues: h.limits.max_issues,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(recorded.state, IssueState::Queued);
+    assert!(recorded.created.is_empty());
+    assert_eq!(
+        h.scalar("SELECT count(*) FROM issues WHERE role = 'coder'")
+            .await,
+        0
+    );
+
+    // En el segundo intento, con `allowed_roles` que no incluye `coder`: también rechaza y falla.
+    h.scheduler.schedule_actionable().await.unwrap();
+    let lease2 = h
+        .scheduler
+        .checkout_for_roles(&WorkerId::new("w"), &[PLANNER.to_owned()])
+        .await
+        .unwrap()
+        .expect("reintento en cola");
+    h.scheduler.start_run(&lease2).await.unwrap();
+    h.scheduler
+        .finish(&lease2, JobOutcome::Completed)
+        .await
+        .unwrap();
+    let recorded2 = h
+        .scheduler
+        .record_planning(
+            lease2.run_id,
+            lease2.issue_id,
+            PlanVerdict {
+                passed: true,
+                verdict: json!({"passed": true, "checks": []}),
+                plan: Some(&valid),
+                allowed_roles: &["sre".to_owned()],
+                max_issues: h.limits.max_issues,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(recorded2.state, IssueState::Failed);
+    assert!(recorded2.created.is_empty());
+    assert_eq!(
+        h.scalar("SELECT count(*) FROM issues WHERE role = 'coder'")
+            .await,
+        0
     );
 }

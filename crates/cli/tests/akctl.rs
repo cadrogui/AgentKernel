@@ -77,6 +77,7 @@ impl Env {
             traces: None,
             operator: Some(pool.clone()),
             metrics: None,
+            objective_max_issues: None,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

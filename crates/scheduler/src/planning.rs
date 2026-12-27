@@ -329,6 +329,9 @@ pub struct PlanVerdict<'a> {
     pub passed: bool,
     pub verdict: Value,
     pub plan: Option<&'a ValidPlan>,
+    /// Roles destino permitidos para el planner (`[planning].target_roles`, RH-22).
+    /// Vacío o un rol fuera de la lista falla cerrado también en `apply_plan`.
+    pub allowed_roles: &'a [String],
     /// Tope de issues activos del objetivo (`AK_PLANNING_MAX_ISSUES`).
     pub max_issues: u32,
 }
@@ -391,7 +394,13 @@ impl Scheduler {
             let objective = objectives::get_for_update(&mut tx, plan.objective_id).await?;
             if objective.status == ObjectiveStatus::Active {
                 match self
-                    .apply_plan(&mut tx, &plan, valid, verdict.max_issues)
+                    .apply_plan(
+                        &mut tx,
+                        &plan,
+                        valid,
+                        verdict.allowed_roles,
+                        verdict.max_issues,
+                    )
                     .await?
                 {
                     Ok(applied) => (created, reused) = applied,
@@ -479,46 +488,85 @@ impl Scheduler {
         })
     }
 
-    /// Crea los issues del plan. `Err` con los errores si no entra en el cupo del objetivo
-    /// (nada se escribe: quien llama descarta la transacción al fallar el veredicto).
+    /// Crea los issues del plan. `Err` con los errores si algún rol no está en `allowed_roles`,
+    /// si algún paso depende de un issue reutilizado que no está `done` (RH-22), o si no entra en
+    /// el cupo del objetivo (nada se escribe: quien llama descarta la aplicación al fallar el
+    /// veredicto).
     #[allow(clippy::type_complexity)]
     async fn apply_plan(
         &self,
         tx: &mut PgConnection,
         plan: &planning::PlanRecord,
         valid: &ValidPlan,
+        allowed_roles: &[String],
         max_issues: u32,
     ) -> Result<Result<(Vec<IssueId>, Vec<IssueId>), Vec<String>>, SchedulerError> {
+        let mut errors = Vec::new();
+        if allowed_roles.is_empty() {
+            errors.push(
+                "roles: el rol planner no tiene roles destino configurados (`target_roles` vacío)"
+                    .to_owned(),
+            );
+        } else {
+            for (position, issue) in valid.issues.iter().enumerate() {
+                if !allowed_roles.contains(&issue.role) {
+                    errors.push(format!(
+                        "issues[{position}].role: {:?} no está en target_roles ({})",
+                        issue.role,
+                        allowed_roles.join(", ")
+                    ));
+                }
+            }
+        }
         let fingerprint = |slug: &str| format!("plan:{}:{slug}", plan.objective_id);
-        // Posición → issue (nuevo o reutilizado).
-        let mut existing: Vec<Option<IssueId>> = Vec::with_capacity(valid.issues.len());
+        // Posición → issue existente reutilizado (con su estado real).
+        let mut existing: Vec<Option<issues::IssueRecord>> = Vec::with_capacity(valid.issues.len());
         for issue in &valid.issues {
             let found =
                 issues::find_active_by_fingerprint(tx, plan.tenant_id, &fingerprint(&issue.slug()))
                     .await?;
-            existing.push(found.map(|i| i.id));
+            existing.push(found);
+        }
+        // RH-22: un plan que depende de un issue reutilizado que no está `done` se rechaza
+        // explícitamente (fallando cerrado, sin perder la dependencia ni crear hijos parciales).
+        for (position, issue) in valid.issues.iter().enumerate() {
+            for &dep in &issue.depends_on {
+                if let Some(reused_dep) = existing.get(dep).and_then(Option::as_ref)
+                    && reused_dep.state != IssueState::Done
+                {
+                    errors.push(format!(
+                        "issues[{position}].depends_on: depende del issue reutilizado \
+                         issues[{dep}] ({:?}), que está en estado {:?} y no en done",
+                        reused_dep.title, reused_dep.state
+                    ));
+                }
+            }
         }
         // Un huérfano que se reutiliza vuelve a ocupar cupo: cuenta como nuevo.
         let mut new_count = existing.iter().filter(|e| e.is_none()).count();
-        for id in existing.iter().flatten() {
-            if planning::is_orphan(tx, *id).await? {
+        for record in existing.iter().flatten() {
+            if planning::is_orphan(tx, record.id).await? {
                 new_count += 1;
             }
         }
         let active = planning::active_linked_issues(tx, plan.objective_id).await?;
         let total = i64::try_from(new_count).unwrap_or(i64::MAX) + active;
         if total > i64::from(max_issues) {
-            return Ok(Err(vec![format!(
+            errors.push(format!(
                 "issues: el objetivo ya tiene {active} issues activos; con {new_count} nuevos \
                  suma {total} y el tope es {max_issues}"
-            )]));
+            ));
+        }
+        if !errors.is_empty() {
+            return Ok(Err(errors));
         }
         let mut ids: Vec<IssueId> = Vec::with_capacity(valid.issues.len());
         let mut created = Vec::new();
         let mut reused = Vec::new();
         let mut orphans = Vec::new();
         for (position, issue) in valid.issues.iter().enumerate() {
-            if let Some(id) = existing[position] {
+            if let Some(record) = &existing[position] {
+                let id = record.id;
                 ids.push(id);
                 reused.push(id);
                 // Un huérfano (dependencia `failed`) que el plan vuelve a pedir despierta ahora.
@@ -550,7 +598,8 @@ impl Scheduler {
                 },
             )
             .await?;
-            // Una dependencia de un issue reutilizado no se registra: ya está en curso.
+            // Todas las dependencias sobre issues reutilizados no-`done` ya fueron rechazadas
+            // arriba; las dependencias restantes corresponden a issues nuevos de este plan.
             let depends_on: Vec<Uuid> = issue
                 .depends_on
                 .iter()

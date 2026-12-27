@@ -697,6 +697,36 @@ impl Worker {
                 message: "no hay ningún rol (*.toml)".to_owned(),
             });
         }
+        // RH-22 (H22): un rol planner activo debe declarar `[planning].target_roles` no vacío
+        // con al menos un rol destino cargado; falla cerrado si falta o está vacío.
+        if let Some(planning) = &config.planning
+            && let Some(planner) = roles.get(&planning.role)
+        {
+            if planner.planning.target_roles.is_empty() {
+                return Err(WorkerError::Roles {
+                    path: config.roles_dir.display().to_string(),
+                    message: format!(
+                        "el rol planner {:?} exige [planning].target_roles no vacío (RH-22)",
+                        planning.role
+                    ),
+                });
+            }
+            let has_loaded_target = planner
+                .planning
+                .target_roles
+                .iter()
+                .any(|name| name != &planning.role && roles.contains_key(name.as_str()));
+            if !has_loaded_target {
+                return Err(WorkerError::Roles {
+                    path: config.roles_dir.display().to_string(),
+                    message: format!(
+                        "el rol planner {:?} declara [planning].target_roles = {:?}, pero ninguno \
+                         de esos roles está cargado",
+                        planning.role, planner.planning.target_roles
+                    ),
+                });
+            }
+        }
         check_publish_credentials(
             &config.roles_dir,
             &roles,
@@ -1239,11 +1269,21 @@ impl Worker {
             .is_some_and(|planning| planning.role == role)
     }
 
-    /// Roles a los que un plan puede asignar issues: los cargados, sin el planner.
+    /// Roles destino a los que un plan puede asignar issues: `[planning].target_roles` del rol
+    /// planner intersecado con los roles cargados (sin el propio planner; RH-22). Si falta o
+    /// está vacío, devuelve vacío y la validación falla cerrado.
     fn plannable_roles(&self) -> Vec<String> {
-        self.roles
-            .keys()
-            .filter(|name| !self.is_planner(name))
+        let Some(planning) = &self.config.planning else {
+            return Vec::new();
+        };
+        let Some(planner) = self.roles.get(&planning.role) else {
+            return Vec::new();
+        };
+        planner
+            .planning
+            .target_roles
+            .iter()
+            .filter(|name| !self.is_planner(name) && self.roles.contains_key(name.as_str()))
             .cloned()
             .collect()
     }
@@ -4020,6 +4060,7 @@ impl Worker {
                     .planning
                     .as_ref()
                     .map_or(0, |p| p.limits.max_issues);
+                let allowed_roles = self.plannable_roles();
                 self.scheduler
                     .record_planning(
                         lease.run_id,
@@ -4028,6 +4069,7 @@ impl Worker {
                             passed: verdict.passed,
                             verdict: verdict.to_json(),
                             plan: plan.as_ref(),
+                            allowed_roles: &allowed_roles,
                             max_issues,
                         },
                     )

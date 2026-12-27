@@ -192,7 +192,9 @@ pub fn key_result_regressed(
 /// Lo que el plan puede proponer en esta planificación.
 #[derive(Debug, Clone)]
 pub struct PlanRules<'a> {
-    /// Roles a los que se puede asignar un issue (los cargados, sin el planner).
+    /// Roles destino a los que el planner puede asignar issues (`[planning].target_roles`
+    /// intersecado con los roles cargados, sin el planner; RH-22). Si está vacío, el plan
+    /// falla cerrado.
     pub roles: &'a [String],
     pub planner_role: &'a str,
     /// Issues nuevos como máximo (`max_issues` menos los activos del objetivo).
@@ -329,6 +331,12 @@ fn parse_risk(hint: &str) -> Option<RiskClass> {
 /// Valida la salida del planner. Devuelve todos los errores encontrados (hasta 20), en
 /// español y con la ruta del campo: van a L2 del reintento.
 pub fn parse_plan(text: &str, rules: &PlanRules<'_>) -> Result<ValidPlan, Vec<String>> {
+    if rules.roles.is_empty() {
+        return Err(vec![
+            "roles: el rol planner no tiene roles destino configurados (`target_roles` vacío)"
+                .to_owned(),
+        ]);
+    }
     // El driver corta en un límite de carácter, hasta 3 bytes antes del tope: un texto que
     // llega a esa franja se cortó.
     if text.len() > MAX_PLAN_TEXT_BYTES - 4 {
@@ -699,6 +707,31 @@ mod tests {
         assert_eq!(
             issue.issue_body(),
             "Contexto\n\nCriterios de aceptación:\n- p99 < 200 ms"
+        );
+    }
+
+    #[test]
+    fn empty_target_roles_fails_closed() {
+        let text = r#"{"issues": [
+            {"title": "Tarea", "body": "b", "acceptance": ["pasa"], "role": "dev"}
+        ]}"#;
+        let err = parse_plan(text, &rules(&[], 10)).unwrap_err();
+        assert!(
+            err[0].contains("target_roles"),
+            "debe fallar cerrado indicando target_roles vacío: {err:?}"
+        );
+    }
+
+    #[test]
+    fn role_outside_target_roles_is_rejected() {
+        let allowed = vec!["dev".to_owned()];
+        let text = r#"{"issues": [
+            {"title": "Tarea SRE", "body": "b", "acceptance": ["pasa"], "role": "sre"}
+        ]}"#;
+        let err = parse_plan(text, &rules(&allowed, 10)).unwrap_err();
+        assert!(
+            err[0].contains("\"sre\" no es un rol válido"),
+            "debe rechazar un rol fuera de target_roles: {err:?}"
         );
     }
 }
