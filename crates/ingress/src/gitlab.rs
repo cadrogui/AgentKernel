@@ -110,19 +110,28 @@ pub(crate) fn normalize_with_repo(
     validate_headers(event_header, delivery)?;
     let parse = Parser { event_header, body };
     let common: Common = parse.json()?;
-    let object_kind = common.object_kind.clone();
+    let object_kind = common
+        .object_kind
+        .clone()
+        .or_else(|| common.event_name.clone())
+        .ok_or_else(|| GitlabError::InvalidObjectKind(String::new()))?;
     validate_object_kind(&object_kind)?;
     let repo = canonical_repo.map(str::to_owned).or_else(|| {
         common
             .project
             .as_ref()
-            .map(|p| p.path_with_namespace.clone())
+            .and_then(|p| p.path_with_namespace.clone())
     });
-    let actor = common.user.as_ref().map(|u| u.username.clone());
+    let actor = common
+        .user
+        .as_ref()
+        .and_then(|u| u.username.clone())
+        .or_else(|| common.user_username.clone());
     let actor_is_self = common
         .user
         .as_ref()
-        .is_some_and(|u| identity.is_user(u.id, u.username.as_deref()));
+        .is_some_and(|u| identity.is_user(u.id, u.username.as_deref()))
+        || identity.is_user(common.user_id, common.user_username.as_deref());
 
     let n = match object_kind.as_str() {
         "merge_request" => merge_request(parse.json()?, actor_is_self),
@@ -138,7 +147,7 @@ pub(crate) fn normalize_with_repo(
     let mut payload = n.payload;
     if let Value::Object(map) = &mut payload {
         // Mismo campo que GitHub (`sender`): quién hizo la acción.
-        let sender = n.sender.or(actor.flatten());
+        let sender = n.sender.or(actor);
         if let Some(sender) = sender {
             // Las revisiones y los comentarios llevan `author` como en GitHub: quien actuó.
             let authored = ["pr_review.", "pr_comment.", "issue_comment."]
@@ -149,8 +158,13 @@ pub(crate) fn normalize_with_repo(
             }
             map.insert("sender".into(), Value::String(sender));
         }
-        if let Some(project) = &common.project {
-            map.insert("project_id".into(), json!(project.id));
+        if let Some(project_id) = common
+            .project
+            .as_ref()
+            .and_then(|p| p.id)
+            .or(common.project_id)
+        {
+            map.insert("project_id".into(), json!(project_id));
         }
     }
     Ok(CanonicalEvent {
@@ -230,9 +244,13 @@ struct TargetProject {
 
 #[derive(Deserialize)]
 struct Common {
-    object_kind: String,
+    object_kind: Option<String>,
+    event_name: Option<String>,
     project: Option<Project>,
+    project_id: Option<u64>,
     user: Option<User>,
+    user_id: Option<u64>,
+    user_username: Option<String>,
     object_attributes: Option<ActionOnly>,
 }
 
@@ -243,8 +261,8 @@ struct ActionOnly {
 
 #[derive(Deserialize)]
 struct Project {
-    id: u64,
-    path_with_namespace: String,
+    id: Option<u64>,
+    path_with_namespace: Option<String>,
     web_url: Option<String>,
 }
 
@@ -673,7 +691,7 @@ fn pipeline(e: PipelineEvent, common: &Common) -> Normalized {
     let action = if finished { "completed" } else { "requested" };
     // Un pipeline de MR desde un fork corre en el proyecto origen pero trae el MR del destino:
     // solo se conserva si el proyecto destino coincide con el del webhook.
-    let project_id = common.project.as_ref().map(|p| p.id);
+    let project_id = common.project.as_ref().and_then(|p| p.id);
     let pull_requests: Vec<u64> = e
         .merge_request
         .iter()

@@ -91,6 +91,62 @@ pub fn split_role_key(scoped: &str) -> Option<(&str, &str)> {
     (!role.is_empty() && !key.is_empty()).then_some((role, key))
 }
 
+/// Nombre canónico de forja para claves de nodo `repo` (`github` o `gitlab`, RH-27).
+pub const fn forge_name(source: EventSource) -> Option<&'static str> {
+    match source {
+        EventSource::Github => Some("github"),
+        EventSource::Gitlab => Some("gitlab"),
+        EventSource::Alertmanager
+        | EventSource::Grafana
+        | EventSource::Hook
+        | EventSource::Slack
+        | EventSource::Teams
+        | EventSource::Internal => None,
+    }
+}
+
+/// Clave canónica `<forja>:<repo>` para un nodo `repo` de una forja verificada (RH-27).
+/// Rechaza `repo` vacío, con `:` o fuera de [`valid_key`].
+pub fn scoped_repo_key(source: EventSource, repo: &str) -> Option<String> {
+    let forge = forge_name(source)?;
+    if !valid_key(repo) || repo.contains(':') {
+        return None;
+    }
+    let scoped = format!("{forge}:{repo}");
+    valid_key(&scoped).then_some(scoped)
+}
+
+/// Separa una clave de nodo `repo` en `(forja, repo)` (RH-27).
+///
+/// - `"github:org/app"` → `Some((EventSource::Github, "org/app"))`
+/// - `"gitlab:org/app"` → `Some((EventSource::Gitlab, "org/app"))`
+/// - `"org/app"` (sin prefijo, compatibilidad hacia atrás con hechos/filas previas a RH-27)
+///   → `Some((EventSource::Github, "org/app"))`
+/// - Prefijo desconocido o `repo` vacío / con `:` → `None`.
+pub fn split_repo_key(key: &str) -> Option<(EventSource, &str)> {
+    if !valid_key(key) {
+        return None;
+    }
+    match key.split_once(':') {
+        Some(("github", repo)) if !repo.is_empty() && !repo.contains(':') => {
+            Some((EventSource::Github, repo))
+        }
+        Some(("gitlab", repo)) if !repo.is_empty() && !repo.contains(':') => {
+            Some((EventSource::Gitlab, repo))
+        }
+        Some(_) => None,
+        None => Some((EventSource::Github, key)),
+    }
+}
+
+/// Normaliza una clave de nodo `repo` a su forma canónica `<forja>:<repo>` (RH-27).
+/// Las claves sin prefijo de forja (`"org/app"`) se normalizan a `"github:org/app"` por
+/// compatibilidad hacia atrás con hechos afirmados y filas previas a RH-27.
+pub fn canonical_repo_key(key: &str) -> Option<String> {
+    let (source, repo) = split_repo_key(key)?;
+    scoped_repo_key(source, repo)
+}
+
 /// Tope de identidad para un evento de `kind`.
 pub fn identity_cap(kind: &str) -> i64 {
     if kind == facts::ASSERTED_KIND {
@@ -268,23 +324,14 @@ fn alert(event: &CanonicalEvent, kind: &str) -> Projection {
 }
 
 /// Repo de un evento de una forja con ingress verificado (firma de GitHub, token de GitLab;
-/// ADR-0071: mismo contrato normalizado). Un mismo nombre en las dos forjas es el mismo nodo.
-fn forge_repo(event: &CanonicalEvent) -> Result<&str, &'static str> {
-    match event.source {
-        EventSource::Github | EventSource::Gitlab => {}
-        EventSource::Alertmanager
-        | EventSource::Grafana
-        | EventSource::Hook
-        | EventSource::Slack
-        | EventSource::Teams
-        | EventSource::Internal => return Err("untrusted_source"),
+/// RH-27): incluye la forja en la clave (`github:<repo>` o `gitlab:<repo>`) para que dos repos
+/// con el mismo nombre en forjas distintas nunca compartan nodo ni aristas.
+fn forge_repo(event: &CanonicalEvent) -> Result<String, &'static str> {
+    if forge_name(event.source).is_none() {
+        return Err("untrusted_source");
     }
     let repo = event.subject.repo.as_deref().ok_or("missing_fields")?;
-    if valid_key(repo) {
-        Ok(repo)
-    } else {
-        Err("invalid_key")
-    }
+    scoped_repo_key(event.source, repo).ok_or("invalid_key")
 }
 
 fn repo_activity(event: &CanonicalEvent, kind: &str) -> Projection {
@@ -296,7 +343,7 @@ fn repo_activity(event: &CanonicalEvent, kind: &str) -> Projection {
         return Projection::Skip("not_merged");
     }
     Projection::Write {
-        nodes: vec![identity(NodeKind::Repo, repo)],
+        nodes: vec![identity(NodeKind::Repo, &repo)],
         edges: Vec::new(),
         prunes: Vec::new(),
     }
@@ -313,7 +360,7 @@ fn deployment_status(event: &CanonicalEvent) -> Projection {
     if !valid_key(env) {
         return Projection::Skip("invalid_key");
     }
-    let r = identity(NodeKind::Repo, repo);
+    let r = identity(NodeKind::Repo, &repo);
     let e = identity(NodeKind::Env, env);
     Projection::Write {
         edges: vec![edge(&r.node, Rel::DeploysTo, &e.node)],
@@ -343,6 +390,9 @@ fn asserted(event: &CanonicalEvent) -> Projection {
             }
         }
         Fact::BuiltFrom { service, repo } => {
+            let Some(repo) = canonical_repo_key(&repo) else {
+                return Projection::Skip("invalid_key");
+            };
             let s = identity(NodeKind::Service, &service);
             let r = identity(NodeKind::Repo, &repo);
             Projection::Write {
@@ -367,13 +417,21 @@ fn asserted(event: &CanonicalEvent) -> Projection {
             let Some(scoped_key) = scoped_role_key(role, &key) else {
                 return Projection::Skip("invalid_key");
             };
+            let target_key = if about.kind == facts::AboutKind::Repo {
+                let Some(repo) = canonical_repo_key(&about.key) else {
+                    return Projection::Skip("invalid_key");
+                };
+                repo
+            } else {
+                about.key
+            };
             let mut attrs = Map::new();
             attrs.insert("key".into(), json!(key));
             attrs.insert("title".into(), json!(title));
             attrs.insert("role".into(), json!(role));
             attrs.insert("run_id".into(), run_id);
             let d = node(NodeKind::Decision, &scoped_key, attrs);
-            let target = identity(about.kind.into(), &about.key);
+            let target = identity(about.kind.into(), &target_key);
             Projection::Write {
                 edges: vec![edge(&d.node, Rel::About, &target.node)],
                 nodes: vec![target, d],
@@ -437,9 +495,10 @@ mod tests {
         }
     }
 
-    /// E12-S1 (ADR-0071): GitLab entra por el mismo contrato que GitHub y proyecta igual.
+    /// E12-S1 + RH-27: GitLab entra por el mismo contrato que GitHub, pero cada forja escribe
+    /// su propio nodo `repo` (`github:<repo>` vs `gitlab:<repo>`) para no mezclarse por nombre.
     #[test]
-    fn gitlab_events_project_like_github() {
+    fn gitlab_and_github_project_under_distinct_forge_repo_keys() {
         for (kind, payload) in [
             ("push", json!({"ref": "refs/heads/main"})),
             ("pr.closed", json!({"merged": true})),
@@ -447,8 +506,45 @@ mod tests {
         ] {
             let gitlab = project(&event(EventSource::Gitlab, kind, payload.clone()));
             let github = project(&event(EventSource::Github, kind, payload.clone()));
-            assert!(matches!(gitlab, Projection::Write { .. }), "{kind}");
-            assert_eq!(gitlab, github, "{kind}");
+            let Projection::Write {
+                nodes: gl_nodes,
+                edges: gl_edges,
+                ..
+            } = &gitlab
+            else {
+                panic!("se esperaba Write para gitlab {kind}: {gitlab:?}");
+            };
+            let Projection::Write {
+                nodes: gh_nodes,
+                edges: gh_edges,
+                ..
+            } = &github
+            else {
+                panic!("se esperaba Write para github {kind}: {github:?}");
+            };
+            assert!(
+                gl_nodes
+                    .iter()
+                    .any(|n| n.node == NodeRef::new(NodeKind::Repo, "gitlab:acme/api")),
+                "{kind}: {gl_nodes:?}"
+            );
+            assert!(
+                gh_nodes
+                    .iter()
+                    .any(|n| n.node == NodeRef::new(NodeKind::Repo, "github:acme/api")),
+                "{kind}: {gh_nodes:?}"
+            );
+            assert_ne!(gitlab, github, "{kind} no debe colisionar entre forjas");
+            if kind.starts_with("deployment_status.") {
+                assert_eq!(
+                    gl_edges[0].from,
+                    NodeRef::new(NodeKind::Repo, "gitlab:acme/api")
+                );
+                assert_eq!(
+                    gh_edges[0].from,
+                    NodeRef::new(NodeKind::Repo, "github:acme/api")
+                );
+            }
             assert_eq!(
                 project(&event(EventSource::Hook, kind, payload)),
                 Projection::Skip("untrusted_source"),
@@ -463,6 +559,43 @@ mod tests {
             )),
             Projection::Skip("not_merged")
         );
+    }
+
+    #[test]
+    fn repo_keys_scope_by_forge_and_keep_github_compat() {
+        assert_eq!(
+            scoped_repo_key(EventSource::Github, "org/app").as_deref(),
+            Some("github:org/app")
+        );
+        assert_eq!(
+            scoped_repo_key(EventSource::Gitlab, "org/sub/app").as_deref(),
+            Some("gitlab:org/sub/app")
+        );
+        assert_eq!(scoped_repo_key(EventSource::Hook, "org/app"), None);
+        assert_eq!(scoped_repo_key(EventSource::Github, "github:org/app"), None);
+        assert_eq!(
+            split_repo_key("github:org/app"),
+            Some((EventSource::Github, "org/app"))
+        );
+        assert_eq!(
+            split_repo_key("gitlab:org/sub/app"),
+            Some((EventSource::Gitlab, "org/sub/app"))
+        );
+        assert_eq!(
+            split_repo_key("org/app"),
+            Some((EventSource::Github, "org/app"))
+        );
+        assert_eq!(split_repo_key("bitbucket:org/app"), None);
+        assert_eq!(split_repo_key("gitlab:"), None);
+        assert_eq!(
+            canonical_repo_key("org/app").as_deref(),
+            Some("github:org/app")
+        );
+        assert_eq!(
+            canonical_repo_key("gitlab:org/app").as_deref(),
+            Some("gitlab:org/app")
+        );
+        assert_eq!(canonical_repo_key("otro:org/app"), None);
     }
 
     #[test]

@@ -102,6 +102,8 @@ enum KindPattern {
     Exact(String),
     /// `prefijo.*`
     Prefix(String),
+    /// `*` (solo `action = "ignore"` con `source` explícita, RH-27)
+    Any,
 }
 
 impl KindPattern {
@@ -109,14 +111,17 @@ impl KindPattern {
         if text.is_empty() {
             return Err("kind vacío".into());
         }
+        if text == "*" {
+            return Ok(Self::Any);
+        }
         match text.strip_suffix(".*") {
             Some(prefix) if !prefix.is_empty() && !prefix.contains('*') => {
                 Ok(Self::Prefix(format!("{prefix}.")))
             }
             Some(_) => Err(format!("kind inválido {text:?}")),
-            None if text.contains('*') => {
-                Err(format!("kind inválido {text:?}: '*' solo como '.*' final"))
-            }
+            None if text.contains('*') => Err(format!(
+                "kind inválido {text:?}: '*' solo como '.*' final o '*'"
+            )),
             None => Ok(Self::Exact(text.to_owned())),
         }
     }
@@ -125,6 +130,7 @@ impl KindPattern {
         match self {
             Self::Exact(exact) => kind == exact,
             Self::Prefix(prefix) => kind.starts_with(prefix.as_str()),
+            Self::Any => true,
         }
     }
 }
@@ -394,6 +400,7 @@ impl Router {
         let raw: RawTable = toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
         let mut names = BTreeSet::new();
         let mut rules = Vec::with_capacity(raw.rules.len());
+        let mut unconditional_wildcards: Vec<(EventSource, String)> = Vec::new();
         for rule in raw.rules {
             let name = rule.name.clone();
             if name.trim().is_empty() {
@@ -405,10 +412,38 @@ impl Router {
                     message: "nombre repetido".into(),
                 });
             }
-            rules.push(compile_rule(rule).map_err(|message| ConfigError::Rule {
-                rule: name,
+            let compiled = compile_rule(rule).map_err(|message| ConfigError::Rule {
+                rule: name.clone(),
                 message,
-            })?);
+            })?;
+            if let Some((wild_source, wild_name)) =
+                unconditional_wildcards.iter().find(|(wild_source, _)| {
+                    compiled.source.is_none() || compiled.source == Some(*wild_source)
+                })
+            {
+                let message = if compiled.source.is_some() {
+                    format!(
+                        "regla inalcanzable: sombreada por {wild_name:?} (kind = \"*\" sin when para source = {:?})",
+                        source_name(*wild_source)
+                    )
+                } else {
+                    format!(
+                        "regla sin source sombreada para {:?} por {wild_name:?} (kind = \"*\" sin when)",
+                        source_name(*wild_source)
+                    )
+                };
+                return Err(ConfigError::Rule {
+                    rule: name,
+                    message,
+                });
+            }
+            if compiled.kind == KindPattern::Any
+                && compiled.when.is_empty()
+                && let Some(source) = compiled.source
+            {
+                unconditional_wildcards.push((source, compiled.name.clone()));
+            }
+            rules.push(compiled);
         }
         let mut windows = BTreeMap::new();
         for w in raw.windows {
@@ -601,6 +636,14 @@ fn non_empty(text: String) -> Option<String> {
 
 fn compile_rule(raw: RawRule) -> Result<Rule, String> {
     let kind = KindPattern::parse(&raw.kind)?;
+    if kind == KindPattern::Any {
+        if raw.action != RawAction::Ignore || raw.source.is_none() {
+            return Err("kind \"*\" solo aplica a action = \"ignore\" con source explícita".into());
+        }
+        if matches!(raw.source, Some(EventSource::Internal | EventSource::Hook)) {
+            return Err("kind \"*\" no aplica a source = \"internal\" ni \"hook\"".into());
+        }
+    }
     let when = raw
         .when
         .iter()

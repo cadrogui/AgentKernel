@@ -1,7 +1,7 @@
 //! Paquete de incidente (E12-S2, ADR-0070): uno por issue, lo arma el worker en el primer wake
 //! y se reusa en los siguientes. Además, las lecturas del log que necesita el enriquecedor.
 
-use ak_domain::{EventId, IssueId, TenantId};
+use ak_domain::{EventId, EventSource, IssueId, TenantId};
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row};
 
@@ -68,22 +68,29 @@ pub async fn insert(
     Ok(done.rows_affected() == 1)
 }
 
-/// Pushes de una forja (GitHub o GitLab, mismo contrato: ADR-0071) al repo con
-/// `after < occurred_at <= before`, del más nuevo al más viejo.
+/// Pushes de una forja específica (`github` o `gitlab`, RH-27) al repo con
+/// `after < occurred_at <= before`, del más nuevo al más viejo. Otra fuente devuelve vacío.
 pub async fn pushes_for_repo(
     conn: &mut PgConnection,
     tenant: TenantId,
+    source: EventSource,
     repo: &str,
     after: DateTime<Utc>,
     before: DateTime<Utc>,
     limit: i64,
 ) -> Result<Vec<StoredEvent>, StoreError> {
+    let forge = match source {
+        EventSource::Github => "github",
+        EventSource::Gitlab => "gitlab",
+        _ => return Ok(Vec::new()),
+    };
     let rows = sqlx::query(&format!(
-        "{SELECT_EVENT} WHERE tenant_id = $1 AND kind = 'push' AND source IN ('github', 'gitlab')
-            AND subject->>'repo' = $2 AND occurred_at > $3 AND occurred_at <= $4
-         ORDER BY seq DESC LIMIT $5"
+        "{SELECT_EVENT} WHERE tenant_id = $1 AND kind = 'push' AND source = $2::event_source
+            AND subject->>'repo' = $3 AND occurred_at > $4 AND occurred_at <= $5
+         ORDER BY seq DESC LIMIT $6"
     ))
     .bind(tenant.as_uuid())
+    .bind(forge)
     .bind(repo)
     .bind(after)
     .bind(before)

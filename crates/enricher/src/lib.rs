@@ -465,7 +465,12 @@ async fn local_part(
     let mut last_healthy = None;
     let mut deploys = Vec::new();
     let mut related = Vec::new();
-    let mut repos: Vec<String> = info.repo.iter().cloned().collect();
+    let mut repos: Vec<String> = info
+        .repo
+        .as_deref()
+        .and_then(ak_worldmodel::canonical_repo_key)
+        .into_iter()
+        .collect();
     let retention = now - chrono::Duration::days(RELATED_RETENTION_DAYS);
     if let Some(service) = info.service.as_deref() {
         last_healthy = world::last_healthy_deploy(&mut conn, tenant, service)
@@ -512,8 +517,10 @@ async fn local_part(
         for edge in world::edges_of(&mut conn, tenant, &node, &[Rel::Of, Rel::Affects], 50).await? {
             match (edge.rel, edge.from.kind, edge.to.kind) {
                 (Rel::BuiltFrom, NodeKind::Service, NodeKind::Repo) => {
-                    if !repos.contains(&edge.to.key) {
-                        repos.push(edge.to.key.clone());
+                    if let Some(repo_key) = ak_worldmodel::canonical_repo_key(&edge.to.key)
+                        && !repos.contains(&repo_key)
+                    {
+                        repos.push(repo_key);
                     }
                 }
                 (Rel::AppliesTo, NodeKind::Procedure, _) => {
@@ -536,12 +543,16 @@ async fn local_part(
         .map(|d| d.at)
         .unwrap_or(info.since - chrono::Duration::seconds(COMMITS_FALLBACK_SECS));
     let mut commits = Vec::new();
-    for repo in &repos {
+    for repo_key in &repos {
+        let Some((source, repo)) = ak_worldmodel::split_repo_key(repo_key) else {
+            continue;
+        };
         let limit = i64::try_from(MAX_COMMITS).unwrap_or(10);
         for push in
-            incidents::pushes_for_repo(&mut conn, tenant, repo, commits_since, now, limit).await?
+            incidents::pushes_for_repo(&mut conn, tenant, source, repo, commits_since, now, limit)
+                .await?
         {
-            commits.push(commit_line(repo, &push, redact));
+            commits.push(commit_line(repo_key, &push, redact));
         }
     }
     commits.sort_by(|a, b| b.at.cmp(&a.at).then(a.event_id.cmp(&b.event_id)));

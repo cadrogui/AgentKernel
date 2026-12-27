@@ -99,10 +99,11 @@ impl L0Provider for RoleIdentity {
                      - Para registrar un hecho que comprobaste, agregá al texto final una línea por \
                      hecho (hasta 5): `AK-WORLD-ASSERT: <json>`, con uno de \
                      `{\"fact\":\"depends_on\",\"service\":\"a\",\"on\":\"b\"}`, \
-                     `{\"fact\":\"built_from\",\"service\":\"a\",\"repo\":\"org/r\"}`, \
+                     `{\"fact\":\"built_from\",\"service\":\"a\",\"repo\":\"<github|gitlab>:org/r\"}`, \
                      `{\"fact\":\"runs_in\",\"service\":\"a\",\"env\":\"prod\"}`, \
                      `{\"fact\":\"decision\",\"key\":\"k\",\"title\":\"<hasta 120 caracteres>\",\
-                     \"about\":{\"kind\":\"service|repo|env\",\"key\":\"a\"}}` o \
+                     \"about\":{\"kind\":\"service|repo|env\",\"key\":\"a\"}}` \
+                     (con `kind: \"repo\"`, `key` lleva prefijo `<github|gitlab>:org/r`) o \
                      `{\"fact\":\"procedure\",\"key\":\"k\",\"service\":\"a\"}`. Las claves son \
                      palabras ASCII sin espacios. Lo que no cumple el schema se rechaza.",
                 )
