@@ -942,6 +942,7 @@ async fn committed_root_home_tree_matches_repo_save_and_diff_worktree_tree() {
         slo: None,
         credentials: None,
         deploys: None,
+        canary_locks: None,
     };
     let exec = ak_verifiers::SandboxExec::new(
         std::sync::Arc::new(ak_drivers::HostLauncher),
@@ -1052,6 +1053,7 @@ async fn case_and_decomposed_unicode_names_produce_same_tree_in_diff_and_repo_sa
         slo: None,
         credentials: None,
         deploys: None,
+        canary_locks: None,
     };
     let exec = ak_verifiers::SandboxExec::new(
         std::sync::Arc::new(ak_drivers::HostLauncher),

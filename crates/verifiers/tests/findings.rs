@@ -40,6 +40,7 @@ fn deps() -> SuiteDeps {
         slo: None,
         credentials: None,
         deploys: None,
+        canary_locks: None,
     }
 }
 

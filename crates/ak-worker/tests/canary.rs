@@ -541,3 +541,230 @@ async fn canary_cut_by_platform_halt_still_rolls_back(pool: PgPool) {
     );
     assert_credentials_closed(&pool).await;
 }
+
+/// RH-26 (1): de punta a punta en el worker, si `rollout undo` termina con otro
+/// `pod-template-hash`, falla cerrado como `rollback_failed` y emite `deploy.rollback_failed`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn rollback_hash_mismatch_fails_closed_end_to_end(pool: PgPool) {
+    let cluster = Cluster::new(3);
+    cluster.set("hash.3", "good3hash");
+    cluster.set("undo_wrong_hash", "bad99hash");
+    let (s, _prom) = canary_setup(&pool, &cluster, vec![0.001, 0.4]).await;
+    let id = new_issue(&pool, "Deploy con rollback desfasado", None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    let mut report = None;
+    for _ in 0..5 {
+        if let Some(run) = w.tick().await.unwrap().runs.pop() {
+            report = Some(run);
+            break;
+        }
+    }
+    let report = report.expect("una corrida");
+    let verdict = report.verdict.clone().unwrap();
+    assert!(!verdict.passed);
+    assert_eq!(
+        verdict.checks[0].reason,
+        Some(ak_verifiers::FailReason::RollbackFailed),
+        "{verdict:?}"
+    );
+    assert_eq!(verdict.checks[0].evidence["outcome"], "rollback_failed");
+    assert_eq!(
+        verdict.checks[0].evidence["rollback"]["hash_matched"],
+        false
+    );
+    assert_eq!(issue(&pool, id).await.state, IssueState::Queued);
+    let failed = events_of(&pool, "deploy.rollback_failed").await;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["pinned_hash"], "good3hash");
+    let lock_state: String =
+        sqlx::query_scalar("SELECT state FROM canary_deployments WHERE run_id = $1")
+            .bind(report.run_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(lock_state, "rollback_failed");
+    assert_credentials_closed(&pool).await;
+}
+
+/// RH-26 (3): un worker muere en medio de la ventana canary (sin reportar éxito ni rollback);
+/// al vencer el lease, otro worker reclama el canary, ejecuta el rollback idempotente verificando
+/// el `pod-template-hash` previo, emite `deploy.rolled_back`, cierra el veredicto y libera el
+/// candado.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn dead_worker_mid_canary_window_is_rolled_back_on_recovery(pool: PgPool) {
+    let cluster = Cluster::new(3);
+    cluster.set("hash.3", "stable3hash");
+    let (mut s, _prom) = canary_setup_with_window(&pool, &cluster, vec![0.001], 30).await;
+    s.config.lease_ttl = std::time::Duration::from_secs(2);
+    s.config.lease_grace = std::time::Duration::from_secs(1);
+    let id = new_issue(&pool, "Worker muerto en ventana canary", None, 3).await;
+
+    let mut cfg1 = s.config.clone();
+    cfg1.worker_id = "worker-muerto".to_owned();
+    let mut w1 = worker(&pool, cfg1).await;
+    let dead_task = tokio::spawn(async move { w1.tick().await });
+
+    // Espera a que el canary haya tomado el candado en Postgres y esté dentro de la ventana.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let run_id = loop {
+        if let Some(rid) = sqlx::query_scalar::<_, uuid::Uuid>(
+            "SELECT run_id FROM canary_deployments WHERE state = 'active'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+            && cluster.calls().contains("rollout status")
+        {
+            break rid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "el canary no llegó a la ventana; calls: {}",
+            cluster.calls()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
+
+    // Simula la muerte abrupta del worker en medio de la ventana.
+    dead_task.abort();
+    let _ = dead_task.await;
+
+    // El deploy quedó en revisión 4, el issue en `verifying` y el candado en `active`.
+    assert_eq!(issue(&pool, id).await.state, IssueState::Verifying);
+    assert!(
+        !cluster.calls().contains("rollout undo"),
+        "el worker muerto no ejecutó rollback: {}",
+        cluster.calls()
+    );
+
+    // Expiramos el lease del worker muerto para simular el paso del TTL + gracia.
+    sqlx::query(
+        "UPDATE verification_leases SET lease_until = now() - interval '30 seconds' WHERE run_id = $1",
+    )
+    .bind(run_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Arranca un segundo worker vivo y barre: recupera el canary, revierte al hash fijado y
+    // cierra la verificación.
+    let mut cfg2 = s.config.clone();
+    cfg2.worker_id = "worker-recuperador".to_owned();
+    // Evitamos que el tick vuelva a despachar el issue recién reencolado en la misma vuelta
+    // (ya se corrió 1 vez hoy con `worker-muerto`).
+    cfg2.max_runs_per_day = 1;
+    let mut w2 = worker(&pool, cfg2).await;
+    w2.tick().await.unwrap();
+
+    let calls = cluster.calls();
+    assert!(
+        calls.contains("rollout undo deployment/api -n prod --to-revision=3"),
+        "el worker recuperador debe revertir a la revisión fijada: {calls}"
+    );
+    let lock_state: String =
+        sqlx::query_scalar("SELECT state FROM canary_deployments WHERE run_id = $1")
+            .bind(run_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(lock_state, "rolled_back");
+    assert_eq!(issue(&pool, id).await.state, IssueState::Queued);
+
+    let rolled = events_of(&pool, "deploy.rolled_back").await;
+    assert_eq!(rolled.len(), 1, "{rolled:?}");
+    assert_eq!(rolled[0]["pinned_revision"], 3);
+    assert_eq!(rolled[0]["pinned_hash"], "stable3hash");
+
+    let stored: serde_json::Value =
+        sqlx::query_scalar("SELECT verdict FROM verifications WHERE run_id = $1")
+            .bind(run_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored["checks"][0]["reason"], "verification_lost");
+    assert_eq!(stored["checks"][0]["evidence"]["rolled_back"], true);
+    assert_eq!(
+        stored["checks"][0]["evidence"]["rollback"]["hash_matched"],
+        true
+    );
+    assert_eq!(
+        stored["checks"][0]["evidence"]["rollback"]["observed_pod_template_hash"],
+        "stable3hash"
+    );
+    // Ninguna credencial vigente tras la recuperación.
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM credentials_issued WHERE revoked_at IS NULL"
+        )
+        .await,
+        0
+    );
+}
+
+/// RH-26 B4: tras `rollback_failed`, un segundo wake (u otro issue en cola) sobre el mismo
+/// deployment NO fija el hash roto como `pinned_hash` ni apila un segundo canary encima.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn second_wake_after_rollback_failed_does_not_poison_pinned_hash_or_stack_canary(
+    pool: PgPool,
+) {
+    let cluster = Cluster::new(3);
+    cluster.set("hash.3", "good3hash");
+    cluster.set("hash.4", "broken4hash");
+    cluster.set("undo_fail", "1");
+    let (s, _prom) = canary_setup(&pool, &cluster, vec![0.001, 0.4, 0.001]).await;
+    let id = new_issue(&pool, "Deploy con rollback fallido", None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    // Primer wake: despliega rev 4 (`broken4hash`), falla SLO, falla `rollout undo` ->
+    // `rollback_failed` y el issue vuelve a `queued`.
+    let mut first_report = None;
+    for _ in 0..5 {
+        if let Some(run) = w.tick().await.unwrap().runs.pop() {
+            first_report = Some(run);
+            break;
+        }
+    }
+    let first = first_report.expect("primera corrida");
+    assert_eq!(
+        first.verdict.as_ref().unwrap().checks[0].reason,
+        Some(ak_verifiers::FailReason::RollbackFailed)
+    );
+    assert_eq!(issue(&pool, id).await.state, IssueState::Queued);
+
+    // Segundo wake con el clúster todavía en el hash roto (`broken4hash`): `pin_base` debe
+    // rechazar fijar `broken4hash` como base sana y no debe abrir otra fila en
+    // `canary_deployments`.
+    let mut second_report = None;
+    for _ in 0..5 {
+        if let Some(run) = w.tick().await.unwrap().runs.pop() {
+            second_report = Some(run);
+            break;
+        }
+    }
+    let second = second_report.expect("segunda corrida");
+    let verdict = second.verdict.clone().unwrap();
+    assert!(!verdict.passed, "{verdict:?}");
+    assert_eq!(
+        verdict.checks[0].reason,
+        Some(ak_verifiers::FailReason::CanaryUnavailable),
+        "{verdict:?}"
+    );
+    assert_eq!(
+        verdict.checks[0].evidence["cause"]["cause"], "base_unpinned",
+        "{verdict:?}"
+    );
+    assert!(
+        verdict.checks[0].evidence["cause"]["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("rollback_failed"),
+        "{verdict:?}"
+    );
+    // Solo debe existir la fila original de `canary_deployments` (no se apiló un segundo canary).
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM canary_deployments").await,
+        1
+    );
+}
