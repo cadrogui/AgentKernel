@@ -26,7 +26,7 @@ pub const NOT_ALLOWED: &str =
     "No estás autorizado para ese comando de AgentKernel. No se hizo nada.";
 pub const NO_PERSONAL_KEY: &str = "Ese comando es una acción humana y va con tu key personal, pero \
      el adaptador no la tiene (key_env en approvers.toml). No se hizo nada: usá akctl.";
-pub const NO_OPERATE: &str = "Tu key personal no tiene el scope operate. No se hizo nada.";
+pub const NO_OPERATE: &str = "Tu key personal no tiene el scope control. No se hizo nada.";
 pub const NOT_FOUND: &str = "No existe ese rol o issue en AgentKernel. No se hizo nada.";
 pub const UNAVAILABLE: &str = "AgentKernel no tiene la conexión de operador humano \
      (AK_OPERATOR_DATABASE_URL). No se hizo nada.";

@@ -239,3 +239,81 @@ async fn incident_package_redacts_static_credentials_from_env_and_dir(pool: PgPo
         "L2 no debe filtrar AK_CREDENTIALS_DIR: {l2}"
     );
 }
+
+/// RH-20 r2 (B2): si `AK_CREDENTIALS_DIR` tiene un archivo ilegible (no UTF-8 o mayor al tope),
+/// `incident_redactor` falla cerrado: la corrida sigue sin paquete y NO persiste un paquete sin
+/// redactar en `incident_packages`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn incident_package_fails_closed_when_credentials_dir_unreadable(pool: PgPool) {
+    const SECRET_IN_ALERT: &str = "secreto-que-no-debe-guardarse-sin-redactar-42";
+
+    let mut s = setup("success", None);
+    let cred_dir = tempfile::tempdir().unwrap();
+    // Archivo con bytes no UTF-8: debe hacer fallar cerrado a `incident_redactor`.
+    std::fs::write(cred_dir.path().join("broken-cred"), [0xff, 0xfe, 0x00]).unwrap();
+    s.config.credentials_dir = Some(cred_dir.path().to_path_buf());
+    std::fs::write(
+        s.roles.path().join("sre.toml"),
+        "name = \"sre\"\n\
+         tools = [\"Bash\", \"Read\"]\n\
+         [context]\n\
+         incident = true\n\
+         [[profiles]]\n\
+         name = \"sre-subscription\"\n\
+         harness = \"claude_code_cli\"\n\
+         provider = \"subscription\"\n\
+         model = \"claude-sonnet-5-5\"\n\
+         max_turns = 30\n",
+    )
+    .unwrap();
+
+    let app = app_pool(&pool).await;
+    emit(
+        &app,
+        EventSource::Alertmanager,
+        "alert.firing",
+        Subject {
+            service: Some("api".to_owned()),
+            env: Some("prod".to_owned()),
+            fingerprint: Some("f-fail-closed".to_owned()),
+            ..Subject::default()
+        },
+        json!({
+            "status": "firing",
+            "alertname": "FailClosedCheck",
+            "severity": "critical",
+            "labels": {"alertname": "FailClosedCheck", "job": "api"},
+            "annotations": {
+                "summary": format!("falló con {SECRET_IN_ALERT}"),
+            },
+            "starts_at": chrono::Utc::now().to_rfc3339(),
+        }),
+    )
+    .await;
+
+    let mut w = worker(&pool, s.config.clone()).await;
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+
+    let stored_count: i64 = sqlx::query_scalar("SELECT count(*) FROM incident_packages")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_count, 0,
+        "no debe persistirse un paquete sin redactar si falla la lectura de AK_CREDENTIALS_DIR"
+    );
+
+    let run_id: Uuid = sqlx::query_scalar("SELECT id FROM runs LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let l2 = std::fs::read_to_string(
+        ak_worker::RunPaths::new(s.workspaces.path(), ak_domain::RunId::from_uuid(run_id))
+            .spool
+            .join("l2.txt"),
+    )
+    .unwrap();
+    assert!(!l2.contains("dato:incidente"), "{l2}");
+    assert!(!l2.contains(SECRET_IN_ALERT), "{l2}");
+}

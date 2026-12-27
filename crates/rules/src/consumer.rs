@@ -353,8 +353,8 @@ async fn attach(
         if stored.received_at < next_allowed {
             let remaining_ms = (next_allowed - stored.received_at).num_milliseconds();
             let remaining_secs = u32::try_from((remaining_ms + 999) / 1000)
-                .unwrap_or(mention_min_interval_secs)
-                .clamp(1, mention_min_interval_secs);
+                .unwrap_or(i32::MAX as u32)
+                .clamp(1, i32::MAX as u32);
             if remaining_secs > window_secs {
                 window_secs = remaining_secs;
                 mention_throttled = true;

@@ -14,7 +14,7 @@
 //! - presupuestos y reset del breaker (`budget`, `budget set`, `breaker reset`) van a la base con
 //!   el rol de operador (`AK_OPERATOR_DATABASE_URL`, ADR-0022): son poder humano;
 //! - `policy check` es local y sin red: lee `policies/` y decide con el PDP (E6-S2, ADR-0038).
-//! - la pausa manual (`pause`, `resume`, E7-S4, ADR-0060) va por la API con una key `operate`: el
+//! - la pausa manual (`pause`, `resume`, E7-S4, ADR-0060) va por la API con una key `control`: el
 //!   humano es el dueño de la key.
 
 mod operator;
@@ -175,7 +175,7 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
   budget set --scope <tenant|objective:<uuid>|role:<rol>|procedure:<n>> --period <day|month>
              --limit <tokens ponderados> --actor <humano> [--cost-limit <µUSD>] [--soft <%>] [--hard <%>]
   breaker reset (--issue <id> | --role <rol>) --actor <humano>
-  pause (--role <rol> | --issue <id>)      pausa manual (operate): nadie toma sus jobs
+  pause (--role <rol> | --issue <id>)      pausa manual (control): nadie toma sus jobs
   resume (--role <rol> | --issue <id>)     levanta la pausa manual (no la del breaker ni la cuota)
   halt --reason <motivo> [--direct --actor <humano>]
                                            parada de emergencia de la plataforma (operate)
@@ -185,7 +185,7 @@ pub const USAGE: &str = "uso: akctl <subcomando> [--json]
                [--approval-id <id>] [--policies <dir>] [--cwd <dir>]
                                            PDP local, sin red (AK_ROLE, AK_ENV, AK_POLICIES_DIR);
                                            sale 0 allow, 4 deny, 8 approval_required
-  key create --owner <humano> --scopes <read,operate,approve> [--label <texto>]
+  key create --owner <humano> --scopes <read,operate,control,approve> [--label <texto>]
   key revoke <prefijo> --by <humano>
   hooks add --name <n> --url <https://...> --kinds <issue.*,run.finished,...> --by <humano>
   hooks disable <nombre> --by <humano>

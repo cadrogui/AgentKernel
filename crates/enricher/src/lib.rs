@@ -282,9 +282,11 @@ pub struct IssueRef<'a> {
     pub fingerprint: Option<&'a str>,
 }
 
-/// Limpia, redacta y después recorta un texto de terceros (L-710).
+/// Redacta, limpia y después recorta un texto de terceros (L-710, RH-20). `redact` va antes de
+/// `scrub::scrub` para que un secreto estático compuesto (`password=...`, URL con userinfo) se
+/// tape entero antes de que el heurístico mute partes.
 fn clean(text: &str, redact: &(dyn Fn(&str) -> String + Sync), max: usize) -> String {
-    let text = redact(&scrub::scrub(text));
+    let text = scrub::scrub(&redact(text));
     let one_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if one_line.chars().count() > max {
         let mut cut: String = one_line.chars().take(max.saturating_sub(1)).collect();
@@ -295,6 +297,13 @@ fn clean(text: &str, redact: &(dyn Fn(&str) -> String + Sync), max: usize) -> St
     }
 }
 
+/// Redacta y limpia una clave o atributo corto ya acotado (p. ej. `valid_key`) antes de guardarlo
+/// en el paquete o mostrarlo en L2 (RH-20).
+fn clean_key(text: &str, redact: &(dyn Fn(&str) -> String + Sync)) -> String {
+    let text = scrub::scrub(&redact(text));
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn attr(node: &Node, name: &str) -> Option<String> {
     node.attrs
         .get(name)
@@ -302,11 +311,13 @@ fn attr(node: &Node, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn deploy_line(node: &Node) -> DeployLine {
+fn deploy_line(node: &Node, redact: &(dyn Fn(&str) -> String + Sync)) -> DeployLine {
     DeployLine {
-        key: node.node.key.clone(),
-        outcome: attr(node, "outcome").unwrap_or_else(|| "?".into()),
-        env: attr(node, "env"),
+        key: clean_key(&node.node.key, redact),
+        outcome: attr(node, "outcome")
+            .map(|o| clean_key(&o, redact))
+            .unwrap_or_else(|| "?".into()),
+        env: attr(node, "env").map(|e| clean_key(&e, redact)),
         revision: node.attrs.get("deployed_revision").and_then(Value::as_u64),
         at: node.provenance.occurred_at,
         event_id: node.provenance.event_id,
@@ -385,9 +396,9 @@ pub async fn build(
             source: info.source.to_owned(),
             name: info.name.as_deref().map(|n| clean(n, redact, 120)),
             severity: info.severity.as_deref().map(|s| clean(s, redact, 20)),
-            fingerprint: info.fingerprint.clone(),
-            service: info.service.clone(),
-            env: info.env.clone(),
+            fingerprint: info.fingerprint.as_deref().map(|f| clean_key(f, redact)),
+            service: info.service.as_deref().map(|s| clean_key(s, redact)),
+            env: info.env.as_deref().map(|e| clean_key(e, redact)),
             since: info.since,
             labels,
             summary: info
@@ -459,7 +470,7 @@ async fn local_part(
     if let Some(service) = info.service.as_deref() {
         last_healthy = world::last_healthy_deploy(&mut conn, tenant, service)
             .await?
-            .map(|d| deploy_line(&d));
+            .map(|d| deploy_line(&d, redact));
         deploys = world::of_service(
             &mut conn,
             tenant,
@@ -470,7 +481,7 @@ async fn local_part(
         )
         .await?
         .iter()
-        .map(deploy_line)
+        .map(|d| deploy_line(d, redact))
         .collect();
         let own = info
             .fingerprint
@@ -489,10 +500,10 @@ async fn local_part(
         .filter(|i| Some(&i.node.key) != own.as_ref() && i.provenance.occurred_at >= retention)
         .take(usize::try_from(MAX_RELATED).unwrap_or(0))
         .map(|i| RelatedIncident {
-            key: i.node.key.clone(),
-            alertname: attr(&i, "alertname"),
-            severity: attr(&i, "severity"),
-            state: attr(&i, "state"),
+            key: clean_key(&i.node.key, redact),
+            alertname: attr(&i, "alertname").map(|v| clean(&v, redact, 120)),
+            severity: attr(&i, "severity").map(|v| clean(&v, redact, 20)),
+            state: attr(&i, "state").map(|v| clean_key(&v, redact)),
             at: i.provenance.occurred_at,
             event_id: i.provenance.event_id,
         })
@@ -511,7 +522,7 @@ async fn local_part(
                         None => format!("procedimiento {}", edge.from.key),
                     };
                     runbooks.push(RunbookRef {
-                        target,
+                        target: clean(&target, redact, MAX_TEXT_CHARS),
                         from: format!("ev:{}", edge.provenance.event_id),
                     });
                 }
@@ -573,7 +584,7 @@ fn commit_line(
         .filter(|id| id.len() >= 7 && id.chars().all(|c| c.is_ascii_hexdigit()))
         .map(|id| id.chars().take(12).collect());
     CommitLine {
-        repo: repo.to_owned(),
+        repo: clean_key(repo, redact),
         head: head_id,
         message: head
             .and_then(|h| h.get("message"))
@@ -675,14 +686,14 @@ async fn logs_part(
     };
     // `valid_key` no admite comillas ni barras invertidas: el valor no rompe el selector.
     let query = config.loki_query.replace("{service}", service);
-    part.query = Some(query.clone());
+    part.query = Some(clean(&query, redact, alert::MAX_EXPR_CHARS));
     match loki.query_range(&query, start, end).await {
         Ok(lines) => {
             part.status = SourceStatus::Ok;
             part.lines = u32::try_from(lines.len()).unwrap_or(u32::MAX);
             let normalized = lines
                 .iter()
-                .map(|l| logs::normalize(&redact(&scrub::scrub(l))));
+                .map(|l| logs::normalize(&scrub::scrub(&redact(l))));
             let (groups, dropped) = logs::dedupe(normalized);
             part.groups = groups;
             part.dropped = dropped;
@@ -1056,5 +1067,22 @@ mod tests {
             EnrichConfig::new(None, None, Some("{job=\"x\"}".into()), ms(100), ms(200)).is_err()
         );
         assert!(EnrichConfig::new(None, None, None, ms(100), ms(200)).is_ok());
+    }
+
+    #[test]
+    fn redact_runs_before_scrub_for_composite_static_secrets() {
+        const DSN: &str = "postgres://admin:supersecret@db.internal:5432/prod";
+        const KV: &str = "password=s3cr3t-static-value";
+        let redact = |text: &str| text.replace(DSN, "[REDACTED]").replace(KV, "[REDACTED]");
+        assert_eq!(
+            clean(&format!("conn {DSN} failed"), &redact, 200),
+            "conn [REDACTED] failed",
+            "si scrub corriera antes, mutaría la URL e impediría redactar el host/db completo"
+        );
+        assert_eq!(
+            clean(&format!("cfg {KV} ok"), &redact, 200),
+            "cfg [REDACTED] ok",
+            "si scrub corriera antes, mutaría password=*** e impediría redactar el secreto estático entero"
+        );
     }
 }

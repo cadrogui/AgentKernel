@@ -293,8 +293,10 @@ pub async fn first_pending_attached_at(
 }
 
 /// Último instante efectivo de despacho (`received_at + window_secs`) de un comentario humano
-/// con mención ya asociado al issue en o antes de `at_or_before` (RH-20). Sirve para imponer
-/// un intervalo mínimo por issue sin empujar indefinidamente una ráfaga en curso.
+/// con mención ya asociado al issue en o antes de `GREATEST(at_or_before, now())`, incluyendo
+/// siempre las menciones inmediatas (`window_secs = 0`) ya confirmadas (RH-20). Sirve para imponer
+/// un intervalo mínimo por issue sin empujar indefinidamente una ráfaga en curso ni permitir
+/// bypass en ráfagas concurrentes o fuera de orden.
 pub async fn last_mention_effective_at(
     conn: &mut PgConnection,
     issue_id: IssueId,
@@ -310,7 +312,9 @@ pub async fn last_mention_effective_at(
            AND ie.human_mention
            AND e.kind = 'comment.human'
            AND e.id <> $2
-           AND (e.received_at + make_interval(secs => ie.window_secs::float8)) <= $3",
+           AND (ie.window_secs = 0
+                OR (e.received_at + make_interval(secs => ie.window_secs::float8))
+                    <= GREATEST($3, now()))",
     )
     .bind(issue_id.as_uuid())
     .bind(exclude_event.as_uuid())

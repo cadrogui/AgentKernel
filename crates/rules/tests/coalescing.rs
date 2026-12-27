@@ -541,3 +541,131 @@ async fn mention_comments_enforce_minimum_interval_per_issue(pool: PgPool) {
         "pasado el intervalo mínimo vuelve a despertar inmediato: {c2}"
     );
 }
+
+/// RH-20 r2 (B1): una mención concurrente o fuera de orden con `received_at` anterior o igual a
+/// una mención ya confirmada no saltea el throttle ni borra a `NULL` el `not_before` de un job
+/// diferido ya en cola.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn out_of_order_mention_is_throttled_and_preserves_not_before(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let router = consumer().with_mention_min_interval_secs(60);
+    let (scheduler, _clock) = scheduler(&app).await;
+    let worker = WorkerId::new("w");
+
+    let issue_id = {
+        let mut conn = app.acquire().await.unwrap();
+        issues::create_unless_fingerprint_active(
+            &mut conn,
+            &issues::NewIssue {
+                tenant_id: ak_domain::TenantId::INTERNAL,
+                objective_id: None,
+                title: "Issue ráfaga concurrente".into(),
+                body: String::new(),
+                priority: 10,
+                risk_class: ak_domain::RiskClass::R1,
+                fingerprint: Some("mention:out-of-order".into()),
+                role: "dev".into(),
+                correlation_id: ak_domain::CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+                created_from_event: None,
+                max_attempts: 3,
+                max_pending_reentries: 3,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+    };
+    let make_mention = |n: usize| {
+        event(
+            ak_domain::EventSource::Slack,
+            "comment.human",
+            ak_domain::Subject::default(),
+            serde_json::json!({
+                "issue_id": issue_id,
+                "role": "dev",
+                "text": format!("<@UBOT> concurrent {n}"),
+                "mention": true,
+                "by": "slack-bot",
+                "via": {"channel": "slack", "user_id": "U1"},
+            }),
+        )
+    };
+
+    // 0. Mención m3 entra primero al log (su `received_at` queda ANTERIOR al de m1), pero el
+    //    router la procesará después de m1 y m2 (simula ráfaga concurrente o entrega fuera de orden).
+    let m3 = make_mention(3);
+    {
+        let mut conn = app.acquire().await.unwrap();
+        events::append(&mut conn, &m3).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // 1. Primera mención en enrutarse (m1): se confirma y toma el lease inmediato.
+    let m1 = make_mention(1);
+    let out1 = route(&app, &router, &m1).await;
+    assert!(out1.get("mention_throttled").is_none(), "{out1}");
+    scheduler.schedule_actionable().await.unwrap();
+    let _lease = scheduler
+        .checkout(&worker)
+        .await
+        .unwrap()
+        .expect("m1 despierta ya");
+
+    let (m3_received_at, m1_received_at): (
+        chrono::DateTime<chrono::Utc>,
+        chrono::DateTime<chrono::Utc>,
+    ) = sqlx::query_as(
+        "SELECT (SELECT received_at FROM events WHERE id = $1),
+                    (SELECT received_at FROM events WHERE id = $2)",
+    )
+    .bind(m3.id.as_uuid())
+    .bind(m1.id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        m3_received_at < m1_received_at,
+        "precondición: m3 ({m3_received_at}) debe tener received_at anterior a m1 ({m1_received_at})"
+    );
+
+    // 2. Segunda mención normal dentro del intervalo: crea el job diferido en cola con not_before.
+    let m2 = make_mention(2);
+    let out2 = route(&app, &router, &m2).await;
+    assert_eq!(out2["mention_throttled"], true, "{out2}");
+    let jobs2 = scheduler.schedule_actionable().await.unwrap();
+    assert_eq!(jobs2.len(), 1);
+    let deferred_job_id = jobs2[0];
+    let not_before_before: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT not_before FROM jobs WHERE id = $1")
+            .bind(deferred_job_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let not_before_before = not_before_before.expect("el job diferido tiene not_before");
+
+    // 3. Ahora el router procesa m3 (con `received_at < m1.received_at`): debe throttlearse y no
+    //    borrar ni achicar `not_before`.
+    assert_eq!(catch_up_work(&app, &router).await, 1);
+    let out3: serde_json::Value = sqlx::query_scalar(
+        "SELECT outcome FROM event_consumptions WHERE consumer = 'router' AND event_id = $1",
+    )
+    .bind(m3.id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(out3["mention_throttled"], true, "{out3}");
+    assert_eq!(out3["attached"], "coalesced", "{out3}");
+
+    let not_before_after: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT not_before FROM jobs WHERE id = $1")
+            .bind(deferred_job_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let not_before_after = not_before_after.expect("m3 no debe borrar not_before a NULL");
+    assert!(
+        not_before_after >= not_before_before - chrono::Duration::seconds(1),
+        "m3 no debe achicar la ventana: before={not_before_before}, after={not_before_after}"
+    );
+}

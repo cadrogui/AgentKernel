@@ -21,6 +21,7 @@ const TOKEN_PREFIXES: &[&str] = &[
     "xoxa-",
     "xoxs-",
     "xoxe-",
+    "xoxe.",
     "xapp-",
     "sk-",
     "AKIA",
@@ -94,15 +95,68 @@ fn scrub_url_userinfo(text: &str) -> String {
     out
 }
 
+/// Reemplaza cualquier `ak_<16 hex>_<64 hex>` embebido dentro de una palabra (p. ej.
+/// `foo.ak_<16hex>_<64hex>.bar`) cuando no coincidió como palabra entera.
+fn scrub_embedded_ak_keys(word: &str) -> Option<String> {
+    const AK_KEY_LEN: usize = 3 + 16 + 1 + 64;
+    if word.len() < AK_KEY_LEN || !word.contains("ak_") {
+        return None;
+    }
+    let bytes = word.as_bytes();
+    let mut out = String::with_capacity(word.len());
+    let mut copied = 0;
+    let mut i = 0;
+    let mut replaced = false;
+    while i + AK_KEY_LEN <= bytes.len() {
+        let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let right_ok =
+            i + AK_KEY_LEN == bytes.len() || !bytes[i + AK_KEY_LEN].is_ascii_alphanumeric();
+        if left_ok && right_ok && is_ak_api_key(&word[i..i + AK_KEY_LEN]) {
+            out.push_str(&word[copied..i]);
+            out.push_str(MASK);
+            i += AK_KEY_LEN;
+            copied = i;
+            replaced = true;
+        } else {
+            i += 1;
+        }
+    }
+    if !replaced {
+        return None;
+    }
+    out.push_str(&word[copied..]);
+    Some(out)
+}
+
 fn scrub_tokens(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut word = String::new();
     let flush = |word: &mut String, out: &mut String| {
-        let secret = is_ak_api_key(word)
+        if word.is_empty() {
+            return;
+        }
+        let trimmed_start = word
+            .find(|c: char| !matches!(c, '.' | '-'))
+            .unwrap_or(word.len());
+        let trimmed_end = word
+            .rfind(|c: char| !matches!(c, '.' | '-'))
+            .map_or(trimmed_start, |i| i + 1);
+        let lead = &word[..trimmed_start];
+        let core = &word[trimmed_start..trimmed_end];
+        let trail = &word[trimmed_end..];
+        let secret = is_ak_api_key(core)
             || TOKEN_PREFIXES
                 .iter()
-                .any(|p| word.starts_with(p) && word.len() >= p.len() + 12);
-        out.push_str(if secret { MASK } else { word });
+                .any(|p| core.starts_with(p) && core.len() >= p.len() + 12);
+        if secret {
+            out.push_str(lead);
+            out.push_str(MASK);
+            out.push_str(trail);
+        } else if let Some(scrubbed) = scrub_embedded_ak_keys(word) {
+            out.push_str(&scrubbed);
+        } else {
+            out.push_str(word);
+        }
         word.clear();
     };
     for c in text.chars() {
@@ -208,6 +262,16 @@ mod tests {
                 "ak ak_0123456789abcdef_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef end",
                 "ak *** end",
             ),
+            (
+                "ak_0123456789abcdef_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.",
+                "***.",
+            ),
+            (
+                "pref.ak_0123456789abcdef_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.suf",
+                "pref.***.suf",
+            ),
+            ("slack xoxe.xoxb-1-abcdef0123456789 ok", "slack *** ok"),
+            ("slack xoxe.xoxp-1-abcdef0123456789.", "slack ***."),
         ];
         for (input, want) in cases {
             assert_eq!(scrub(input), want, "{input}");

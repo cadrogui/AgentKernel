@@ -5506,30 +5506,82 @@ impl Worker {
 
     /// Redactor para el paquete de incidente (RH-20, H32): combina el entorno del agente con las
     /// credenciales estáticas configuradas (`AK_CRED_*` y, si está configurado, los archivos de
-    /// `AK_CREDENTIALS_DIR`).
-    fn incident_redactor(&self) -> SandboxEnv {
+    /// `AK_CREDENTIALS_DIR`). Falla cerrado ante cualquier error de lectura, UTF-8 inválido o
+    /// archivo por encima del tope (`MAX_CREDENTIAL_FILE_BYTES`) para no persistir un paquete
+    /// sin redactar.
+    fn incident_redactor(&self) -> Result<SandboxEnv, WorkerError> {
+        use std::io::Read as _;
+        const MAX_CREDENTIAL_FILE_BYTES: u64 = 64 * 1024;
+
         let mut redactor = self.config.agent_env.clone();
         for (name, value) in self.config.static_credentials.iter() {
             redactor.set(format!("static:{name}"), value);
         }
-        if let Some(dir) = &self.config.credentials_dir
-            && let Ok(entries) = std::fs::read_dir(dir)
-        {
-            for entry in entries.flatten() {
+        if let Some(dir) = &self.config.credentials_dir {
+            let entries = std::fs::read_dir(dir).map_err(|e| {
+                WorkerError::Broker(format!(
+                    "no se pudo leer AK_CREDENTIALS_DIR {}: {e}",
+                    dir.display()
+                ))
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    WorkerError::Broker(format!(
+                        "error al iterar AK_CREDENTIALS_DIR {}: {e}",
+                        dir.display()
+                    ))
+                })?;
                 let path = entry.path();
-                if !path.is_file() {
+                let meta = std::fs::metadata(&path).map_err(|e| {
+                    WorkerError::Broker(format!(
+                        "no se pudo leer metadatos de credencial {}: {e}",
+                        path.display()
+                    ))
+                })?;
+                if !meta.is_file() {
                     continue;
                 }
-                if let Ok(text) = std::fs::read_to_string(&path) {
-                    let value = text.trim_end_matches(['\n', '\r']);
-                    if !value.is_empty() {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        redactor.set(format!("static_dir:{name}"), value);
-                    }
+                if meta.len() > MAX_CREDENTIAL_FILE_BYTES {
+                    return Err(WorkerError::Broker(format!(
+                        "archivo de credencial {} excede el tope de {MAX_CREDENTIAL_FILE_BYTES} bytes",
+                        path.display()
+                    )));
+                }
+                let file = std::fs::File::open(&path).map_err(|e| {
+                    WorkerError::Broker(format!(
+                        "no se pudo abrir credencial {}: {e}",
+                        path.display()
+                    ))
+                })?;
+                let mut buf = Vec::new();
+                file.take(MAX_CREDENTIAL_FILE_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| {
+                        WorkerError::Broker(format!(
+                            "no se pudo leer credencial {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                if buf.len() as u64 > MAX_CREDENTIAL_FILE_BYTES {
+                    return Err(WorkerError::Broker(format!(
+                        "archivo de credencial {} excede el tope de {MAX_CREDENTIAL_FILE_BYTES} bytes",
+                        path.display()
+                    )));
+                }
+                let text = String::from_utf8(buf).map_err(|e| {
+                    WorkerError::Broker(format!(
+                        "archivo de credencial {} no es UTF-8 válido: {e}",
+                        path.display()
+                    ))
+                })?;
+                let value = text.trim_end_matches(['\n', '\r']);
+                if !value.is_empty() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    redactor.set(format!("static_dir:{name}"), value);
                 }
             }
         }
-        redactor
+        Ok(redactor)
     }
 
     /// Texto del paquete de incidente del issue: el guardado, o uno nuevo que se guarda. Un error
@@ -5549,7 +5601,7 @@ impl Worker {
             }
             drop(conn);
             let now = self.scheduler.current_time().await?;
-            let redactor = self.incident_redactor();
+            let redactor = self.incident_redactor()?;
             let redact = move |text: &str| redactor.redact(text);
             let issue_ref = ak_enricher::IssueRef {
                 id: issue.id,
