@@ -3565,6 +3565,13 @@ mod legacy_veto_tests {
             "echo x > workflows",
             "echo x > hooks",
             "cat < README.md",
+            // Adicionales de T-22c-2b-3b-3b (paridad fast/slow en argv):
+            "cat config.json",
+            "cat a/../config.json",
+            "ls a/../shadow",
+            "ls shadow",
+            "cat .",
+            "cat Dockerfile",
         ];
 
         let cfg = crate::RiskConfig::parse(include_str!("../../../policies/risk.toml")).unwrap();

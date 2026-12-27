@@ -1701,6 +1701,7 @@ fn is_ssh_exempt_o_value(val: &str) -> bool {
         || key.eq_ignore_ascii_case("certificatefile")
         || key.eq_ignore_ascii_case("userknownhostsfile")
         || key.eq_ignore_ascii_case("globalknownhostsfile")
+        || key.eq_ignore_ascii_case("controlpath")
 }
 
 fn is_git_exempt_c_value(val: &str) -> bool {
@@ -1717,9 +1718,16 @@ fn is_git_exempt_c_value(val: &str) -> bool {
 /// `2` = forma separada), siempre antes de `--`.
 fn argv_exempt_option_skip(program: &str, args: &[&str], idx: usize) -> usize {
     let arg = args[idx];
-    let global_skip = match_long_exempt_opt(arg, GLOBAL_FILTER_EXEMPT_OPTS);
-    if global_skip > 0 {
-        return global_skip;
+    let zip_exclude_at = program == "zip"
+        && ((arg == "--exclude" && args.get(idx + 1).is_some_and(|v| v.starts_with('@')))
+            || arg
+                .strip_prefix("--exclude=")
+                .is_some_and(|v| v.starts_with('@')));
+    if !zip_exclude_at {
+        let global_skip = match_long_exempt_opt(arg, GLOBAL_FILTER_EXEMPT_OPTS);
+        if global_skip > 0 {
+            return global_skip;
+        }
     }
     if arg.starts_with("-g") && !arg.starts_with("--") && arg.len() > 2 {
         return 1;
@@ -1727,8 +1735,18 @@ fn argv_exempt_option_skip(program: &str, args: &[&str], idx: usize) -> usize {
     match program {
         "zip" => {
             if arg == "-x" {
-                2
-            } else if arg.starts_with("-x") && arg.len() > 2 {
+                let mut count = 1usize;
+                while let Some(&next) = args.get(idx + count) {
+                    if next.starts_with('-') || next.starts_with('@') {
+                        break;
+                    }
+                    count += 1;
+                }
+                count
+            } else if let Some(val) = arg.strip_prefix("-x")
+                && !val.is_empty()
+                && !val.starts_with('@')
+            {
                 1
             } else {
                 0
@@ -1758,24 +1776,37 @@ fn argv_exempt_option_skip(program: &str, args: &[&str], idx: usize) -> usize {
             } else {
                 SSH_VALUED_SHORTS
             };
-            let sg = short_group_exempt_skip(arg, valued, &['i', 'F']);
+            let exempt_shorts: &[char] = if program == "ssh" {
+                &['i', 'F', 'S']
+            } else {
+                &['i', 'F']
+            };
+            let sg = short_group_exempt_skip(arg, valued, exempt_shorts);
             if sg > 0 {
                 return sg;
             }
-            if arg == "-o" {
+            if short_group_takes_next(arg, valued, &[]) == Some('o') {
                 if args.get(idx + 1).is_some_and(|v| is_ssh_exempt_o_value(v)) {
-                    2
-                } else {
-                    0
+                    return 2;
                 }
-            } else if let Some(val) = arg.strip_prefix("-o")
-                && !val.is_empty()
-                && is_ssh_exempt_o_value(val)
-            {
-                1
-            } else {
-                0
+                return 0;
             }
+            if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 {
+                let shorts = &arg[1..];
+                for (pos, ch) in shorts.char_indices() {
+                    if ch == 'o' {
+                        let val = &shorts[pos + 1..];
+                        if !val.is_empty() && is_ssh_exempt_o_value(val) {
+                            return 1;
+                        }
+                        break;
+                    }
+                    if valued.contains(&ch) {
+                        break;
+                    }
+                }
+            }
+            0
         }
         "kubectl" | "oc" => match_long_exempt_opt(
             arg,
@@ -1877,7 +1908,7 @@ fn eval_argv_arg(
         && allow_secret_dir
         && (dir_state.argv_secret_dir || cwd_hints.secret_dir);
     // Prefiltro O(len) sin asignaciones (T-22c-2b-3b-3a §6).
-    if !secret_dir_active {
+    if !secret_dir_active && !cwd_hints.argv_cwd_sensitive {
         let b0 = arg
             .as_bytes()
             .first()
@@ -1976,6 +2007,116 @@ fn check_file_input_opt(
         return Some((hit, 1));
     }
     None
+}
+
+fn is_known_grep_bool_long(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--ignore-case"
+            | "--no-ignore-case"
+            | "--invert-match"
+            | "--word-regexp"
+            | "--line-regexp"
+            | "--count"
+            | "--count-matches"
+            | "--files-with-matches"
+            | "--files-without-match"
+            | "--line-number"
+            | "--no-line-number"
+            | "--with-filename"
+            | "--no-filename"
+            | "--only-matching"
+            | "--quiet"
+            | "--silent"
+            | "--no-messages"
+            | "--fixed-strings"
+            | "--extended-regexp"
+            | "--basic-regexp"
+            | "--perl-regexp"
+            | "--recursive"
+            | "--dereference-recursive"
+            | "--text"
+            | "--null"
+            | "--null-data"
+            | "--byte-offset"
+            | "--initial-tab"
+            | "--unix-byte-offsets"
+            | "--mmap"
+            | "--line-buffered"
+            | "--hidden"
+            | "--no-hidden"
+            | "--no-ignore"
+            | "--no-ignore-dot"
+            | "--no-ignore-exclude"
+            | "--no-ignore-files"
+            | "--no-ignore-global"
+            | "--no-ignore-messages"
+            | "--no-ignore-parent"
+            | "--no-ignore-vcs"
+            | "--smart-case"
+            | "--case-sensitive"
+            | "--follow"
+            | "--no-follow"
+            | "--multiline"
+            | "--multiline-dotall"
+            | "--pcre2"
+            | "--no-pcre2"
+            | "--heading"
+            | "--no-heading"
+            | "--column"
+            | "--no-column"
+            | "--vimgrep"
+            | "--json"
+            | "--stats"
+            | "--trim"
+            | "--passthru"
+            | "--passthrough"
+            | "--search-zip"
+            | "--one-file-system"
+            | "--unrestricted"
+            | "--no-config"
+            | "--auto-hybrid-regex"
+            | "--crlf"
+            | "--no-crlf"
+            | "--block-buffered"
+            | "--include-zero"
+            | "--no-unicode"
+            | "--unicode"
+            | "--pretty"
+            | "--no-require-git"
+            | "--no-index"
+            | "--untracked"
+            | "--cached"
+            | "--recurse-submodules"
+            | "--no-recurse-submodules"
+            | "--all-match"
+            | "--and"
+            | "--or"
+            | "--not"
+            | "--break"
+            | "--show-function"
+            | "--function-context"
+            | "--full-name"
+            | "--name-only"
+            | "--no-color"
+            | "--textconv"
+            | "--no-textconv"
+            | "--exclude-standard"
+            | "--no-exclude-standard"
+            | "--open-files-in-pager"
+    )
+}
+
+fn is_git_exclude_pathspec(arg: &str) -> bool {
+    if arg.starts_with(":!") || arg.starts_with(":^") {
+        return true;
+    }
+    if let Some(rest) = arg.strip_prefix(":(")
+        && let Some((magic, _)) = rest.split_once(')')
+    {
+        return magic.split(',').any(|m| m == "exclude");
+    }
+    false
 }
 
 /// Buscadores de texto (`grep`/`egrep`/`fgrep`/`rg`/`ag`/`ack`/`ugrep` y `git grep`, P2.2 / Carbon §3.C.1).
@@ -2127,7 +2268,12 @@ fn argv_secret_floor_grep(program: &str, args: &[&str], ctx: &mut ClassifyCtx) -
                 continue;
             }
             if arg.starts_with("--") {
-                if !arg.contains('=') && !explicit_pat && pos_idx == 0 {
+                if !arg.contains('=')
+                    && !explicit_pat
+                    && pos_idx == 0
+                    && !is_known_grep_bool_long(arg)
+                    && args.get(i + 1).is_some_and(|next| !next.starts_with('-'))
+                {
                     unknown_long_no_eq = true;
                 }
                 i += 1;
@@ -2186,6 +2332,10 @@ fn argv_secret_floor_grep(program: &str, args: &[&str], ctx: &mut ClassifyCtx) -
             continue;
         }
         pos_idx += 1;
+        if program == "git" && is_git_exclude_pathspec(arg) {
+            i += 1;
+            continue;
+        }
         let scope = if unknown_long_no_eq {
             ArgvSecretScope::LevelA
         } else {
@@ -2201,6 +2351,20 @@ fn argv_secret_floor_grep(program: &str, args: &[&str], ctx: &mut ClassifyCtx) -
 
 /// Filtros `sed`/`gsed` (P2.2 / Carbon §3.C.2).
 fn argv_secret_floor_sed(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
+    const SED_VALUED_SHORTS: &[char] = &['e', 'f'];
+    const SED_BOOL_LONGS: &[&str] = &[
+        "--quiet",
+        "--silent",
+        "--regexp-extended",
+        "--posix",
+        "--separate",
+        "--unbuffered",
+        "--null-data",
+        "--follow-symlinks",
+        "--sandbox",
+        "--debug",
+        "--in-place",
+    ];
     let mut explicit_script = false;
     let mut unknown_long_no_eq = false;
     let mut after_dd = false;
@@ -2265,17 +2429,13 @@ fn argv_secret_floor_sed(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
                 }
                 continue;
             }
-            if let Some((flag, val)) = arg.split_once('=')
-                && matches!(flag, "--slurpfile" | "--rawfile" | "--argfile")
-            {
-                if let Some(hit) = eval_argv_arg(val, ArgvSecretScope::LevelB, true, false, ctx) {
-                    return Some(hit);
-                }
-                i += 1;
-                continue;
-            }
             if arg.starts_with("--") {
-                if !arg.contains('=') && !explicit_script && pos_idx == 0 {
+                if !arg.contains('=')
+                    && !explicit_script
+                    && pos_idx == 0
+                    && !SED_BOOL_LONGS.contains(&arg)
+                    && args.get(i + 1).is_some_and(|next| !next.starts_with('-'))
+                {
                     unknown_long_no_eq = true;
                 } else if arg.contains('=')
                     && let Some(hit) =
@@ -2287,6 +2447,39 @@ fn argv_secret_floor_sed(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
                 continue;
             }
             if arg.starts_with('-') && arg.len() > 1 {
+                if let Some(ch) = short_group_takes_next(arg, SED_VALUED_SHORTS, &[]) {
+                    explicit_script = true;
+                    if let Some(&v) = args.get(i + 1) {
+                        if let Some(err) = charge_arg(v, ctx) {
+                            return Some(err);
+                        }
+                        if ch == 'f'
+                            && let Some(hit) =
+                                eval_argv_arg(v, ArgvSecretScope::LevelB, true, false, ctx)
+                        {
+                            return Some(hit);
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                for (idx, ch) in arg[1..].char_indices() {
+                    if ch == 'e' {
+                        explicit_script = true;
+                        break;
+                    }
+                    if ch == 'f' {
+                        explicit_script = true;
+                        let val = &arg[1 + idx + 1..];
+                        if !val.is_empty()
+                            && let Some(hit) =
+                                eval_argv_arg(val, ArgvSecretScope::LevelB, true, false, ctx)
+                        {
+                            return Some(hit);
+                        }
+                        break;
+                    }
+                }
                 i += 1;
                 continue;
             }
@@ -2312,6 +2505,25 @@ fn argv_secret_floor_sed(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
 
 /// Filtros `awk`/`gawk`/`mawk`/`nawk`/`busybox-awk` (P2.2 / Carbon §3.C.2).
 fn argv_secret_floor_awk(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
+    const AWK_VALUED_SHORTS: &[char] = &['e', 'f', 'F', 'v', 'E'];
+    const AWK_BOOL_LONGS: &[&str] = &[
+        "--posix",
+        "--traditional",
+        "--lint",
+        "--lint-old",
+        "--non-decimal-data",
+        "--re-interval",
+        "--sandbox",
+        "--bignum",
+        "--characters-as-bytes",
+        "--use-lc-numeric",
+        "--gen-pot",
+        "--optimize",
+        "--no-optimize",
+        "--copyright",
+        "--version",
+        "--help",
+    ];
     let mut explicit_script = false;
     let mut unknown_long_no_eq = false;
     let mut after_dd = false;
@@ -2343,7 +2555,7 @@ fn argv_secret_floor_awk(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
                 i += 1;
                 continue;
             }
-            if matches!(arg, "-f" | "--file") {
+            if matches!(arg, "-f" | "--file" | "-E" | "--exec") {
                 explicit_script = true;
                 if let Some(&v) = args.get(i + 1) {
                     if let Some(err) = charge_arg(v, ctx) {
@@ -2358,7 +2570,11 @@ fn argv_secret_floor_awk(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
             }
             if let Some(v) = arg
                 .strip_prefix("--file=")
-                .or_else(|| (arg.starts_with("-f") && arg.len() > 2).then(|| &arg[2..]))
+                .or_else(|| arg.strip_prefix("--exec="))
+                .or_else(|| {
+                    ((arg.starts_with("-f") || arg.starts_with("-E")) && arg.len() > 2)
+                        .then(|| &arg[2..])
+                })
             {
                 explicit_script = true;
                 if let Some(hit) = eval_argv_arg(v, ArgvSecretScope::LevelB, true, false, ctx) {
@@ -2367,7 +2583,7 @@ fn argv_secret_floor_awk(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
                 i += 1;
                 continue;
             }
-            if matches!(arg, "-F" | "--field-separator" | "-v" | "--assign" | "-E") {
+            if matches!(arg, "-F" | "--field-separator" | "-v" | "--assign") {
                 if let Some(&v) = args.get(i + 1)
                     && let Some(err) = charge_arg(v, ctx)
                 {
@@ -2376,17 +2592,13 @@ fn argv_secret_floor_awk(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
                 i += 2;
                 continue;
             }
-            if let Some((flag, val)) = arg.split_once('=')
-                && matches!(flag, "--slurpfile" | "--rawfile" | "--argfile")
-            {
-                if let Some(hit) = eval_argv_arg(val, ArgvSecretScope::LevelB, true, false, ctx) {
-                    return Some(hit);
-                }
-                i += 1;
-                continue;
-            }
             if arg.starts_with("--") {
-                if !arg.contains('=') && !explicit_script && pos_idx == 0 {
+                if !arg.contains('=')
+                    && !explicit_script
+                    && pos_idx == 0
+                    && !AWK_BOOL_LONGS.contains(&arg)
+                    && args.get(i + 1).is_some_and(|next| !next.starts_with('-'))
+                {
                     unknown_long_no_eq = true;
                 } else if arg.contains('=')
                     && let Some(hit) =
@@ -2398,6 +2610,44 @@ fn argv_secret_floor_awk(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
                 continue;
             }
             if arg.starts_with('-') && arg.len() > 1 {
+                if let Some(ch) = short_group_takes_next(arg, AWK_VALUED_SHORTS, &[]) {
+                    if matches!(ch, 'e' | 'f' | 'E') {
+                        explicit_script = true;
+                    }
+                    if let Some(&v) = args.get(i + 1) {
+                        if let Some(err) = charge_arg(v, ctx) {
+                            return Some(err);
+                        }
+                        if matches!(ch, 'f' | 'E')
+                            && let Some(hit) =
+                                eval_argv_arg(v, ArgvSecretScope::LevelB, true, false, ctx)
+                        {
+                            return Some(hit);
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                for (idx, ch) in arg[1..].char_indices() {
+                    if ch == 'e' {
+                        explicit_script = true;
+                        break;
+                    }
+                    if matches!(ch, 'f' | 'E') {
+                        explicit_script = true;
+                        let val = &arg[1 + idx + 1..];
+                        if !val.is_empty()
+                            && let Some(hit) =
+                                eval_argv_arg(val, ArgvSecretScope::LevelB, true, false, ctx)
+                        {
+                            return Some(hit);
+                        }
+                        break;
+                    }
+                    if AWK_VALUED_SHORTS.contains(&ch) {
+                        break;
+                    }
+                }
                 i += 1;
                 continue;
             }
@@ -2423,6 +2673,32 @@ fn argv_secret_floor_awk(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
 
 /// Filtros `jq`/`yq` (P2.2 / Carbon §3.C.2).
 fn argv_secret_floor_jq_yq(is_yq: bool, args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
+    const JQ_VALUED_SHORTS: &[char] = &['f', 'L', 'o', 'p'];
+    const JQ_BOOL_LONGS: &[&str] = &[
+        "--raw-output",
+        "--raw-output0",
+        "--raw-input",
+        "--slurp",
+        "--null-input",
+        "--compact-output",
+        "--tab",
+        "--color-output",
+        "--monochrome-output",
+        "--ascii-output",
+        "--sort-keys",
+        "--join-output",
+        "--exit-status",
+        "--seq",
+        "--stream",
+        "--stream-errors",
+        "--unbuffered",
+        "--in-place",
+        "--prettyPrint",
+        "--no-doc",
+        "--no-colors",
+        "--colors",
+        "--unwrapScalar",
+    ];
     let mut explicit_script = false;
     let mut unknown_long_no_eq = false;
     let mut after_dd = false;
@@ -2515,7 +2791,12 @@ fn argv_secret_floor_jq_yq(is_yq: bool, args: &[&str], ctx: &mut ClassifyCtx) ->
                 continue;
             }
             if arg.starts_with("--") {
-                if !arg.contains('=') && !explicit_script && pos_idx == 0 {
+                if !arg.contains('=')
+                    && !explicit_script
+                    && pos_idx == 0
+                    && !JQ_BOOL_LONGS.contains(&arg)
+                    && args.get(i + 1).is_some_and(|next| !next.starts_with('-'))
+                {
                     unknown_long_no_eq = true;
                 } else if arg.contains('=')
                     && let Some(hit) =
@@ -2527,6 +2808,40 @@ fn argv_secret_floor_jq_yq(is_yq: bool, args: &[&str], ctx: &mut ClassifyCtx) ->
                 continue;
             }
             if arg.starts_with('-') && arg.len() > 1 {
+                if let Some(ch) = short_group_takes_next(arg, JQ_VALUED_SHORTS, &[]) {
+                    if ch == 'f' {
+                        explicit_script = true;
+                    }
+                    if let Some(&v) = args.get(i + 1) {
+                        if let Some(err) = charge_arg(v, ctx) {
+                            return Some(err);
+                        }
+                        if ch == 'f'
+                            && let Some(hit) =
+                                eval_argv_arg(v, ArgvSecretScope::LevelB, true, false, ctx)
+                        {
+                            return Some(hit);
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                for (idx, ch) in arg[1..].char_indices() {
+                    if ch == 'f' {
+                        explicit_script = true;
+                        let val = &arg[1 + idx + 1..];
+                        if !val.is_empty()
+                            && let Some(hit) =
+                                eval_argv_arg(val, ArgvSecretScope::LevelB, true, false, ctx)
+                        {
+                            return Some(hit);
+                        }
+                        break;
+                    }
+                    if JQ_VALUED_SHORTS.contains(&ch) {
+                        break;
+                    }
+                }
                 i += 1;
                 continue;
             }
@@ -2650,7 +2965,8 @@ fn argv_secret_floor_shell(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
     None
 }
 
-/// `curl`: solo evalúa `-T`/`--upload-file`/`-K`/`--config`, opciones con `@`/`<`, `FILE_INPUT_OPTS`
+/// `curl`: solo evalúa `-T`/`--upload-file`/`-K`/`--config`, `-b`/`--cookie` (archivo sin `=`),
+/// `-H`/`--header` con `@`, `--json` y `-d`/`-F`/grupos cortos con `@`/`<`, `FILE_INPUT_OPTS`
 /// y URLs `file://`; nunca URLs posicionales (P2 / Carbon §3.A).
 fn argv_secret_floor_curl(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
     let mut i = 0;
@@ -2685,13 +3001,122 @@ fn argv_secret_floor_curl(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
                 i += step;
                 continue;
             }
-            if (arg.starts_with("-T") || arg.starts_with("-K")) && arg.len() > 2 {
-                if let Some(hit) =
-                    eval_argv_arg(&arg[2..], ArgvSecretScope::LevelB, true, false, ctx)
+            if arg == "--json" {
+                if let Some(&v) = args.get(i + 1) {
+                    if let Some(err) = charge_arg(v, ctx) {
+                        return Some(err);
+                    }
+                    if (v.contains('@') || v.contains('<'))
+                        && let Some(hit) =
+                            eval_argv_arg(v, ArgvSecretScope::LevelB, false, false, ctx)
+                    {
+                        return Some(hit);
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(v) = arg.strip_prefix("--json=") {
+                if (v.contains('@') || v.contains('<'))
+                    && let Some(hit) = eval_argv_arg(v, ArgvSecretScope::LevelB, false, false, ctx)
                 {
                     return Some(hit);
                 }
                 i += 1;
+                continue;
+            }
+            if arg == "--header" {
+                if let Some(&v) = args.get(i + 1) {
+                    if let Some(err) = charge_arg(v, ctx) {
+                        return Some(err);
+                    }
+                    if v.starts_with('@')
+                        && let Some(hit) =
+                            eval_argv_arg(v, ArgvSecretScope::LevelB, false, false, ctx)
+                    {
+                        return Some(hit);
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(v) = arg.strip_prefix("--header=") {
+                if v.starts_with('@')
+                    && let Some(hit) = eval_argv_arg(v, ArgvSecretScope::LevelB, false, false, ctx)
+                {
+                    return Some(hit);
+                }
+                i += 1;
+                continue;
+            }
+            if arg == "--cookie" {
+                if let Some(&v) = args.get(i + 1) {
+                    if let Some(err) = charge_arg(v, ctx) {
+                        return Some(err);
+                    }
+                    if !v.contains('=')
+                        && let Some(hit) =
+                            eval_argv_arg(v, ArgvSecretScope::LevelB, true, false, ctx)
+                    {
+                        return Some(hit);
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(v) = arg.strip_prefix("--cookie=") {
+                if !v.contains('=')
+                    && let Some(hit) = eval_argv_arg(v, ArgvSecretScope::LevelB, true, false, ctx)
+                {
+                    return Some(hit);
+                }
+                i += 1;
+                continue;
+            }
+            if arg.starts_with('-') && !arg.starts_with("--") && arg.len() >= 2 {
+                let shorts = &arg[1..];
+                let mut consumed_next = false;
+                for (pos, ch) in shorts.char_indices() {
+                    if !CURL_VALUED_SHORTS.contains(&ch) {
+                        continue;
+                    }
+                    let rest = &shorts[pos + ch.len_utf8()..];
+                    let val = if !rest.is_empty() {
+                        Some(rest)
+                    } else {
+                        consumed_next = true;
+                        if let Some(&v) = args.get(i + 1) {
+                            if let Some(err) = charge_arg(v, ctx) {
+                                return Some(err);
+                            }
+                            Some(v)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(val) = val {
+                        let hit = match ch {
+                            'T' | 'K' => {
+                                eval_argv_arg(val, ArgvSecretScope::LevelB, true, false, ctx)
+                            }
+                            'b' if !val.contains('=') => {
+                                eval_argv_arg(val, ArgvSecretScope::LevelB, true, false, ctx)
+                            }
+                            'd' | 'F' if val.contains('@') || val.contains('<') => {
+                                eval_argv_arg(val, ArgvSecretScope::LevelB, false, false, ctx)
+                            }
+                            'H' if val.starts_with('@') => {
+                                eval_argv_arg(val, ArgvSecretScope::LevelB, false, false, ctx)
+                            }
+                            _ => None,
+                        };
+                        if hit.is_some() {
+                            return hit;
+                        }
+                    }
+                    break;
+                }
+                i += if consumed_next { 2 } else { 1 };
                 continue;
             }
             if arg.starts_with('-') {
@@ -2764,15 +3189,53 @@ fn argv_secret_floor_container<'a>(
         "--security-opt",
         "--shm-size",
         "--stop-signal",
+        "--stop-timeout",
+        "--gpus",
+        "--cgroupns",
+        "--cgroup-parent",
+        "--cpu-period",
+        "--cpu-quota",
+        "--cpu-shares",
+        "--cpuset-cpus",
+        "--cpuset-mems",
+        "--detach-keys",
+        "--dns-option",
+        "--dns-search",
+        "--domainname",
+        "--group-add",
+        "--health-cmd",
+        "--health-interval",
+        "--health-retries",
+        "--health-start-period",
+        "--health-timeout",
+        "--ip",
+        "--ip6",
+        "--isolation",
+        "--kernel-memory",
+        "--label-file",
+        "--mac-address",
+        "--memory-reservation",
+        "--memory-swap",
+        "--memory-swappiness",
+        "--network-alias",
+        "--oom-score-adj",
+        "--pids-limit",
+        "--storage-opt",
+        "--sysctl",
+        "--userns",
+        "--uts",
+        "--volume-driver",
         "--tmpfs",
         "--ulimit",
         "--volumes-from",
         "--cidfile",
     ];
+    const RUN_VALUED_SHORTS: &[char] = &['e', 'w', 'u', 'p', 'm', 'l', 'h', 'v', 'a', 'c'];
     const FILE_OPTS: &[&str] = &["-v", "--volume", "--mount", "--env-file", "--secret"];
 
     let mut i = 0;
     let mut sub: Option<&str> = None;
+    let mut saw_container_ns = false;
     let mut after_dd = false;
     while i < args.len() {
         let arg = args[i];
@@ -2827,6 +3290,11 @@ fn argv_secret_floor_container<'a>(
                     i += 1;
                     continue;
                 }
+                if !saw_container_ns && arg == "container" {
+                    saw_container_ns = true;
+                    i += 1;
+                    continue;
+                }
                 sub = Some(arg);
                 i += 1;
                 continue;
@@ -2845,6 +3313,44 @@ fn argv_secret_floor_container<'a>(
                     }
                     i += 2;
                     continue;
+                }
+                if arg.starts_with('-') && !arg.starts_with("--") && arg.len() >= 2 {
+                    let shorts = &arg[1..];
+                    let mut consumed_next = false;
+                    let mut handled = false;
+                    for (pos, ch) in shorts.char_indices() {
+                        if !RUN_VALUED_SHORTS.contains(&ch) {
+                            continue;
+                        }
+                        handled = true;
+                        let rest = &shorts[pos + ch.len_utf8()..];
+                        let scope = if ch == 'v' {
+                            ArgvSecretScope::LevelB
+                        } else {
+                            ArgvSecretScope::LevelA
+                        };
+                        let allow_dir = ch == 'v';
+                        if !rest.is_empty() {
+                            if let Some(hit) = eval_argv_arg(rest, scope, allow_dir, false, ctx) {
+                                return FloorOutcome::Done(Some(hit));
+                            }
+                        } else {
+                            consumed_next = true;
+                            if let Some(&v) = args.get(i + 1) {
+                                if let Some(err) = charge_arg(v, ctx) {
+                                    return FloorOutcome::Done(Some(err));
+                                }
+                                if let Some(hit) = eval_argv_arg(v, scope, allow_dir, false, ctx) {
+                                    return FloorOutcome::Done(Some(hit));
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    if handled {
+                        i += if consumed_next { 2 } else { 1 };
+                        continue;
+                    }
                 }
                 if arg.starts_with('-') {
                     if let Some(hit) =
@@ -2896,6 +3402,23 @@ fn argv_secret_floor_kubectl<'a>(
         "--from-file",
         "--from-env-file",
     ];
+    const KUBECTL_GLOBAL_VALUED: &[&str] = &[
+        "-n",
+        "--namespace",
+        "--context",
+        "--cluster",
+        "--user",
+        "-s",
+        "--server",
+        "--token",
+        "--as",
+        "--as-group",
+        "--as-uid",
+        "--cache-dir",
+        "--request-timeout",
+        "-v",
+        "--v",
+    ];
     let mut sub: Option<&str> = None;
     let mut i = 0;
     while i < args.len() {
@@ -2943,6 +3466,18 @@ fn argv_secret_floor_kubectl<'a>(
             i += step;
             continue;
         }
+        if sub.is_none() && KUBECTL_GLOBAL_VALUED.contains(&arg) {
+            if let Some(&v) = args.get(i + 1) {
+                if let Some(err) = charge_arg(v, ctx) {
+                    return FloorOutcome::Done(Some(err));
+                }
+                if let Some(hit) = eval_argv_arg(v, ArgvSecretScope::StoreOnly, false, false, ctx) {
+                    return FloorOutcome::Done(Some(hit));
+                }
+            }
+            i += 2;
+            continue;
+        }
         if sub.is_none() && !arg.starts_with('-') {
             sub = Some(arg);
             i += 1;
@@ -2964,6 +3499,7 @@ fn argv_secret_floor_kubectl<'a>(
 /// `gh`: `StoreOnly` por defecto; Nivel B en `gist create`, `release upload` (tras `<tag>`),
 /// `secret set -f`, `--body-file` y `-F` con `@` (P2.3, Carbon §3.A).
 fn argv_secret_floor_gh(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
+    const GH_VALUED: &[&str] = &["-R", "--repo", "--hostname"];
     let mut sub1: Option<&str> = None;
     let mut sub2: Option<&str> = None;
     let mut sub_pos = 0usize;
@@ -2990,6 +3526,20 @@ fn argv_secret_floor_gh(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
                     return hit;
                 }
                 i += step;
+                continue;
+            }
+            if GH_VALUED.contains(&arg) {
+                if let Some(&v) = args.get(i + 1) {
+                    if let Some(err) = charge_arg(v, ctx) {
+                        return Some(err);
+                    }
+                    if let Some(hit) =
+                        eval_argv_arg(v, ArgvSecretScope::StoreOnly, false, false, ctx)
+                    {
+                        return Some(hit);
+                    }
+                }
+                i += 2;
                 continue;
             }
             if arg.starts_with('-') {
@@ -3255,7 +3805,6 @@ fn argv_secret_floor_from_depth<'a>(
 
     let mut i = 0;
     let mut after_dd = false;
-    let mut pos_idx = 0usize;
     while i < args.len() {
         let arg = args[i];
         if let Some(err) = charge_arg(arg, ctx) {
@@ -3269,11 +3818,11 @@ fn argv_secret_floor_from_depth<'a>(
             }
             let skip = argv_exempt_option_skip(program, args, i);
             if skip > 0 {
-                if skip == 2
-                    && let Some(&next_arg) = args.get(i + 1)
-                    && let Some(err) = charge_arg(next_arg, ctx)
-                {
-                    return Some(err);
+                let end = (i + skip).min(args.len());
+                for &skipped in &args[i + 1..end] {
+                    if let Some(err) = charge_arg(skipped, ctx) {
+                        return Some(err);
+                    }
                 }
                 i += skip;
                 continue;
@@ -3287,15 +3836,7 @@ fn argv_secret_floor_from_depth<'a>(
             }
         }
         let is_opt = !after_dd && arg.starts_with('-');
-        let scope = if program == "sqlite3" && !is_opt && pos_idx == 1 {
-            ArgvSecretScope::LevelB
-        } else {
-            base_scope
-        };
-        if !is_opt {
-            pos_idx += 1;
-        }
-        if let Some(hit) = eval_argv_arg(arg, scope, !is_opt, ignore_ext, ctx) {
+        if let Some(hit) = eval_argv_arg(arg, base_scope, !is_opt, ignore_ext, ctx) {
             return Some(hit);
         }
         i += 1;
@@ -5817,11 +6358,6 @@ fn alias(args: &[&str], subject: &str, ctx: &mut ClassifyCtx) -> C {
         .unwrap_or_else(|| C::new(R0, ReadOnly, subject))
 }
 
-const SSH_VALUED: &[&str] = &[
-    "-i", "-p", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-b", "-c", "-E", "-e", "-m", "-O", "-Q",
-    "-S", "-W", "-w", "-B",
-];
-
 /// `ssh host comando...`: se clasifica el comando remoto (también el texto de un here-string o
 /// el cuerpo de un here-doc, que ejecuta el shell remoto); sin comando, sesión interactiva.
 fn ssh(args: &[&str], redirects: &[Redirect], subject: &str, ctx: &mut ClassifyCtx) -> C {
@@ -5830,7 +6366,15 @@ fn ssh(args: &[&str], redirects: &[Redirect], subject: &str, ctx: &mut ClassifyC
     }
     let mut i = 0;
     while i < args.len() && args[i].starts_with('-') {
-        i += if SSH_VALUED.contains(&args[i]) { 2 } else { 1 };
+        if args[i] == "--" {
+            i += 1;
+            break;
+        }
+        i += if short_group_takes_next(args[i], SSH_VALUED_SHORTS, &[]).is_some() {
+            2
+        } else {
+            1
+        };
     }
     let mut worst = match args.get(i + 1..) {
         Some(remote) if !remote.is_empty() => {
