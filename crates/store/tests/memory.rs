@@ -73,16 +73,24 @@ async fn create_key(
 }
 
 async fn run_for_issue_with_repo(pool: &PgPool, tenant: TenantId, repo: Option<&str>) -> RunId {
+    run_for_issue_with_origin(pool, tenant, repo.map(|r| (EventSource::Github, r))).await
+}
+
+async fn run_for_issue_with_origin(
+    pool: &PgPool,
+    tenant: TenantId,
+    origin: Option<(EventSource, &str)>,
+) -> RunId {
     let mut tx = pool.begin().await.unwrap();
     let correlation_id = CorrelationId::from_uuid(Uuid::new_v4());
-    let created_from_event = if let Some(repo) = repo {
+    let created_from_event = if let Some((source, repo)) = origin {
         let id = Uuid::new_v4();
         let origin = events::append(
             &mut tx,
             &CanonicalEvent {
                 id: EventId::from_uuid(id),
                 tenant_id: tenant,
-                source: EventSource::Github,
+                source,
                 kind: EventKind::new("issues.opened"),
                 dedupe_key: DedupeKey::new(format!("test:{id}")),
                 correlation_id,
@@ -364,4 +372,40 @@ async fn insert_cross_checks_project_against_issue_repo_and_workspace_repo(pool:
         .await
         .unwrap()
     );
+
+    // Fuente no confiable (`hook`) con `subject.repo` forjado: rechazado con 23514.
+    let run_hook =
+        run_for_issue_with_origin(&pool, tenant, Some((EventSource::Hook, "org/victima"))).await;
+    let err = memory::insert(
+        &mut app_conn,
+        &NewEntry {
+            id: Uuid::new_v4(),
+            run_id: run_hook,
+            project: "org/victima",
+            draft: &draft,
+            source_event_id: None,
+            slot: "note:1",
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("23514"));
+
+    // Corrida sin repo confiable (`v_issue_repo IS NULL AND workspace_repo IS NULL`):
+    // falla cerrado con 23514.
+    let run_no_repo = run_for_issue_with_repo(&pool, tenant, None).await;
+    let err = memory::insert(
+        &mut app_conn,
+        &NewEntry {
+            id: Uuid::new_v4(),
+            run_id: run_no_repo,
+            project: "org/otro",
+            draft: &draft,
+            source_event_id: None,
+            slot: "note:1",
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("23514"));
 }

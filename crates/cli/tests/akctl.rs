@@ -160,6 +160,15 @@ async fn akctl(env: &[(&str, String)], args: &[&str]) -> Run {
 }
 
 async fn new_issue(pool: &PgPool, tenant: TenantId, title: &str) -> IssueRecord {
+    new_issue_with_repo(pool, tenant, title, None).await
+}
+
+async fn new_issue_with_repo(
+    pool: &PgPool,
+    tenant: TenantId,
+    title: &str,
+    repo: Option<&str>,
+) -> IssueRecord {
     let mut tx = pool.begin().await.unwrap();
     let issue = issues::request(
         &mut tx,
@@ -173,7 +182,7 @@ async fn new_issue(pool: &PgPool, tenant: TenantId, title: &str) -> IssueRecord 
             max_pending_reentries: 3,
             priority: 0,
             objective_id: None,
-            repo: None,
+            repo: repo.map(str::to_owned),
             channel: "test",
             requested_by: "test".into(),
             event_id: EventId::from_uuid(Uuid::now_v7()),
@@ -249,7 +258,16 @@ async fn waiting_approval(pool: &PgPool, tenant: TenantId, confirm: Option<&str>
 }
 
 async fn leased_with_run(pool: &PgPool, tenant: TenantId, title: &str) -> (IssueRecord, Uuid) {
-    let issue = new_issue(pool, tenant, title).await;
+    leased_with_run_in_repo(pool, tenant, title, None).await
+}
+
+async fn leased_with_run_in_repo(
+    pool: &PgPool,
+    tenant: TenantId,
+    title: &str,
+    repo: Option<&str>,
+) -> (IssueRecord, Uuid) {
+    let issue = new_issue_with_repo(pool, tenant, title, repo).await;
     let mut conn = pool.acquire().await.unwrap();
     issues::apply(&mut conn, issue.id, IssueEvent::MarkActionable)
         .await
@@ -1761,7 +1779,7 @@ async fn objectives_are_defined_listed_and_closed(test_pool: PgPool) {
 async fn memory_list_and_purge(test_pool: PgPool) {
     let pool = own_pool(test_pool).await;
     let env = Env::new(&pool).await;
-    let (_, run) = leased_with_run(&pool, env.tenant, "memoria").await;
+    let (_, run) = leased_with_run_in_repo(&pool, env.tenant, "memoria", Some("org/r")).await;
     let app = ak_store::connect_with(
         ak_store::app_options_for(&pool.connect_options()).unwrap(),
         1,

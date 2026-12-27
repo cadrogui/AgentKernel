@@ -8,9 +8,10 @@
 -- 2. Trigger `memory_entries_guard` (partiendo de `20261020240000_memory_provenance_by_kind.sql`):
 --    - En `UPDATE`: la purga exige `NEW.body = ''` además de mantener inmutables el resto de las
 --      columnas.
---    - En `INSERT`: si el issue de la corrida tiene `subject->>'repo'` en su evento de origen (o
---      si la corrida ya tiene `runs.workspace_repo`), `NEW.project` tiene que coincidir con ese
---      repo; si no, falla cerrado con `23514` (`check_violation`).
+--    - En `INSERT`: solo fuentes confiables (`github`, `gitlab`, `internal`) aportan
+--      `subject->>'repo'`. Una fuente no confiable o una corrida sin repo confiable (`v_issue_repo`
+--      y `runs.workspace_repo` ambos `NULL`) fallan cerrado con `23514` (`check_violation`); si
+--      hay repo confiable, `NEW.project` tiene que coincidir exactamente.
 
 -- Limpieza defensiva de filas purgadas antes de esta migración.
 ALTER TABLE memory_entries DISABLE TRIGGER memory_entries_guard;
@@ -29,6 +30,7 @@ DECLARE
     v_run public.runs%ROWTYPE;
     v_provenance public.memory_provenance;
     v_slot text;
+    v_origin_source public.event_source;
     v_issue_repo text;
 BEGIN
     IF TG_OP = 'INSERT' THEN
@@ -55,13 +57,28 @@ BEGIN
                 NEW.kind, NEW.provenance, NEW.slot
                 USING ERRCODE = 'check_violation';
         END IF;
-        -- Cruce `project` ↔ repo del issue (RH-23): si el issue tiene `subject.repo` en su
-        -- evento de origen, la entrada tiene que pertenecer exactamente a ese repo.
-        SELECT NULLIF(btrim(e.subject->>'repo'), '')
-        INTO v_issue_repo
+        -- Cruce `project` ↔ repo del issue (RH-23): solo fuentes confiables (`github`, `gitlab`,
+        -- `internal`) pueden aportar `subject.repo`; una fuente no confiable o una corrida sin
+        -- repo confiable fallan cerrado (`23514`).
+        SELECT e.source,
+               CASE WHEN e.source IN ('github', 'gitlab', 'internal')
+                    THEN NULLIF(btrim(e.subject->>'repo'), '')
+                    ELSE NULL END
+        INTO v_origin_source, v_issue_repo
         FROM public.issues i
         LEFT JOIN public.events e ON e.id = i.created_from_event
         WHERE i.id = v_run.issue_id;
+        IF v_origin_source IS NOT NULL
+            AND v_origin_source NOT IN ('github', 'gitlab', 'internal') THEN
+            RAISE EXCEPTION 'memory_entries: el evento de origen de fuente % no puede escribir memoria del issue %',
+                v_origin_source, v_run.issue_id
+                USING ERRCODE = 'check_violation';
+        END IF;
+        IF v_issue_repo IS NULL AND v_run.workspace_repo IS NULL THEN
+            RAISE EXCEPTION 'memory_entries: la corrida % no tiene repo confiable para el proyecto %',
+                NEW.source_run_id, NEW.project
+                USING ERRCODE = 'check_violation';
+        END IF;
         IF v_issue_repo IS NOT NULL AND NEW.project IS DISTINCT FROM v_issue_repo THEN
             RAISE EXCEPTION 'memory_entries: el proyecto % no coincide con el repo % del issue %',
                 NEW.project, v_issue_repo, v_run.issue_id

@@ -396,8 +396,8 @@ async fn a_red_verdict_keeps_checks_and_reason_not_the_raw_output(pool: PgPool) 
 }
 
 /// RH-23: un hook genérico (`EventSource::Hook`) no puede apuntar `subject.repo` a la memoria de
-/// otro proyecto (ni leer su instantánea ni escribir en ella); un evento `Internal` con `repo`
-/// seguro sí mantiene el comportamiento normal.
+/// otro proyecto (ni leer su instantánea ni escribir en ella); un issue de fuente confiable
+/// (`EventSource::Github`) con `subject.repo` seguro sí mantiene el comportamiento normal.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn generic_hook_cannot_read_or_write_another_repos_memory(pool: PgPool) {
     let s = declared(true, None, None);
