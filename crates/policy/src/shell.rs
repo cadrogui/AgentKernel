@@ -95,6 +95,9 @@ pub(crate) struct Parsed {
     pub(crate) ambiguous: bool,
     /// Bosque compacto de grupos compuestos del análisis (`LexMode::New`; vacío en `Legacy`).
     pub(crate) groups: Vec<GroupInfo>,
+    /// Paralelo a [`Parsed::groups`]: verdadero si el grupo corre aislado del `$PWD` del padre
+    /// (`Subshell`, `Function`, `coproc <compuesto>` o cerrado en una lista `&`).
+    pub(crate) isolated_groups: Vec<bool>,
     /// Cantidad de etapas (`>= 1`) de cada tubería identificada en el análisis (`LexMode::New`;
     /// vacío en `Legacy`).
     pub(crate) pipe_stages: Vec<u32>,
@@ -114,6 +117,9 @@ pub(crate) struct SimpleCommand {
     /// `last_closed_group`) antes de ampliarlo con el grafo. Lo usa la pasada base de
     /// [`with_piped_stdin_in_place`] para coincidir exactamente con `main` (T-22c-2b-1).
     pub(crate) piped_base: bool,
+    /// Verdadero si este comando forma parte de una lista `and_or` terminada en `&` (subshell en
+    /// segundo plano; `cd`/`pushd`/`popd` no muta `$PWD` del padre).
+    pub(crate) in_background: bool,
     /// Índice en [`Parsed::groups`] del grupo compuesto más interno que contiene a este comando
     /// (`None` en el nivel raíz, en `Legacy` y en marcadores puramente sintácticos).
     pub(crate) group: Option<u32>,
@@ -1977,6 +1983,7 @@ fn parse_new(src: &str) -> Parsed {
         truncated,
         ambiguous,
         groups: arena.groups,
+        isolated_groups: arena.group_isolated_cwd,
         pipe_stages: arena.pipe_stages,
     }
 }
@@ -1996,6 +2003,7 @@ fn parse_legacy(src: &str) -> Parsed {
         truncated,
         ambiguous: false,
         groups: Vec::new(),
+        isolated_groups: Vec::new(),
         pipe_stages: Vec::new(),
     }
 }
@@ -2160,6 +2168,7 @@ fn legacy_split_into(
                         terminator: Terminator::End,
                         piped_to_next: false,
                         piped_base: false,
+                        in_background: false,
                         group: None,
                         stage: None,
                     });
@@ -2232,6 +2241,7 @@ fn legacy_split_into(
             terminator: Terminator::End,
             piped_to_next: false,
             piped_base: false,
+            in_background: false,
             group: None,
             stage: None,
         });
@@ -2332,6 +2342,8 @@ struct PendingHereDoc {
 #[derive(Default)]
 struct PipeArena {
     groups: Vec<GroupInfo>,
+    group_isolated_cwd: Vec<bool>,
+    closed_gids: Vec<u32>,
     pipe_stages: Vec<u32>,
 }
 
@@ -2352,7 +2364,13 @@ impl PipeArena {
         }
     }
 
-    fn push_group(&mut self, kind: GroupKind, parent: Option<u32>, stage: PipeStage) -> u32 {
+    fn push_group(
+        &mut self,
+        kind: GroupKind,
+        parent: Option<u32>,
+        stage: PipeStage,
+        isolated_cwd: bool,
+    ) -> u32 {
         // Con entradas < 4 GiB nunca se supera `u32::MAX`.
         let id = u32::try_from(self.groups.len()).unwrap_or(u32::MAX);
         self.groups.push(GroupInfo {
@@ -2360,6 +2378,7 @@ impl PipeArena {
             parent,
             stage,
         });
+        self.group_isolated_cwd.push(isolated_cwd);
         id
     }
 }
@@ -2397,13 +2416,16 @@ struct ScopeFrame {
     cur_stage: u32,
     stage_has_item: bool,
     start_cmd_idx: usize,
+    and_or_start_cmd: usize,
+    and_or_start_closed: usize,
+    in_and_or_cont: bool,
     /// Contadores `[Brace, Fi, Done]` de marcos de anotación abiertos por encima de este marco de
     /// flujo (solo se usan en `Root`, `RParen` y `Esac`).
     weak_counts: [u32; 3],
 }
 
 impl ScopeFrame {
-    fn root() -> Self {
+    fn root(closed_gids_len: usize) -> Self {
         Self {
             group_id: None,
             close: CloseKind::Root,
@@ -2412,6 +2434,9 @@ impl ScopeFrame {
             cur_stage: 0,
             stage_has_item: false,
             start_cmd_idx: 0,
+            and_or_start_cmd: 0,
+            and_or_start_closed: closed_gids_len,
+            in_and_or_cont: false,
             weak_counts: [0; 3],
         }
     }
@@ -2438,6 +2463,7 @@ impl ScopeFrame {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_flow_frame(
     frames: &mut Vec<ScopeFrame>,
     flow_frames: &mut Vec<usize>,
@@ -2446,6 +2472,7 @@ fn open_flow_frame(
     close: CloseKind,
     case_state: Option<CaseState>,
     start_cmd_idx: usize,
+    isolated_cwd: bool,
 ) {
     let parent_frame = frames.last_mut().expect("marco raíz");
     let pipe_id = parent_frame.ensure_pipe(arena);
@@ -2454,8 +2481,10 @@ fn open_flow_frame(
         stage: parent_frame.cur_stage,
     };
     parent_frame.stage_has_item = true;
+    parent_frame.in_and_or_cont = false;
     let parent_id = parent_frame.group_id;
-    let group_id = arena.push_group(kind, parent_id, stage);
+    let group_id = arena.push_group(kind, parent_id, stage, isolated_cwd);
+    let closed_gids_len = arena.closed_gids.len();
     frames.push(ScopeFrame {
         group_id: Some(group_id),
         close,
@@ -2464,11 +2493,15 @@ fn open_flow_frame(
         cur_stage: 0,
         stage_has_item: false,
         start_cmd_idx,
+        and_or_start_cmd: start_cmd_idx,
+        and_or_start_closed: closed_gids_len,
+        in_and_or_cont: false,
         weak_counts: [0; 3],
     });
     flow_frames.push(frames.len() - 1);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_weak_frame(
     frames: &mut Vec<ScopeFrame>,
     flow_frames: &[usize],
@@ -2476,6 +2509,7 @@ fn open_weak_frame(
     kind: GroupKind,
     close: CloseKind,
     start_cmd_idx: usize,
+    isolated_cwd: bool,
 ) {
     if frames.len().saturating_sub(1 + flow_frames.len()) >= MAX_ACTIVE_WEAK_FRAMES {
         return;
@@ -2487,8 +2521,10 @@ fn open_weak_frame(
         stage: parent_frame.cur_stage,
     };
     parent_frame.stage_has_item = true;
+    parent_frame.in_and_or_cont = false;
     let parent_id = parent_frame.group_id;
-    let group_id = arena.push_group(kind, parent_id, stage);
+    let group_id = arena.push_group(kind, parent_id, stage, isolated_cwd);
+    let closed_gids_len = arena.closed_gids.len();
     frames.push(ScopeFrame {
         group_id: Some(group_id),
         close,
@@ -2497,6 +2533,9 @@ fn open_weak_frame(
         cur_stage: 0,
         stage_has_item: false,
         start_cmd_idx,
+        and_or_start_cmd: start_cmd_idx,
+        and_or_start_closed: closed_gids_len,
+        in_and_or_cont: false,
         weak_counts: [0; 3],
     });
     if let Some(slot) = weak_slot(close) {
@@ -2510,10 +2549,12 @@ fn truncate_frames(
     new_len: usize,
     end_cmd_idx: usize,
     group_ranges: &mut Vec<(u32, usize, usize)>,
+    arena: &mut PipeArena,
 ) {
     for frame in frames.drain(new_len..) {
         if let Some(gid) = frame.group_id {
             group_ranges.push((gid, frame.start_cmd_idx, end_cmd_idx));
+            arena.closed_gids.push(gid);
         }
     }
 }
@@ -2524,6 +2565,7 @@ fn close_weak_frame(
     target: CloseKind,
     end_cmd_idx: usize,
     group_ranges: &mut Vec<(u32, usize, usize)>,
+    arena: &mut PipeArena,
 ) {
     let Some(slot) = weak_slot(target) else {
         return;
@@ -2536,6 +2578,7 @@ fn close_weak_frame(
         let popped = frames.pop().expect("marco débil sobre marco de flujo");
         if let Some(gid) = popped.group_id {
             group_ranges.push((gid, popped.start_cmd_idx, end_cmd_idx));
+            arena.closed_gids.push(gid);
         }
         if let Some(s) = weak_slot(popped.close) {
             frames[base_idx].weak_counts[s] = frames[base_idx].weak_counts[s].saturating_sub(1);
@@ -2741,7 +2784,7 @@ impl<'a> Lexer<'a> {
         let mut extglob_depth: usize = 0;
         let base_group_id = self.arena.groups.len();
         let mut scope_group_ranges: Vec<(u32, usize, usize)> = Vec::new();
-        let mut frames: Vec<ScopeFrame> = vec![ScopeFrame::root()];
+        let mut frames: Vec<ScopeFrame> = vec![ScopeFrame::root(self.arena.closed_gids.len())];
         // Pila paralela de índices en `frames` de los marcos de flujo (`RParen | Esac`), equivale
         // 1 a 1 a la pila `open_groups` de T-22c-2b-1 y se consulta en O(1).
         let mut flow_frames: Vec<usize> = Vec::new();
@@ -2809,7 +2852,13 @@ impl<'a> Lexer<'a> {
                         CaseState::ExpectPatternStart => {
                             if !quoted && w == "esac" {
                                 flow_frames.pop();
-                                truncate_frames(frames, flow_idx, scope_cmds_len, group_ranges);
+                                truncate_frames(
+                                    frames,
+                                    flow_idx,
+                                    scope_cmds_len,
+                                    group_ranges,
+                                    arena,
+                                );
                             } else {
                                 frames[flow_idx].case_state = Some(CaseState::InPattern);
                             }
@@ -2852,6 +2901,8 @@ impl<'a> Lexer<'a> {
                                 } else {
                                     GroupKind::Case
                                 };
+                                let isolated_cwd =
+                                    is_func_body || has_coproc_header_tail(words, words_quoted);
                                 open_flow_frame(
                                     frames,
                                     flow_frames,
@@ -2860,6 +2911,7 @@ impl<'a> Lexer<'a> {
                                     CloseKind::Esac,
                                     Some(CaseState::ExpectWord),
                                     scope_cmds_len,
+                                    isolated_cwd,
                                 );
                             }
                             *pending_func_def = false;
@@ -2870,7 +2922,13 @@ impl<'a> Lexer<'a> {
                                 && frames[flow_idx].close == CloseKind::Esac
                             {
                                 flow_frames.pop();
-                                truncate_frames(frames, flow_idx, scope_cmds_len, group_ranges);
+                                truncate_frames(
+                                    frames,
+                                    flow_idx,
+                                    scope_cmds_len,
+                                    group_ranges,
+                                    arena,
+                                );
                             }
                             *pending_func_def = false;
                         }
@@ -2893,6 +2951,8 @@ impl<'a> Lexer<'a> {
                                 } else {
                                     GroupKind::Brace
                                 };
+                                let isolated_cwd =
+                                    is_func_body || has_coproc_header_tail(words, words_quoted);
                                 open_weak_frame(
                                     frames,
                                     flow_frames,
@@ -2900,6 +2960,7 @@ impl<'a> Lexer<'a> {
                                     kind,
                                     CloseKind::Brace,
                                     scope_cmds_len,
+                                    isolated_cwd,
                                 );
                             }
                             *pending_func_def = false;
@@ -2919,6 +2980,7 @@ impl<'a> Lexer<'a> {
                                     CloseKind::Brace,
                                     scope_cmds_len,
                                     group_ranges,
+                                    arena,
                                 );
                             }
                             if flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects)
@@ -2945,6 +3007,8 @@ impl<'a> Lexer<'a> {
                                 } else {
                                     GroupKind::If
                                 };
+                                let isolated_cwd =
+                                    is_func_body || has_coproc_header_tail(words, words_quoted);
                                 open_weak_frame(
                                     frames,
                                     flow_frames,
@@ -2952,6 +3016,7 @@ impl<'a> Lexer<'a> {
                                     kind,
                                     CloseKind::Fi,
                                     scope_cmds_len,
+                                    isolated_cwd,
                                 );
                             }
                             *pending_func_def = false;
@@ -2971,6 +3036,7 @@ impl<'a> Lexer<'a> {
                                     CloseKind::Fi,
                                     scope_cmds_len,
                                     group_ranges,
+                                    arena,
                                 );
                             }
                             *pending_func_def = false;
@@ -2993,6 +3059,8 @@ impl<'a> Lexer<'a> {
                                 } else {
                                     GroupKind::Loop
                                 };
+                                let isolated_cwd =
+                                    is_func_body || has_coproc_header_tail(words, words_quoted);
                                 open_weak_frame(
                                     frames,
                                     flow_frames,
@@ -3000,6 +3068,7 @@ impl<'a> Lexer<'a> {
                                     kind,
                                     CloseKind::Done,
                                     scope_cmds_len,
+                                    isolated_cwd,
                                 );
                             }
                             *pending_func_def = false;
@@ -3019,6 +3088,7 @@ impl<'a> Lexer<'a> {
                                     CloseKind::Done,
                                     scope_cmds_len,
                                     group_ranges,
+                                    arena,
                                 );
                             }
                             *pending_func_def = false;
@@ -3101,12 +3171,14 @@ impl<'a> Lexer<'a> {
                 if group_cmd_pos.idx != 0 || group_cmd_pos.in_time_opts || group_cmd_pos.dead {
                     *group_cmd_pos = CmdPosCursor::DEFAULT;
                 }
+                top.in_and_or_cont = false;
                 scope_cmds.push(SimpleCommand {
                     words: std::mem::take(words),
                     redirects: std::mem::take(redirects),
                     terminator: term,
                     piped_to_next: is_pipe,
                     piped_base: is_pipe,
+                    in_background: false,
                     group,
                     stage,
                 });
@@ -3117,6 +3189,23 @@ impl<'a> Lexer<'a> {
             }
             *case_header_cmd = false;
             if !in_case_non_body {
+                if term == Terminator::Amp {
+                    for &gid in &arena.closed_gids[top.and_or_start_closed..] {
+                        if arena
+                            .groups
+                            .get(gid as usize)
+                            .is_some_and(|g| g.parent == top.group_id)
+                            && let Some(slot) = arena.group_isolated_cwd.get_mut(gid as usize)
+                        {
+                            *slot = true;
+                        }
+                    }
+                    for cmd in &mut scope_cmds[top.and_or_start_cmd..] {
+                        if cmd.group == top.group_id {
+                            cmd.in_background = true;
+                        }
+                    }
+                }
                 if is_pipe {
                     if top.stage_has_item {
                         let pipe_id = match top.cur_pipe_id {
@@ -3139,6 +3228,24 @@ impl<'a> Lexer<'a> {
                 ) || (term == Terminator::Newline && top.stage_has_item)
                 {
                     top.reset_pipe();
+                }
+                if matches!(
+                    term,
+                    Terminator::And | Terminator::Or | Terminator::Pipe | Terminator::PipeAnd
+                ) {
+                    top.in_and_or_cont = true;
+                } else if matches!(
+                    term,
+                    Terminator::Semi
+                        | Terminator::Amp
+                        | Terminator::DoubleSemi
+                        | Terminator::SemiAmp
+                        | Terminator::DoubleSemiAmp
+                ) || (term == Terminator::Newline && !top.in_and_or_cont)
+                {
+                    top.in_and_or_cont = false;
+                    top.and_or_start_cmd = scope_cmds.len();
+                    top.and_or_start_closed = arena.closed_gids.len();
                 }
             }
             if is_pipe {
@@ -3337,6 +3444,7 @@ impl<'a> Lexer<'a> {
                             flow_idx + 1,
                             scope_cmds.len(),
                             &mut scope_group_ranges,
+                            self.arena,
                         );
                         frames[flow_idx].weak_counts = [0; 3];
                         frames[flow_idx].case_state = Some(CaseState::ExpectPatternStart);
@@ -3644,6 +3752,7 @@ impl<'a> Lexer<'a> {
                         CloseKind::RParen,
                         None,
                         scope_cmds.len(),
+                        true,
                     );
                 }
                 // `)`.
@@ -3723,10 +3832,14 @@ impl<'a> Lexer<'a> {
                             flow_idx + 1,
                             scope_cmds.len(),
                             &mut scope_group_ranges,
+                            self.arena,
                         );
                         frames[flow_idx].weak_counts = [0; 3];
                         frames[flow_idx].case_state = Some(CaseState::InBody);
                         frames[flow_idx].reset_pipe();
+                        frames[flow_idx].and_or_start_cmd = scope_cmds.len();
+                        frames[flow_idx].and_or_start_closed = self.arena.closed_gids.len();
+                        frames[flow_idx].in_and_or_cont = false;
                     } else if let Some(&flow_idx) = flow_frames.last()
                         && frames[flow_idx].close == CloseKind::RParen
                     {
@@ -3759,6 +3872,7 @@ impl<'a> Lexer<'a> {
                             flow_idx,
                             scope_cmds.len(),
                             &mut scope_group_ranges,
+                            self.arena,
                         );
                         if start_cmd_idx < scope_cmds.len() {
                             last_closed_group = Some(start_cmd_idx);
@@ -3969,7 +4083,13 @@ impl<'a> Lexer<'a> {
         // Registrar rangos de marcos abiertos al terminar el ámbito y ampliar `piped_to_next` con
         // el grafo de etapas y grupos (sin retirar la base de `is_pipe`/`brace_starts`/
         // `last_closed_group`: solo agrega `|=`).
-        truncate_frames(&mut frames, 1, scope_cmds.len(), &mut scope_group_ranges);
+        truncate_frames(
+            &mut frames,
+            1,
+            scope_cmds.len(),
+            &mut scope_group_ranges,
+            self.arena,
+        );
         if !scope_group_ranges.is_empty() || saw_paren_term {
             for cmd in &mut scope_cmds {
                 if !cmd.piped_to_next
@@ -5450,6 +5570,17 @@ fn has_function_header_tail(words: &[String], words_quoted: &[bool]) -> bool {
         && !words_quoted.get(len - 2).copied().unwrap_or(false)
         && !words_quoted.get(len - 1).copied().unwrap_or(false)
         && is_valid_func_name(&words[len - 1])
+}
+
+fn has_coproc_header_tail(words: &[String], words_quoted: &[bool]) -> bool {
+    let len = words.len();
+    let is_unquoted = |idx: usize| !words_quoted.get(idx).copied().unwrap_or(false);
+    (len >= 1 && words[len - 1] == "coproc" && is_unquoted(len - 1))
+        || (len >= 2
+            && words[len - 2] == "coproc"
+            && is_unquoted(len - 2)
+            && is_unquoted(len - 1)
+            && is_shell_ident(&words[len - 1]))
 }
 
 #[cfg(test)]

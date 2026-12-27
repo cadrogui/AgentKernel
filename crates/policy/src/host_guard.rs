@@ -38,6 +38,7 @@ use crate::shell::{
 };
 use std::collections::{BTreeSet, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 use std::time::Duration;
 
 use ak_domain::RiskClass;
@@ -62,52 +63,70 @@ const HOST_CALL_COST: usize = 2;
 #[derive(Clone, Default)]
 struct SymlinkCwd {
     abs: bool,
-    parts: Vec<String>,
+    parts: Rc<Vec<String>>,
     bytes: usize,
 }
 
 impl SymlinkCwd {
     fn clear(&mut self) {
         self.abs = false;
-        self.parts.clear();
+        self.parts = Rc::new(Vec::new());
         self.bytes = 0;
     }
 
-    fn apply_dir(&mut self, raw: &str, mode: LexMode) {
+    fn apply_dir_budgeted(
+        &mut self,
+        raw: &str,
+        mode: LexMode,
+        remaining: &mut usize,
+    ) -> Result<(), ()> {
         if raw.is_empty() {
-            return;
+            return Ok(());
         }
         if raw == "-" {
             self.clear();
-            return;
+            return Ok(());
         }
-        if raw.starts_with('/')
+        let reset = raw.starts_with('/')
             || raw.starts_with('~')
-            || (mode == LexMode::New && has_cmd_expansion(raw))
-        {
+            || (mode == LexMode::New && has_cmd_expansion(raw));
+        if reset {
             self.abs = raw.starts_with('/');
-            self.parts.clear();
+            self.parts = Rc::new(Vec::new());
             self.bytes = 0;
         }
+        if !raw.split('/').any(|seg| !matches!(seg, "" | ".")) {
+            return Ok(());
+        }
+        if Rc::strong_count(&self.parts) > 1 {
+            let copy_cost = self.bytes.saturating_add(self.parts.len()).max(1);
+            if copy_cost > *remaining {
+                *remaining = 0;
+                return Err(());
+            }
+            *remaining -= copy_cost;
+        }
+        let parts = Rc::make_mut(&mut self.parts);
         for seg in raw.split('/') {
             match seg {
                 "" | "." => {}
                 ".." => {
-                    if self.abs || self.parts.last().is_some_and(|p| p != "..") {
-                        if let Some(popped) = self.parts.pop() {
+                    if self.abs || parts.last().is_some_and(|p| p != "..") {
+                        if let Some(popped) = parts.pop() {
                             self.bytes = self.bytes.saturating_sub(popped.len());
                         }
                     } else {
-                        self.parts.push("..".to_owned());
+                        parts.push("..".to_owned());
                         self.bytes = self.bytes.saturating_add(2);
                     }
                 }
                 other => {
-                    self.parts.push(other.to_owned());
+                    parts.push(other.to_owned());
                     self.bytes = self.bytes.saturating_add(other.len());
                 }
             }
         }
+        Ok(())
     }
 
     fn resolve_cost(&self, raw: &str, mode: LexMode) -> usize {
@@ -181,6 +200,8 @@ impl SymlinkCwd {
     }
 }
 
+type SavedCwdState = (SymlinkCwd, Rc<Vec<SymlinkCwd>>);
+
 struct HostBudget {
     input_bytes: usize,
     inherited_redirect_bytes: usize,
@@ -197,7 +218,7 @@ struct HostBudget {
     saw_piped_producer: bool,
     dangerous_links: BTreeSet<String>,
     symlink_cwd: SymlinkCwd,
-    symlink_dir_stack: Vec<SymlinkCwd>,
+    symlink_dir_stack: Rc<Vec<SymlinkCwd>>,
     symlink_state_version: u64,
     /// Memoización acotada por contenido de `(words, redirects, depth, in_exact_only,
     /// symlink_state_version)` que ya devolvieron `None` en `host_rule`, evitando explosión
@@ -225,7 +246,7 @@ impl HostBudget {
             saw_piped_producer: false,
             dangerous_links: BTreeSet::new(),
             symlink_cwd: SymlinkCwd::default(),
-            symlink_dir_stack: Vec::new(),
+            symlink_dir_stack: Rc::new(Vec::new()),
             symlink_state_version: 0,
             host_rule_safe: HashSet::new(),
         }
@@ -235,14 +256,33 @@ impl HostBudget {
         self.symlink_state_version = self.symlink_state_version.wrapping_add(1);
     }
 
-    fn save_cwd_state(&self) -> (SymlinkCwd, Vec<SymlinkCwd>) {
-        (self.symlink_cwd.clone(), self.symlink_dir_stack.clone())
+    fn save_cwd_state(&self) -> SavedCwdState {
+        (self.symlink_cwd.clone(), Rc::clone(&self.symlink_dir_stack))
     }
 
-    fn restore_cwd_state(&mut self, saved: (SymlinkCwd, Vec<SymlinkCwd>)) {
+    fn restore_cwd_state(&mut self, saved: SavedCwdState) {
+        let changed = self.symlink_cwd.abs != saved.0.abs
+            || !Rc::ptr_eq(&self.symlink_cwd.parts, &saved.0.parts)
+            || !Rc::ptr_eq(&self.symlink_dir_stack, &saved.1);
         self.symlink_cwd = saved.0;
         self.symlink_dir_stack = saved.1;
-        self.bump_symlink_state();
+        if changed {
+            self.bump_symlink_state();
+        }
+    }
+
+    fn with_isolated_cwd<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.save_cwd_state();
+        let res = f(self);
+        self.restore_cwd_state(prev);
+        res
+    }
+
+    fn with_isolated_cwd_if<R>(&mut self, isolate: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        if !isolate {
+            return f(self);
+        }
+        self.with_isolated_cwd(f)
     }
 
     fn resolve_symlink_cwd(&mut self, raw: &str) -> Result<String, ()> {
@@ -659,42 +699,47 @@ fn check_parsed_depth(
                 return HostVerdict::Deny(reason);
             }
             let any_expanded = !norm.expanded.is_empty();
-            if let Some(reason) = check_single_reading(
-                &cmd.words,
-                &cmd.redirects,
-                any_expanded,
-                parsed.ambiguous,
-                depth,
-                budget,
-                classify_ctx,
-                &mut unknown_text,
-            ) {
-                subshell_cwd.finish(budget);
-                return HostVerdict::Deny(reason);
-            }
-            if budget.is_redirect_scan_exhausted() || classify_ctx.is_redirect_scan_exhausted() {
-                subshell_cwd.finish(budget);
-                return HostVerdict::Allow;
-            }
-            for exp in &norm.expanded {
+            let reading_verdict = budget.with_isolated_cwd_if(!allow_cwd_update, |budget| {
                 if let Some(reason) = check_single_reading(
-                    exp,
+                    &cmd.words,
                     &cmd.redirects,
-                    true,
+                    any_expanded,
                     parsed.ambiguous,
                     depth,
                     budget,
                     classify_ctx,
                     &mut unknown_text,
                 ) {
-                    subshell_cwd.finish(budget);
-                    return HostVerdict::Deny(reason);
+                    return Some(HostVerdict::Deny(reason));
                 }
                 if budget.is_redirect_scan_exhausted() || classify_ctx.is_redirect_scan_exhausted()
                 {
-                    subshell_cwd.finish(budget);
-                    return HostVerdict::Allow;
+                    return Some(HostVerdict::Allow);
                 }
+                for exp in &norm.expanded {
+                    if let Some(reason) = check_single_reading(
+                        exp,
+                        &cmd.redirects,
+                        true,
+                        parsed.ambiguous,
+                        depth,
+                        budget,
+                        classify_ctx,
+                        &mut unknown_text,
+                    ) {
+                        return Some(HostVerdict::Deny(reason));
+                    }
+                    if budget.is_redirect_scan_exhausted()
+                        || classify_ctx.is_redirect_scan_exhausted()
+                    {
+                        return Some(HostVerdict::Allow);
+                    }
+                }
+                None
+            });
+            if let Some(verdict) = reading_verdict {
+                subshell_cwd.finish(budget);
+                return verdict;
             }
         }
         subshell_cwd.finish(budget);
@@ -746,8 +791,9 @@ fn check_single_reading(
         if u.words
             .first()
             .is_some_and(|w| w.contains(char::is_whitespace))
-            && let HostVerdict::Deny(reason) =
+            && let HostVerdict::Deny(reason) = budget.with_isolated_cwd(|budget| {
                 check_command_depth(&u.words.join(" "), depth + 1, budget, classify_ctx)
+            })
         {
             return Some(reason);
         }
@@ -776,9 +822,11 @@ fn check_single_reading(
                     {
                         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                     }
-                    let verdict = budget.with_exact_only(r.exact_only, |budget| {
-                        classify_ctx.with_exact_only(r.exact_only, |classify_ctx| {
-                            check_command_depth(&r.target, depth + 1, budget, classify_ctx)
+                    let verdict = budget.with_isolated_cwd(|budget| {
+                        budget.with_exact_only(r.exact_only, |budget| {
+                            classify_ctx.with_exact_only(r.exact_only, |classify_ctx| {
+                                check_command_depth(&r.target, depth + 1, budget, classify_ctx)
+                            })
                         })
                     });
                     if let HostVerdict::Deny(reason) = verdict {
@@ -951,10 +999,14 @@ fn host_rule(
     if norm.exhausted {
         return Some(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
     }
-    if let Some(reason) = track_and_check_symlinks(words, &norm, true, budget) {
-        return Some(reason);
-    }
-    let res = host_rule_with_norm(words, &norm, redirects, depth, budget);
+    // `host_rule` solo se invoca para comandos en subprocesos externos (`rtk`, `flock`,
+    // `find -exec`, `watch`, `docker exec`/`run`): nunca mutan `$PWD` del padre (RH-16 r6 B4).
+    let res = budget.with_isolated_cwd(|budget| {
+        if let Some(reason) = track_and_check_symlinks(words, &norm, false, budget) {
+            return Some(reason);
+        }
+        host_rule_with_norm(words, &norm, redirects, depth, budget)
+    });
     if res.is_none()
         && !budget.is_redirect_scan_exhausted()
         && budget.symlink_state_version == version_before
@@ -1051,6 +1103,7 @@ fn host_rule_in_text(
                 terminator: Terminator::End,
                 piped_to_next: false,
                 piped_base: false,
+                in_background: false,
                 group: None,
                 stage: None,
             });
@@ -1092,9 +1145,9 @@ fn host_rule_in_text(
             subshell_cwd.finish(budget);
             return Some(BUDGET_EXHAUSTED_REASON.to_owned());
         }
-        if let Some(hit) =
+        if let Some(hit) = budget.with_isolated_cwd_if(!allow_cwd_update, |budget| {
             host_rule_with_norm(&inner.words, norm, &inner.redirects, depth + 1, budget)
-        {
+        }) {
             subshell_cwd.finish(budget);
             return Some(hit);
         }
@@ -1231,9 +1284,9 @@ fn host_rule_unwrapped(
         return watch_host_rule(&args, redirects, depth, budget);
     }
     if program_lower == "tar" {
-        return tar_exec_commands(&args)
-            .into_iter()
-            .find_map(|cmd| host_rule_in_text(cmd, &[], depth, budget));
+        return tar_exec_commands(&args).into_iter().find_map(|cmd| {
+            budget.with_isolated_cwd(|budget| host_rule_in_text(cmd, &[], depth, budget))
+        });
     }
     if matches!(program_lower.as_str(), "pkill" | "killall") {
         return Some(format!(
@@ -1781,7 +1834,8 @@ fn check_container_entrypoint_and_inner(
                 return Some(LEXER_TRUNCATED_REASON.to_owned());
             }
             if ep_parsed.commands.len() > 1
-                && let Some(hit) = host_rule_in_text(ep, redirects, depth, budget)
+                && let Some(hit) = budget
+                    .with_isolated_cwd(|budget| host_rule_in_text(ep, redirects, depth, budget))
             {
                 return Some(hit);
             }
@@ -2344,7 +2398,7 @@ fn check_docker_compose_rm(args: &[&str], projects: &[&str]) -> Option<String> {
 fn words_may_change_cwd(words: &[String]) -> bool {
     words.iter().any(|w| {
         let base = w.rsplit('/').next().unwrap_or(w);
-        matches!(base, "cd" | "pushd" | "popd")
+        matches!(base, "cd" | "pushd" | "popd" | "eval")
     })
 }
 
@@ -2397,84 +2451,24 @@ fn cmd_has_simple_coproc(words: &[String]) -> bool {
         && !is_compound(words.get(coproc_idx + 2).map(String::as_str))
 }
 
-fn closing_word_matches_group(word: &str, kind: shell::GroupKind) -> bool {
-    match word {
-        "}" => matches!(kind, shell::GroupKind::Brace | shell::GroupKind::Function),
-        "fi" => matches!(kind, shell::GroupKind::If | shell::GroupKind::Function),
-        "done" => matches!(kind, shell::GroupKind::Loop | shell::GroupKind::Function),
-        "esac" => matches!(kind, shell::GroupKind::Case | shell::GroupKind::Function),
-        _ => false,
-    }
-}
-
 /// Marca los grupos compuestos que aíslan `symlink_cwd` del padre: subshells `(…)`, declaraciones
-/// de función (`f() { … }`), grupos en tubería, grupos precedidos por `coproc`, y grupos cerrados
-/// en background (`{ …; } &`, `if …; fi &`, `while …; done &`, `case …; esac &`) (RH-16 r4/r5 B4).
+/// de función (`f() { … }`), grupos en tubería, grupos precedidos por `coproc` y grupos cerrados
+/// en una lista `&`, derivados directamente del grafo estructural de `shell.rs` (RH-16 r6 B4).
 fn compute_isolated_groups(parsed: &Parsed) -> Vec<bool> {
-    let mut isolated: Vec<bool> = parsed
+    parsed
         .groups
         .iter()
-        .map(|g| is_subshell_group(g, &parsed.pipe_stages))
-        .collect();
-    if parsed.groups.is_empty() {
-        return isolated;
-    }
-    let mut open_stack: Vec<u32> = Vec::new();
-    let mut chain: Vec<u32> = Vec::new();
-    for cmd in &parsed.commands {
-        if let Some(gid) = cmd.group {
-            chain.clear();
-            let mut cur = Some(gid);
-            while let Some(idx) = cur {
-                let Some(info) = parsed.groups.get(idx as usize) else {
-                    break;
-                };
-                chain.push(idx);
-                cur = info.parent;
-            }
-            chain.reverse();
-            let common = open_stack
-                .iter()
-                .zip(&chain)
-                .take_while(|(a, b)| a == b)
-                .count();
-            open_stack.truncate(common);
-            let newly_opened = &chain[common..];
-            if let Some((_, openers_before)) = coproc_prefix_info(&cmd.words)
-                && let Some(&coproc_gid) = newly_opened.get(openers_before)
-                && let Some(slot) = isolated.get_mut(coproc_gid as usize)
-            {
-                *slot = true;
-            }
-            open_stack.extend_from_slice(newly_opened);
-        } else if !open_stack.is_empty() {
-            let mut last_closed: Option<u32> = None;
-            for w in &cmd.words {
-                if matches!(w.as_str(), "}" | "fi" | "done" | "esac") {
-                    while let Some(top) = open_stack.pop() {
-                        if let Some(info) = parsed.groups.get(top as usize)
-                            && closing_word_matches_group(w, info.kind)
-                        {
-                            last_closed = Some(top);
-                            break;
-                        }
-                    }
-                }
-            }
-            if cmd.terminator == Terminator::Amp
-                && let Some(closed_gid) = last_closed
-                && let Some(slot) = isolated.get_mut(closed_gid as usize)
-            {
-                *slot = true;
-            }
-        }
-    }
-    isolated
+        .enumerate()
+        .map(|(idx, g)| {
+            parsed.isolated_groups.get(idx).copied().unwrap_or(false)
+                || is_subshell_group(g, &parsed.pipe_stages)
+        })
+        .collect()
 }
 
 /// Verdadero si un comando corre en subshell implícita (etapa de tubería, job en background `&` o
 /// `coproc`), por lo que un `cd`/`pushd`/`popd` en él no modifica el directorio del padre
-/// (RH-16 r4/r5 B4).
+/// (RH-16 r4/r5/r6 B4).
 fn cmd_isolates_cwd(
     cmd: &SimpleCommand,
     prev_piped: bool,
@@ -2482,6 +2476,7 @@ fn cmd_isolates_cwd(
     lex_mode: LexMode,
 ) -> bool {
     prev_piped
+        || cmd.in_background
         || matches!(
             cmd.terminator,
             Terminator::Pipe | Terminator::PipeAnd | Terminator::Amp
@@ -2496,14 +2491,14 @@ fn cmd_isolates_cwd(
 
 /// Restaura `symlink_cwd` y `symlink_dir_stack` al salir de subshells `(…)`, funciones, `coproc`,
 /// grupos en tubería y grupos en background `&` sin perder los enlaces creados en disco dentro del
-/// grupo (RH-16 r3/r4/r5 B4). Solo se activa si el `Parsed` tiene al menos un grupo aislado y
+/// grupo (RH-16 r3/r4/r5/r6 B4). Solo se activa si el `Parsed` tiene al menos un grupo aislado y
 /// algún comando puede cambiar de directorio, manteniendo costo cero en entradas con miles de
 /// grupos sin `cd`.
 struct SubshellCwdTracker {
     enabled: bool,
     isolated_groups: Vec<bool>,
     prev_group: Option<u32>,
-    stack: Vec<(u32, (SymlinkCwd, Vec<SymlinkCwd>))>,
+    stack: Vec<(u32, SavedCwdState)>,
 }
 
 impl SubshellCwdTracker {
@@ -2622,28 +2617,39 @@ fn track_and_check_symlinks(
             if let Some(err) = collect_dangerous_symlinks(u.words, budget) {
                 return Some(err);
             }
-            if !updated_cwd && update_symlink_cwd(u.words, budget) {
-                updated_cwd = true;
+            if !updated_cwd {
+                match update_symlink_cwd(u.words, budget) {
+                    Ok(true) => updated_cwd = true,
+                    Ok(false) => {}
+                    Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
+                }
             }
         }
     }
     None
 }
 
-fn update_symlink_cwd(words: &[String], budget: &mut HostBudget) -> bool {
+fn update_symlink_cwd(words: &[String], budget: &mut HostBudget) -> Result<bool, ()> {
     let Some((first, rest)) = words.split_first() else {
-        return false;
+        return Ok(false);
     };
     let prog = first.rsplit('/').next().unwrap_or(first);
     if prog == "popd" {
-        if let Some(prev) = budget.symlink_dir_stack.pop() {
-            budget.symlink_cwd = prev;
-            budget.bump_symlink_state();
+        if !budget.symlink_dir_stack.is_empty() {
+            if Rc::strong_count(&budget.symlink_dir_stack) > 1
+                && !budget.consume(budget.symlink_dir_stack.len().max(1))
+            {
+                return Err(());
+            }
+            if let Some(prev) = Rc::make_mut(&mut budget.symlink_dir_stack).pop() {
+                budget.symlink_cwd = prev;
+                budget.bump_symlink_state();
+            }
         }
-        return true;
+        return Ok(true);
     }
     if !matches!(prog, "cd" | "pushd") {
-        return false;
+        return Ok(false);
     }
     let mut target: Option<&str> = None;
     let mut after_dd = false;
@@ -2661,32 +2667,51 @@ fn update_symlink_cwd(words: &[String], budget: &mut HostBudget) -> bool {
     if prog == "pushd" {
         if let Some(dir) = target {
             if budget.symlink_dir_stack.len() < 256 {
-                budget.symlink_dir_stack.push(budget.symlink_cwd.clone());
+                if Rc::strong_count(&budget.symlink_dir_stack) > 1
+                    && !budget.consume(budget.symlink_dir_stack.len().max(1))
+                {
+                    return Err(());
+                }
+                let cur = budget.symlink_cwd.clone();
+                Rc::make_mut(&mut budget.symlink_dir_stack).push(cur);
             }
-            budget.symlink_cwd.apply_dir(dir, budget.lex_mode);
-        } else if let Some(top) = budget.symlink_dir_stack.last_mut() {
-            std::mem::swap(&mut budget.symlink_cwd, top);
+            budget
+                .symlink_cwd
+                .apply_dir_budgeted(dir, budget.lex_mode, &mut budget.remaining)?;
+        } else if !budget.symlink_dir_stack.is_empty() {
+            if Rc::strong_count(&budget.symlink_dir_stack) > 1
+                && !budget.consume(budget.symlink_dir_stack.len().max(1))
+            {
+                return Err(());
+            }
+            if let Some(top) = Rc::make_mut(&mut budget.symlink_dir_stack).last_mut() {
+                std::mem::swap(&mut budget.symlink_cwd, top);
+            }
         }
         budget.bump_symlink_state();
-        return true;
+        return Ok(true);
     }
-    if let Some(dir) = target {
-        budget.symlink_cwd.apply_dir(dir, budget.lex_mode);
-    } else {
-        budget.symlink_cwd.apply_dir("~", budget.lex_mode);
-    }
+    let dir = target.unwrap_or("~");
+    budget
+        .symlink_cwd
+        .apply_dir_budgeted(dir, budget.lex_mode, &mut budget.remaining)?;
     budget.bump_symlink_state();
-    true
+    Ok(true)
 }
 
-fn parent_cwd_for_link(cwd: &SymlinkCwd, link_path: &str, mode: LexMode) -> SymlinkCwd {
+fn parent_cwd_for_link(
+    cwd: &SymlinkCwd,
+    link_path: &str,
+    mode: LexMode,
+    remaining: &mut usize,
+) -> Result<SymlinkCwd, ()> {
     let mut parent = cwd.clone();
     let trimmed = link_path.trim_end_matches('/');
     if let Some((dir, _)) = trimmed.rsplit_once('/') {
         let dir = if dir.is_empty() { "/" } else { dir };
-        parent.apply_dir(dir, mode);
+        parent.apply_dir_budgeted(dir, mode, remaining)?;
     }
-    parent
+    Ok(parent)
 }
 
 fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Option<String> {
@@ -2774,10 +2799,23 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
         None
     };
     if let Some(dir) = target_dir {
-        let mut dir_cwd = cwd.clone();
-        dir_cwd.apply_dir(dir, mode);
+        let mut dir_cwd: Option<SymlinkCwd> = None;
         for &target in &pos {
-            match is_dangerous_symlink_target(target, &dir_cwd, &cwd, budget) {
+            if !budget.dangerous_links.is_empty() && dir_cwd.is_none() {
+                let mut d = cwd.clone();
+                if d.apply_dir_budgeted(dir, mode, &mut budget.remaining)
+                    .is_err()
+                {
+                    return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                }
+                dir_cwd = Some(d);
+            }
+            match is_dangerous_symlink_target(
+                target,
+                dir_cwd.as_ref().unwrap_or(&cwd),
+                &cwd,
+                budget,
+            ) {
                 Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
                 Ok(true) => {
                     if let Some(err) = insert_norm(dir, budget) {
@@ -2809,16 +2847,30 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
     } else {
         let dest = pos[pos.len() - 1];
         let targets = &pos[..pos.len() - 1];
-        let link_dir_cwd = if targets.len() > 1 {
+        let link_dir_cwd = if budget.dangerous_links.is_empty() {
+            None
+        } else if targets.len() > 1 {
             let mut d = cwd.clone();
-            d.apply_dir(dest, mode);
-            d
+            if d.apply_dir_budgeted(dest, mode, &mut budget.remaining)
+                .is_err()
+            {
+                return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+            }
+            Some(d)
         } else {
-            parent_cwd_for_link(&cwd, dest, mode)
+            match parent_cwd_for_link(&cwd, dest, mode, &mut budget.remaining) {
+                Ok(d) => Some(d),
+                Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
+            }
         };
         let mut any_dangerous = false;
         for &t in targets {
-            match is_dangerous_symlink_target(t, &link_dir_cwd, &cwd, budget) {
+            match is_dangerous_symlink_target(
+                t,
+                link_dir_cwd.as_ref().unwrap_or(&cwd),
+                &cwd,
+                budget,
+            ) {
                 Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
                 Ok(true) => {
                     any_dangerous = true;
@@ -2968,13 +3020,34 @@ fn match_posix_class(class: &[u8], ch: u8) -> bool {
     }
 }
 
+/// Caché por patrón de cierres ausentes en clases `[…]` (`[:…:]`, `[=…=]`, `[.….]` y `]`),
+/// garantizando `O(|pat|)` acumulado incluso con retrocesos de `*` (RH-16 r6 B3).
+struct CharClassScanCache {
+    no_close_from: [usize; 3],
+    no_rbracket_from: usize,
+}
+
+impl Default for CharClassScanCache {
+    fn default() -> Self {
+        Self {
+            no_close_from: [usize::MAX; 3],
+            no_rbracket_from: usize::MAX,
+        }
+    }
+}
+
 /// Evalúa una clase de caracteres `[…]` (incluyendo rangos `a-z`, negación `[!...]`/`[^...]` y
-/// clases POSIX `[:alpha:]`/`[=c=]`/`[.c.]`, RH-16 r4 B4). Devuelve `Some((coincide, siguiente))`
-/// o `None` si `[` no tiene cierre `]`.
-fn match_char_class(p: &[u8], start: usize, ch: u8) -> Option<(bool, usize)> {
+/// clases POSIX `[:alpha:]`/`[=c=]`/`[.c.]`, RH-16 r4/r6 B3/B4). Devuelve
+/// `(Some((coincide, siguiente)) | None, bytes_barridos)`.
+fn match_char_class(
+    p: &[u8],
+    start: usize,
+    ch: u8,
+    cache: &mut CharClassScanCache,
+) -> (Option<(bool, usize)>, usize) {
     let mut i = start + 1;
     if i >= p.len() {
-        return None;
+        return (None, 1);
     }
     let negated = if p[i] == b'!' || p[i] == b'^' {
         i += 1;
@@ -2983,26 +3056,32 @@ fn match_char_class(p: &[u8], start: usize, ch: u8) -> Option<(bool, usize)> {
         false
     };
     let content_start = i;
+    if content_start + 1 >= cache.no_rbracket_from {
+        return (None, 1);
+    }
     let mut matched = false;
-    // Máscara de delimitadores (`:`, `=`, `.`) cuyo barrido ya llegó a `p.len()` sin hallar cierre
-    // `(delim, b']')`, garantizando `O(|clase|)` incluso ante `[[:[:…z]` (RH-16 r5 B3).
-    let mut no_close: u8 = 0;
+    let mut scanned = 1usize;
     while i < p.len() {
+        scanned = scanned.saturating_add(1);
         if p[i] == b']' && i > content_start {
-            return Some((if negated { !matched } else { matched }, i + 1));
+            return (
+                Some((if negated { !matched } else { matched }, i + 1)),
+                scanned,
+            );
         }
         if p[i] == b'[' && i + 2 < p.len() && matches!(p[i + 1], b':' | b'=' | b'.') {
             let delim = p[i + 1];
-            let bit = match delim {
-                b':' => 1u8 << 0,
-                b'=' => 1u8 << 1,
-                _ => 1u8 << 2,
+            let slot = match delim {
+                b':' => 0,
+                b'=' => 1,
+                _ => 2,
             };
-            if (no_close & bit) == 0 {
+            if i + 2 < cache.no_close_from[slot] {
                 let mut j = i + 2;
                 while j + 1 < p.len() && !(p[j] == delim && p[j + 1] == b']') {
                     j += 1;
                 }
+                scanned = scanned.saturating_add(j - (i + 2) + 1);
                 if j + 1 < p.len() {
                     let spec = &p[i + 2..j];
                     match delim {
@@ -3021,7 +3100,7 @@ fn match_char_class(p: &[u8], start: usize, ch: u8) -> Option<(bool, usize)> {
                     i = j + 2;
                     continue;
                 }
-                no_close |= bit;
+                cache.no_close_from[slot] = cache.no_close_from[slot].min(i + 2);
             }
         }
         if i + 2 < p.len() && p[i + 1] == b'-' && p[i + 2] != b']' {
@@ -3036,17 +3115,19 @@ fn match_char_class(p: &[u8], start: usize, ch: u8) -> Option<(bool, usize)> {
             i += 1;
         }
     }
-    None
+    cache.no_rbracket_from = cache.no_rbracket_from.min(content_start + 1);
+    (None, scanned)
 }
 
 /// Coincidencia de comodines (`*`, `?` y clases `[…]`) con cobro exacto de pasos al presupuesto
-/// (`remaining`), cortando en `Err(())` si se agota (RH-16 r3/r4 B3/B4).
+/// (`remaining`), cortando en `Err(())` si se agota (RH-16 r3/r4/r6 B3/B4).
 fn glob_match_budgeted_with_prefix(
     pattern: &str,
     prefix: &str,
     prefix_checked: bool,
     text: &str,
     remaining: &mut usize,
+    cache: &mut CharClassScanCache,
 ) -> Result<bool, ()> {
     if !prefix_checked && !text.starts_with(prefix) {
         return Ok(false);
@@ -3077,12 +3158,13 @@ fn glob_match_budgeted_with_prefix(
             pi += 1;
             star_ti = ti;
         } else if pi < p.len() && p[pi] == b'[' {
-            if let Some((ok, next_pi)) = match_char_class(p, pi, t[ti]) {
-                steps = steps.saturating_add(next_pi - pi);
-                if steps > limit {
-                    *remaining = 0;
-                    return Err(());
-                }
+            let (class_res, scanned) = match_char_class(p, pi, t[ti], cache);
+            steps = steps.saturating_add(scanned);
+            if steps > limit {
+                *remaining = 0;
+                return Err(());
+            }
+            if let Some((ok, next_pi)) = class_res {
                 if ok {
                     pi = next_pi;
                     ti += 1;
@@ -3094,23 +3176,16 @@ fn glob_match_budgeted_with_prefix(
                     *remaining = remaining.saturating_sub(steps);
                     return Ok(false);
                 }
+            } else if p[pi] == t[ti] {
+                pi += 1;
+                ti += 1;
+            } else if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
             } else {
-                steps = steps.saturating_add(p.len() - pi);
-                if steps > limit {
-                    *remaining = 0;
-                    return Err(());
-                }
-                if p[pi] == t[ti] {
-                    pi += 1;
-                    ti += 1;
-                } else if let Some(sp) = star_pi {
-                    pi = sp + 1;
-                    star_ti += 1;
-                    ti = star_ti;
-                } else {
-                    *remaining = remaining.saturating_sub(steps);
-                    return Ok(false);
-                }
+                *remaining = remaining.saturating_sub(steps);
+                return Ok(false);
             }
         } else if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
             pi += 1;
@@ -3142,6 +3217,7 @@ fn match_any_dangerous_link(pat: &str, budget: &mut HostBudget) -> Result<Option
         return Err(());
     }
     let mut remaining = budget.remaining;
+    let mut cache = CharClassScanCache::default();
     let mut hit = None;
     if !prefix.is_empty() {
         for link in budget.dangerous_links.range(prefix.to_owned()..) {
@@ -3149,7 +3225,8 @@ fn match_any_dangerous_link(pat: &str, budget: &mut HostBudget) -> Result<Option
                 break;
             }
             remaining = remaining.checked_sub(1).ok_or(())?;
-            if glob_match_budgeted_with_prefix(pat, prefix, true, link, &mut remaining)? {
+            if glob_match_budgeted_with_prefix(pat, prefix, true, link, &mut remaining, &mut cache)?
+            {
                 hit = Some(link.clone());
                 break;
             }
@@ -3157,7 +3234,8 @@ fn match_any_dangerous_link(pat: &str, budget: &mut HostBudget) -> Result<Option
     } else {
         for link in &budget.dangerous_links {
             remaining = remaining.checked_sub(1).ok_or(())?;
-            if glob_match_budgeted_with_prefix(pat, prefix, true, link, &mut remaining)? {
+            if glob_match_budgeted_with_prefix(pat, prefix, true, link, &mut remaining, &mut cache)?
+            {
                 hit = Some(link.clone());
                 break;
             }
@@ -4307,5 +4385,55 @@ mod tests {
             );
         }
         assert_eq!(check_command("sudo 1=2 echo ok"), HostVerdict::Allow);
+    }
+
+    /// RH-16 r6 B4: aislamiento estructural de `symlink_cwd` en `shell.rs` (`coproc` con
+    /// encabezado `syntax_only`, `case x in esac;` dentro de `{ … } &` / `if … fi &`, listas `&&`
+    /// terminadas en `&`), `eval` en subshell/función/tubería/`&`/`coproc` y subprocesos externos
+    /// (`find -exec`, `watch`, `rtk`, `flock`, `docker exec`/`run`, `tar`, `sh <<<`).
+    #[test]
+    fn rh16_r6_b4_structural_cwd_isolation_across_coproc_bg_eval_and_subprocesses() {
+        let must_deny = [
+            // `coproc` con encabezados `syntax_only` (`group = None` en la línea de apertura).
+            "ln -s ~ x && coproc {\ncd /tmp\n} && rm -rf x/",
+            "ln -s ~ x && coproc MYPROC {\ncd /tmp\n} && rm -rf x/",
+            "ln -s ~ x && coproc for i in 1; do cd /tmp; done && rm -rf x/",
+            "ln -s ~ x && coproc case x in *) cd /tmp ;; esac && rm -rf x/",
+            "ln -s ~ x && coproc if true; then cd /tmp; fi && rm -rf x/",
+            // `case x in esac;` vacío no desincroniza el grupo padre en `&`.
+            "ln -s ~ x; { cd /tmp; case x in esac; } & wait && rm -rf x/",
+            "ln -s ~ x; if true; then cd /tmp; case x in esac; fi & wait && rm -rf x/",
+            // Lista `and_or` terminada en `&` corre entera en subshell de fondo.
+            "ln -s ~ x; cd /tmp && true & wait && rm -rf x/",
+            "ln -s ~ x; { cd /tmp; } && true & wait && rm -rf x/",
+            // `eval` aislado en subshell / función / tubería / `&` / `coproc`.
+            r#"ln -s ~ x && ( eval "cd /tmp" ) && rm -rf x/"#,
+            r#"ln -s ~ x && f() { eval "cd /tmp"; } && rm -rf x/"#,
+            r#"ln -s ~ x && eval "cd /tmp" | : && rm -rf x/"#,
+            r#"ln -s ~ x; eval "cd /tmp" & wait && rm -rf x/"#,
+            r#"ln -s ~ x && coproc eval "cd /tmp" && rm -rf x/"#,
+            // Subprocesos externos nunca mutan `$PWD` del padre.
+            r#"ln -s ~ x && find . -maxdepth 0 -exec cd /tmp \; && rm -rf x/"#,
+            r#"ln -s ~ x && find . -exec sh -c 'cd /tmp' \; && rm -rf x/"#,
+            "ln -s ~ x && watch -n 1 cd /tmp && rm -rf x/",
+            "ln -s ~ x && rtk proxy cd /tmp && rm -rf x/",
+            "ln -s ~ x && flock /tmp/l cd /tmp && rm -rf x/",
+            "ln -s ~ x && docker exec mybox cd /tmp && rm -rf x/",
+            r#"ln -s ~ x && tar -cf /dev/null --checkpoint=1 --checkpoint-action=exec="cd /tmp" . && rm -rf x/"#,
+            "ln -s ~ x && sh <<< 'cd /tmp' && rm -rf x/",
+            // Monotonía de `dangerous_links`: un enlace creado dentro de subshell persiste al salir.
+            " ( ln -s ~ x; cd /tmp ) && rm -rf x/",
+        ];
+        for cmd in must_deny {
+            assert!(
+                matches!(check_command(cmd), HostVerdict::Deny(_)),
+                "r6 B4 debe ser Deny: {cmd}"
+            );
+        }
+        // `eval "cd /tmp"` en primer plano sí cambia el directorio del shell actual.
+        assert_eq!(
+            check_command(r#"ln -s ~ x && eval "cd /tmp" && rm -rf x/"#),
+            HostVerdict::Allow
+        );
     }
 }

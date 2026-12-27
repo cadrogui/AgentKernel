@@ -3143,3 +3143,103 @@ fn rh16_r5_b3_symlink_target_rm_and_char_class_stay_bounded() {
         );
     }
 }
+
+/// RH-16 r6 B3: las dos causas raíz cuadráticas de r5 deben terminar en < 200 ms en `--release`:
+/// 1) `match_char_class` con `[` cerrado + `[:` sin cierre bajo retroceso de `*` (`*[[:a]<zzz…>*`,
+///    187 KiB+);
+/// 2) `pushd . × 64 && ( : ) × 1k` tras `cd` largo (38,8 KiB+) con `Rc<Vec<_>>` O(1) en clones;
+/// 3) `ln -s a b × 8k` tras `cd` largo (180 KiB+) sin clonar `SymlinkCwd`.
+#[test]
+fn rh16_r6_b3_char_class_cache_and_cow_symlink_cwd_stay_sub_200ms() {
+    let limit = if cfg!(debug_assertions) {
+        MAX_EVAL_DURATION
+    } else {
+        Duration::from_millis(200)
+    };
+
+    // 1. `*[[:a]<zzz…>*` a 187 KiB+ (~192 KiB total).
+    {
+        let link_name = "b".repeat(16_000);
+        let zzz = "z".repeat(176_000);
+        let cmd = format!("ln -s / {link_name} && rm -rf '*[[:a]{zzz}*'");
+        assert!(cmd.len() >= 187 * 1024, "entrada chica: {} B", cmd.len());
+
+        let (verdict, dt) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r6 B3 *[[:a]<zzz…>* ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+        assert_eq!(
+            verdict,
+            ak_policy::host_guard::HostVerdict::Allow,
+            "RH-16 r6 B3 *[[:a]<zzz…>* benigno debe quedar en Allow"
+        );
+    }
+
+    // 2. `cd a/a/… (15k segmentos) && pushd . × 64 && ( : ) × 1k` (38,8 KiB+).
+    {
+        let mut cwd = String::with_capacity(30_000);
+        for i in 0..15_000 {
+            if i > 0 {
+                cwd.push('/');
+            }
+            cwd.push('a');
+        }
+        let mut cmd = String::with_capacity(42_000);
+        cmd.push_str("cd ");
+        cmd.push_str(&cwd);
+        for _ in 0..64 {
+            cmd.push_str(" && pushd .");
+        }
+        for _ in 0..1_000 {
+            cmd.push_str(" && ( : )");
+        }
+        assert!(cmd.len() >= 39_500, "entrada chica: {} B", cmd.len());
+
+        let (verdict, dt) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r6 B3 pushd + subshells ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+        assert_eq!(
+            verdict,
+            ak_policy::host_guard::HostVerdict::Allow,
+            "RH-16 r6 B3 pushd + subshells benigno debe quedar en Allow"
+        );
+    }
+
+    // 3. `cd a/a/… (40k segmentos) && ln -s a b × 8k` (180 KiB+).
+    {
+        let mut cwd = String::with_capacity(80_000);
+        for i in 0..40_000 {
+            if i > 0 {
+                cwd.push('/');
+            }
+            cwd.push('a');
+        }
+        let mut cmd = String::with_capacity(200_000);
+        cmd.push_str("cd ");
+        cmd.push_str(&cwd);
+        for _ in 0..8_100 {
+            cmd.push_str(" && ln -s a b");
+        }
+        assert!(cmd.len() >= 180 * 1024, "entrada chica: {} B", cmd.len());
+
+        let (verdict, dt) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r6 B3 cd largo + ln -s a b × 8k ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+        assert_eq!(
+            verdict,
+            ak_policy::host_guard::HostVerdict::Allow,
+            "RH-16 r6 B3 cd largo + ln -s a b benigno debe quedar en Allow"
+        );
+    }
+}

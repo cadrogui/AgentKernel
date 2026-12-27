@@ -6515,6 +6515,7 @@ fn nested_with_redirects(
                 terminator: crate::shell::Terminator::End,
                 piped_to_next: false,
                 piped_base: false,
+                in_background: false,
                 group: None,
                 stage: None,
             });

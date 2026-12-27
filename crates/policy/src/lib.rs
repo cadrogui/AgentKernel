@@ -2720,6 +2720,7 @@ mod legacy_veto_tests {
                         truncated: false,
                         ambiguous: parsed_raw.ambiguous,
                         groups: Vec::new(),
+                        isolated_groups: Vec::new(),
                         pipe_stages: Vec::new(),
                     };
                     let single_text = sc.words.join(" ");
