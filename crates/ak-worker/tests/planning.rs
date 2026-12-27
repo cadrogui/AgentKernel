@@ -26,6 +26,8 @@ fn planning_setup() -> (Setup, tempfile::TempDir) {
         "# Rol FIXTURE del planner.\n\
          name = \"planner\"\n\
          tools = [\"Read\"]\n\
+         [planning]\n\
+         target_roles = [\"dev\"]\n\
          [[profiles]]\n\
          name = \"planner-subscription\"\n\
          harness = \"claude_code_cli\"\n\
@@ -316,4 +318,134 @@ async fn a_plan_over_the_cap_is_rejected_and_the_retry_can_fit(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(created, Some(1));
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn planner_without_target_roles_fails_closed_at_startup(pool: PgPool) {
+    for toml_body in [
+        // Falta `[planning]`.
+        "name = \"planner\"\n\
+         tools = [\"Read\"]\n\
+         [[profiles]]\n\
+         name = \"planner-subscription\"\n\
+         harness = \"claude_code_cli\"\n\
+         provider = \"subscription\"\n\
+         model = \"claude-sonnet-5-5\"\n\
+         max_turns = 10\n",
+        // `[planning].target_roles` vacío.
+        "name = \"planner\"\n\
+         tools = [\"Read\"]\n\
+         [planning]\n\
+         target_roles = []\n\
+         [[profiles]]\n\
+         name = \"planner-subscription\"\n\
+         harness = \"claude_code_cli\"\n\
+         provider = \"subscription\"\n\
+         model = \"claude-sonnet-5-5\"\n\
+         max_turns = 10\n",
+    ] {
+        let (s, _plans) = planning_setup();
+        std::fs::write(s.roles.path().join("planner.toml"), toml_body).unwrap();
+        let err = ak_worker::Worker::new(
+            s.config.clone(),
+            common::app_pool(&pool).await,
+            ak_scheduler::Metrics::new().unwrap(),
+        )
+        .await
+        .err()
+        .expect("un planner sin target_roles debe fallar cerrado al arrancar");
+        assert!(
+            err.to_string().contains("target_roles"),
+            "error inesperado: {err}"
+        );
+    }
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn plan_assigning_role_outside_target_roles_is_rejected(pool: PgPool) {
+    let (s, plans) = planning_setup();
+    // Cargamos un segundo rol (`sre`) en `roles_dir`, pero `planner.toml` solo habilita `dev`
+    // en `[planning].target_roles`.
+    std::fs::write(
+        s.roles.path().join("sre.toml"),
+        "name = \"sre\"\n\
+         tools = [\"Read\"]\n\
+         [[profiles]]\n\
+         name = \"sre-subscription\"\n\
+         harness = \"claude_code_cli\"\n\
+         provider = \"subscription\"\n\
+         model = \"claude-sonnet-5-5\"\n\
+         max_turns = 10\n",
+    )
+    .unwrap();
+    // Intento 1: asigna a `sre` (cargado, pero fuera de `target_roles`) → rechazado.
+    // Intento 2: corrige a `dev` (en `target_roles`) → aceptado.
+    write_plan(
+        plans.path(),
+        1,
+        &plan_json(json!([
+            {"title": "Tocar infra", "body": "b", "acceptance": ["ok"], "role": "sre"}
+        ])),
+    );
+    write_plan(
+        plans.path(),
+        2,
+        &plan_json(json!([
+            {"title": "Ajustar código", "body": "b", "acceptance": ["ok"], "role": "dev"}
+        ])),
+    );
+    let objective = objective(&pool, 100.0).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+
+    let reports = w.run_until_idle().await.unwrap();
+    let roles: Vec<&str> = reports.iter().map(|r| r.role.as_str()).collect();
+    assert_eq!(roles, vec![PLANNER, PLANNER, "dev"], "{reports:?}");
+
+    let first = std::fs::read_to_string(plans.path().join("stdin-1")).unwrap();
+    assert!(
+        first.contains("Roles válidos: dev."),
+        "el brief solo debe ofrecer target_roles: {first}"
+    );
+    assert!(
+        !first.contains("Roles válidos: dev, sre"),
+        "sre no está en target_roles: {first}"
+    );
+    let second = std::fs::read_to_string(plans.path().join("stdin-2")).unwrap();
+    assert!(
+        second.contains(r#"\"sre\" no es un rol válido (válidos: dev)"#),
+        "el rechazo por rol fuera de target_roles debe llegar a L2: {second}"
+    );
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM issues WHERE role = 'sre'").await,
+        0
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    let created: Option<i32> =
+        sqlx::query_scalar("SELECT issues_created FROM objective_plans WHERE objective_id = $1")
+            .bind(objective)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(created, Some(1));
+}
+
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn planner_missing_from_roles_fails_closed_at_startup(pool: PgPool) {
+    let (mut s, _plans) = planning_setup();
+    s.config.planning = Some(PlanningConfig {
+        role: "planner_inexistente".into(),
+        limits: PlanningLimits::new(3600, 5, 3).unwrap(),
+    });
+    let err = ak_worker::Worker::new(
+        s.config.clone(),
+        common::app_pool(&pool).await,
+        ak_scheduler::Metrics::new().unwrap(),
+    )
+    .await
+    .err()
+    .expect("un AK_PLANNING_ROLE que no existe en roles debe fallar cerrado al arrancar");
+    assert!(
+        err.to_string().contains("planner_inexistente"),
+        "error inesperado: {err}"
+    );
 }

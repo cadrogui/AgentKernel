@@ -238,6 +238,23 @@ pub async fn get(
     row.as_ref().map(decode).transpose()
 }
 
+/// El objetivo del tenant con su fila bloqueada hasta el fin de la transacción (`FOR UPDATE`).
+/// `None` si no existe o es de otro tenant.
+pub async fn get_for_update_in_tenant(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    id: Uuid,
+) -> Result<Option<ObjectiveRecord>, StoreError> {
+    let row = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM objectives WHERE id = $1 AND tenant_id = $2 FOR UPDATE"
+    ))
+    .bind(id)
+    .bind(tenant.as_uuid())
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(decode).transpose()
+}
+
 /// El objetivo con su fila bloqueada hasta el fin de la transacción (sin filtro de tenant: lo
 /// usa el plano de control).
 pub async fn get_for_update(

@@ -360,6 +360,7 @@ impl Api {
             operator: Some(pool.clone()),
             traces: None,
             metrics: None,
+            objective_max_issues: None,
         })
         .layer(axum::middleware::from_fn(
             move |request: Request, next: Next| {

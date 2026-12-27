@@ -52,6 +52,9 @@ pub struct ApiState {
     pub operator: Option<PgPool>,
     /// Métricas Prometheus compartidas con `ak-server` (ADR-0075 §8: `platform_halted{tenant}`).
     pub metrics: Option<ak_telemetry::Metrics>,
+    /// Cupo de issues activos por objetivo (`AK_PLANNING_MAX_ISSUES`, RH-22). `None` usa el
+    /// valor por defecto de [`ak_domain::PlanningLimits`] (10).
+    pub objective_max_issues: Option<u32>,
 }
 
 #[derive(OpenApi)]

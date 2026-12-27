@@ -47,6 +47,26 @@ pub struct PlanningConfig {
 }
 
 impl PlanningConfig {
+    /// Lee y valida `AK_PLANNING_MAX_ISSUES` (`1..=25`, default 10) independientemente de
+    /// `AK_PLANNING_ROLE` (RH-22). Error: `("AK_PLANNING_MAX_ISSUES", valor)`.
+    pub fn max_issues_from_lookup(
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<u32, (&'static str, String)> {
+        let Some(raw) = get("AK_PLANNING_MAX_ISSUES")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        else {
+            return Ok(PlanningLimits::default().max_issues);
+        };
+        let parsed = raw
+            .parse::<u32>()
+            .map_err(|_| ("AK_PLANNING_MAX_ISSUES", raw.clone()))?;
+        if !(1..=ak_domain::MAX_ISSUES_CEILING).contains(&parsed) {
+            return Err(("AK_PLANNING_MAX_ISSUES", raw));
+        }
+        Ok(parsed)
+    }
+
     /// `AK_PLANNING_ROLE` (sin ella, la planificación está apagada), `AK_PLANNING_MIN_INTERVAL_SECS`
     /// (3600, 60..=604800), `AK_PLANNING_MAX_PLANS` (5, 1..=20) y `AK_PLANNING_MAX_ISSUES`
     /// (10, 1..=25). Error: `(variable, valor)`.
@@ -69,15 +89,11 @@ impl PlanningConfig {
         };
         let interval = number("AK_PLANNING_MIN_INTERVAL_SECS", 3600)?;
         let plans = number("AK_PLANNING_MAX_PLANS", 5)?;
-        let issues = number("AK_PLANNING_MAX_ISSUES", 10)?;
+        let issues = Self::max_issues_from_lookup(get)?;
         let as_u32 =
             |name: &'static str, n: i64| u32::try_from(n).map_err(|_| (name, n.to_string()));
-        let limits = PlanningLimits::new(
-            interval,
-            as_u32("AK_PLANNING_MAX_PLANS", plans)?,
-            as_u32("AK_PLANNING_MAX_ISSUES", issues)?,
-        )
-        .map_err(|msg| ("AK_PLANNING_*", msg))?;
+        let limits = PlanningLimits::new(interval, as_u32("AK_PLANNING_MAX_PLANS", plans)?, issues)
+            .map_err(|msg| ("AK_PLANNING_*", msg))?;
         Ok(Some(Self { role, limits }))
     }
 }
@@ -329,6 +345,9 @@ pub struct PlanVerdict<'a> {
     pub passed: bool,
     pub verdict: Value,
     pub plan: Option<&'a ValidPlan>,
+    /// Roles destino permitidos para el planner (`[planning].target_roles`, RH-22).
+    /// Vacío o un rol fuera de la lista falla cerrado también en `apply_plan`.
+    pub allowed_roles: &'a [String],
     /// Tope de issues activos del objetivo (`AK_PLANNING_MAX_ISSUES`).
     pub max_issues: u32,
 }
@@ -370,7 +389,7 @@ impl Scheduler {
         verdict: PlanVerdict<'_>,
     ) -> Result<PlanningRecorded, SchedulerError> {
         let mut tx = self.pool.begin().await?;
-        issues::get_for_update(&mut tx, issue_id).await?;
+        let planning_issue = issues::get_for_update(&mut tx, issue_id).await?;
         if !verifications::take_lease(&mut tx, run_id).await? {
             tx.rollback().await?;
             return Err(SchedulerError::VerificationLost { run_id });
@@ -391,7 +410,14 @@ impl Scheduler {
             let objective = objectives::get_for_update(&mut tx, plan.objective_id).await?;
             if objective.status == ObjectiveStatus::Active {
                 match self
-                    .apply_plan(&mut tx, &plan, valid, verdict.max_issues)
+                    .apply_plan(
+                        &mut tx,
+                        &plan,
+                        &planning_issue.role,
+                        valid,
+                        verdict.allowed_roles,
+                        verdict.max_issues,
+                    )
                     .await?
                 {
                     Ok(applied) => (created, reused) = applied,
@@ -479,46 +505,117 @@ impl Scheduler {
         })
     }
 
-    /// Crea los issues del plan. `Err` con los errores si no entra en el cupo del objetivo
-    /// (nada se escribe: quien llama descarta la transacción al fallar el veredicto).
+    /// Crea los issues del plan. `Err` con los errores si algún rol no está en `allowed_roles`
+    /// o coincide con el rol planner, si algún issue reutilizado no coincide en rol/objetivo, si
+    /// alguna dependencia tiene índice inválido (`dep >= position`) o apunta a un issue reutilizado
+    /// que no está `done` (RH-22), o si no entra en el cupo del objetivo (nada se escribe: quien
+    /// llama descarta la aplicación al fallar el veredicto).
     #[allow(clippy::type_complexity)]
     async fn apply_plan(
         &self,
         tx: &mut PgConnection,
         plan: &planning::PlanRecord,
+        planner_role: &str,
         valid: &ValidPlan,
+        allowed_roles: &[String],
         max_issues: u32,
     ) -> Result<Result<(Vec<IssueId>, Vec<IssueId>), Vec<String>>, SchedulerError> {
+        let mut errors = Vec::new();
+        if allowed_roles.is_empty() {
+            errors.push(
+                "roles: el rol planner no tiene roles destino configurados (`target_roles` vacío)"
+                    .to_owned(),
+            );
+        }
+        for (position, issue) in valid.issues.iter().enumerate() {
+            if issue.role == planner_role {
+                errors.push(format!(
+                    "issues[{position}].role: un issue planificado no puede ser del rol planner {planner_role:?}"
+                ));
+            } else if !allowed_roles.is_empty() && !allowed_roles.contains(&issue.role) {
+                errors.push(format!(
+                    "issues[{position}].role: {:?} no está en target_roles ({})",
+                    issue.role,
+                    allowed_roles.join(", ")
+                ));
+            }
+        }
         let fingerprint = |slug: &str| format!("plan:{}:{slug}", plan.objective_id);
-        // Posición → issue (nuevo o reutilizado).
-        let mut existing: Vec<Option<IssueId>> = Vec::with_capacity(valid.issues.len());
+        // Posición → issue existente reutilizado (con su estado real).
+        let mut existing: Vec<Option<issues::IssueRecord>> = Vec::with_capacity(valid.issues.len());
         for issue in &valid.issues {
             let found =
                 issues::find_active_by_fingerprint(tx, plan.tenant_id, &fingerprint(&issue.slug()))
                     .await?;
-            existing.push(found.map(|i| i.id));
+            existing.push(found);
+        }
+        for (position, (issue, found)) in valid.issues.iter().zip(&existing).enumerate() {
+            if let Some(record) = found {
+                if record.role != issue.role {
+                    errors.push(format!(
+                        "issues[{position}]: el issue reutilizado ({:?}) tiene rol {:?} y el plan pide {:?}",
+                        record.title, record.role, issue.role
+                    ));
+                } else if record.role == planner_role || !allowed_roles.contains(&record.role) {
+                    errors.push(format!(
+                        "issues[{position}]: el rol {:?} del issue reutilizado ({:?}) no está permitido",
+                        record.role, record.title
+                    ));
+                }
+                if record.objective_id != Some(plan.objective_id) {
+                    errors.push(format!(
+                        "issues[{position}]: el issue reutilizado ({:?}) pertenece a otro objetivo ({:?}, esperado {:?})",
+                        record.title, record.objective_id, plan.objective_id
+                    ));
+                }
+            }
+        }
+        // RH-22: valida índices de dependencia (`dep < position`) y rechaza dependencias sobre
+        // issues reutilizados que no estén `done` (falla cerrado, sin panic ni hijos parciales).
+        for (position, issue) in valid.issues.iter().enumerate() {
+            for &dep in &issue.depends_on {
+                if dep >= position {
+                    errors.push(format!(
+                        "issues[{position}].depends_on: dependencia inválida {dep} (debe ser < {position})"
+                    ));
+                    continue;
+                }
+                if let Some(reused_dep) = existing.get(dep).and_then(Option::as_ref)
+                    && reused_dep.state != IssueState::Done
+                {
+                    errors.push(format!(
+                        "issues[{position}].depends_on: depende del issue reutilizado \
+                         issues[{dep}] ({:?}), que está en estado {:?} y no en done",
+                        reused_dep.title, reused_dep.state
+                    ));
+                }
+            }
         }
         // Un huérfano que se reutiliza vuelve a ocupar cupo: cuenta como nuevo.
         let mut new_count = existing.iter().filter(|e| e.is_none()).count();
-        for id in existing.iter().flatten() {
-            if planning::is_orphan(tx, *id).await? {
+        for record in existing.iter().flatten() {
+            if planning::is_orphan(tx, record.id).await? {
                 new_count += 1;
             }
         }
         let active = planning::active_linked_issues(tx, plan.objective_id).await?;
         let total = i64::try_from(new_count).unwrap_or(i64::MAX) + active;
         if total > i64::from(max_issues) {
-            return Ok(Err(vec![format!(
+            errors.push(format!(
                 "issues: el objetivo ya tiene {active} issues activos; con {new_count} nuevos \
                  suma {total} y el tope es {max_issues}"
-            )]));
+            ));
+        }
+        if !errors.is_empty() {
+            return Ok(Err(errors));
         }
         let mut ids: Vec<IssueId> = Vec::with_capacity(valid.issues.len());
         let mut created = Vec::new();
         let mut reused = Vec::new();
         let mut orphans = Vec::new();
         for (position, issue) in valid.issues.iter().enumerate() {
-            if let Some(id) = existing[position] {
+            if let Some(record) = &existing[position] {
+                let id = record.id;
                 ids.push(id);
                 reused.push(id);
                 // Un huérfano (dependencia `failed`) que el plan vuelve a pedir despierta ahora.
@@ -550,7 +647,8 @@ impl Scheduler {
                 },
             )
             .await?;
-            // Una dependencia de un issue reutilizado no se registra: ya está en curso.
+            // Todas las dependencias sobre issues reutilizados no-`done` ya fueron rechazadas
+            // arriba; las dependencias restantes corresponden a issues nuevos de este plan.
             let depends_on: Vec<Uuid> = issue
                 .depends_on
                 .iter()
@@ -684,4 +782,43 @@ pub async fn brief(
         roles.join(", ")
     ));
     Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v).to_owned())
+        }
+    }
+
+    #[test]
+    fn max_issues_from_lookup_validates_independently_of_planning_role() {
+        // Sin variables: default (10).
+        assert_eq!(PlanningConfig::max_issues_from_lookup(lookup(&[])), Ok(10));
+        assert_eq!(
+            PlanningConfig::max_issues_from_lookup(lookup(&[("AK_PLANNING_MAX_ISSUES", "   ")])),
+            Ok(10)
+        );
+        // Valores válidos en rango 1..=25 sin AK_PLANNING_ROLE.
+        for (raw, expected) in [("1", 1), (" 4 ", 4), ("25", 25)] {
+            assert_eq!(
+                PlanningConfig::max_issues_from_lookup(lookup(&[("AK_PLANNING_MAX_ISSUES", raw)])),
+                Ok(expected),
+                "debió aceptar {raw:?}"
+            );
+        }
+        // Valores inválidos fallan cerrado.
+        for bad in ["0", "-1", "abc", "26", "99999999999999999999"] {
+            let err =
+                PlanningConfig::max_issues_from_lookup(lookup(&[("AK_PLANNING_MAX_ISSUES", bad)]))
+                    .unwrap_err();
+            assert_eq!(err.0, "AK_PLANNING_MAX_ISSUES", "para {bad:?}");
+        }
+    }
 }

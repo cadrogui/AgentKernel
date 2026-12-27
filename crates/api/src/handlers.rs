@@ -122,6 +122,7 @@ pub async fn get_issue(
         (status = 201, body = Issue),
         (status = 401, body = ErrorBody),
         (status = 403, body = ErrorBody),
+        (status = 409, body = ErrorBody, description = "El objetivo alcanzó su cupo de issues activos"),
         (status = 422, body = ErrorBody),
     ),
     security(("api_key" = ["operate"]))
@@ -170,12 +171,23 @@ pub async fn create_issue(
         .unwrap_or_else(Uuid::now_v7);
     let mut tx = state.pool.begin().await?;
     if let Some(objective) = request.objective_id {
-        let active = ak_store::objectives::get(&mut tx, who.tenant, objective)
+        // RH-22: lock del objetivo (`FOR UPDATE`) antes de comprobar estado/cupo y crear el
+        // issue; respeta el orden global ADR-0014 (objetivo → contador `event_seq` al final).
+        let active = ak_store::objectives::get_for_update_in_tenant(&mut tx, who.tenant, objective)
             .await?
             .is_some_and(|o| o.status == ak_domain::ObjectiveStatus::Active);
         if !active {
             return Err(ApiError::Unprocessable(format!(
                 "objective_id {objective}: no existe en el tenant o no está activo"
+            )));
+        }
+        let max_issues = state
+            .objective_max_issues
+            .unwrap_or_else(|| ak_domain::PlanningLimits::default().max_issues);
+        let current = ak_store::planning::active_linked_issues(&mut tx, objective).await?;
+        if current >= i64::from(max_issues) {
+            return Err(ApiError::Conflict(format!(
+                "objective_id {objective}: el objetivo ya tiene {current} issues activos y el cupo es {max_issues}"
             )));
         }
     }

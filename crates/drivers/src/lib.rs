@@ -42,7 +42,7 @@ pub use decorators::{
 pub use env::{MIN_REDACTED_LEN, SandboxEnv, redactable};
 pub use factory::{
     DEFAULT_MAX_READ_LINES, FactoryConfig, FactoryError, MAX_ROLE_CREDENTIALS, Profile,
-    ProfileFactory, ProfileSpec, Role, RoleAgent, RoleBreaker,
+    ProfileFactory, ProfileSpec, Role, RoleAgent, RoleBreaker, RolePlanning,
 };
 pub use handoff::{
     HANDOFF_MAX_ITEM_CHARS, HANDOFF_MAX_ITEMS, HANDOFF_MAX_SUMMARY_CHARS, HANDOFF_MAX_TOKENS,

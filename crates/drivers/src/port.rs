@@ -81,22 +81,27 @@ pub struct GitIdentity {
     pub email: String,
 }
 
+/// Valida el slug de un rol (`^[a-z0-9][a-z0-9_-]{0,62}$`), compartido entre `GitIdentity`
+/// (ADR-0074) y `[planning].target_roles` (RH-22).
+pub(crate) fn is_valid_role_slug(role: &str) -> bool {
+    let bytes = role.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+}
+
 impl GitIdentity {
     /// Construye la identidad para un rol: `AgentKernel (<rol>)` y `<rol>@agents.agentkernel.local`.
     /// Devuelve `None` si `role` no cumple `^[a-z0-9][a-z0-9_-]{0,62}$`, para evitar caracteres
     /// problemáticos (`<`, `>`, espacios, saltos de línea) en el entorno de `git`.
     pub fn for_role(role: &str) -> Option<Self> {
-        let bytes = role.as_bytes();
-        if bytes.is_empty() || bytes.len() > 63 {
-            return None;
-        }
-        if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
-            return None;
-        }
-        if !bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
-        {
+        if !is_valid_role_slug(role) {
             return None;
         }
         Some(Self {
