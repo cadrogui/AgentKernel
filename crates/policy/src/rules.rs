@@ -219,6 +219,23 @@ pub(crate) struct Unwrapped<'a> {
     pub(crate) env_assigns: Vec<(&'a str, &'a str)>,
 }
 
+/// Verdadero si `name` es un identificador de asignación de shell válido (`[A-Za-z_][A-Za-z0-9_]*`,
+/// opcionalmente con subíndice de arreglo `[…]`), excluyendo expansiones como `${CMD=pkill}` o
+/// `p${empty=kill}` (RH-16 r3 B2b).
+fn is_shell_assign_name(name: &str) -> bool {
+    let base = match name.split_once('[') {
+        Some((prefix, rest)) if rest.ends_with(']') => prefix,
+        Some(_) => return false,
+        None => name,
+    };
+    let mut bytes = base.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// Extrae `(nombre, valor)` de una asignación de shell (`VAR=val` o `VAR+=val`).
 fn parse_assignment(word: &str) -> Option<(&str, &str)> {
     if word.starts_with('-') || word.starts_with('=') {
@@ -226,7 +243,7 @@ fn parse_assignment(word: &str) -> Option<(&str, &str)> {
     }
     let (raw_name, value) = word.split_once('=')?;
     let name = raw_name.strip_suffix('+').unwrap_or(raw_name);
-    if name.is_empty() {
+    if !is_shell_assign_name(name) {
         return None;
     }
     Some((name, value))

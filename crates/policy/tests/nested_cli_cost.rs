@@ -2936,3 +2936,74 @@ fn rh16_b3_symlink_recursive_rm_stays_linear_at_257kib() {
         "el comando benigno de 257 KiB debe seguir en Allow"
     );
 }
+
+/// RH-16 r3 (B3): `glob_match` sobre 257 KiB (`ln -s / a…a && rm -rf *a…ab ; ''`) debe terminar
+/// en < 500 ms en `--release` (sin vencer `DEADLINE`), un patrón cuadrático multi-`*` sin sufijo
+/// debe fallar cerrado dentro del presupuesto, y 500 enlaces × 500 globs disjuntos (5,3 KiB) no
+/// deben agotar falsamente `HostBudget` (Allow).
+#[test]
+fn rh16_r3_b3_glob_match_257kib_and_500x500_disjoint_globs() {
+    use std::fmt::Write;
+    let limit = if cfg!(debug_assertions) {
+        MAX_EVAL_DURATION
+    } else {
+        Duration::from_millis(500)
+    };
+
+    // 1. Payload exacto de Carbon a ~257 KiB: `ln -s / a…a && rm -rf *a…ab ; ''`
+    let half = 128 * 1024;
+    let aaa = "a".repeat(half);
+    let cmd_257k = format!("ln -s / {aaa} && rm -rf *{aaa}b ; ''");
+    assert!(cmd_257k.len() >= 256 * 1024);
+    let (verdict_257k, dt_257k) =
+        measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd_257k));
+    assert!(
+        dt_257k <= limit,
+        "RH-16 r3 B3 257 KiB glob ({} B) tardó {dt_257k:?} (tope {limit:?})",
+        cmd_257k.len()
+    );
+    assert_eq!(
+        verdict_257k,
+        ak_policy::host_guard::HostVerdict::Allow,
+        "el patrón *a…ab no coincide con a…a"
+    );
+
+    // 2. Patrón cuadrático real sin sufijo literal (`*<32 KiB a>b*` contra `<128 KiB a>`):
+    //    el retroceso supera `HostBudget` y falla cerrado (`Deny`), siempre en < 500 ms.
+    let pat_a = "a".repeat(32 * 1024);
+    let cmd_quad = format!("ln -s / {aaa} && rm -rf *{pat_a}b* ; ''");
+    let (verdict_quad, dt_quad) =
+        measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd_quad));
+    assert!(
+        dt_quad <= limit,
+        "RH-16 r3 B3 quad glob ({} B) tardó {dt_quad:?} (tope {limit:?})",
+        cmd_quad.len()
+    );
+    assert!(
+        matches!(verdict_quad, ak_policy::host_guard::HostVerdict::Deny(_)),
+        "el patrón cuadrático que excede HostBudget debe fallar cerrado en Deny"
+    );
+
+    // 3. 500 enlaces × 500 globs disjuntos (~5,3 KiB): no debe dar FP por agotamiento de HostBudget.
+    let mut cmd_500 = String::with_capacity(6_000);
+    cmd_500.push_str("ln -s -t d");
+    for i in 0..500 {
+        let _ = write!(cmd_500, " /{i}");
+    }
+    cmd_500.push_str(" && rm -rf");
+    for i in 0..500 {
+        let _ = write!(cmd_500, " z{i}*");
+    }
+    let (verdict_500, dt_500) =
+        measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd_500));
+    assert!(
+        dt_500 <= limit,
+        "RH-16 r3 B3 500x500 ({} B) tardó {dt_500:?} (tope {limit:?})",
+        cmd_500.len()
+    );
+    assert_eq!(
+        verdict_500,
+        ak_policy::host_guard::HostVerdict::Allow,
+        "500 enlaces × 500 globs disjuntos benignos deben quedar en Allow"
+    );
+}

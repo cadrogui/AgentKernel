@@ -36,7 +36,7 @@ use crate::shell::{
     self, LexMode, Parsed, Redirect, RedirectOp, SYNTHETIC_EVAL_BASE_COST, SimpleCommand,
     TRUNCATED_SENTINEL, Terminator,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
@@ -155,10 +155,13 @@ struct HostBudget {
     piped_base_only: bool,
     in_exact_only: bool,
     saw_piped_producer: bool,
-    dangerous_links: HashSet<String>,
+    dangerous_links: BTreeSet<String>,
     symlink_cwd: SymlinkCwd,
-    /// Memoización acotada de `(words, redirects_ptr, depth)` que ya devolvieron `None` en
-    /// `host_rule`, evitando explosión exponencial en lecturas duales `(env --u rtk rtk)xN`.
+    symlink_dir_stack: Vec<SymlinkCwd>,
+    symlink_state_version: u64,
+    /// Memoización acotada por contenido de `(words, redirects, depth, in_exact_only,
+    /// symlink_state_version)` que ya devolvieron `None` en `host_rule`, evitando explosión
+    /// exponencial en lecturas duales `(env --u rtk rtk)xN` sin usar punteros de heap (B2a).
     host_rule_safe: HashSet<u64>,
 }
 
@@ -179,10 +182,26 @@ impl HostBudget {
             piped_base_only: false,
             in_exact_only: false,
             saw_piped_producer: false,
-            dangerous_links: HashSet::new(),
+            dangerous_links: BTreeSet::new(),
             symlink_cwd: SymlinkCwd::default(),
+            symlink_dir_stack: Vec::new(),
+            symlink_state_version: 0,
             host_rule_safe: HashSet::new(),
         }
+    }
+
+    fn bump_symlink_state(&mut self) {
+        self.symlink_state_version = self.symlink_state_version.wrapping_add(1);
+    }
+
+    fn save_cwd_state(&self) -> (SymlinkCwd, Vec<SymlinkCwd>) {
+        (self.symlink_cwd.clone(), self.symlink_dir_stack.clone())
+    }
+
+    fn restore_cwd_state(&mut self, saved: (SymlinkCwd, Vec<SymlinkCwd>)) {
+        self.symlink_cwd = saved.0;
+        self.symlink_dir_stack = saved.1;
+        self.bump_symlink_state();
     }
 
     fn new_with_piped_base_only(input_bytes: usize, lex_mode: LexMode) -> Self {
@@ -563,13 +582,17 @@ fn check_parsed_depth(
             return HostVerdict::Deny(reason);
         }
         let mut unknown_text = Vec::new();
+        let mut subshell_cwd = SubshellCwdTracker::new(parsed, &norms);
         for (cmd, norm) in parsed.commands.iter().zip(&norms) {
             if !budget.charge_redirect_scan(&cmd.redirects)
                 || classify_ctx.is_redirect_scan_exhausted()
             {
+                subshell_cwd.finish(budget);
                 return HostVerdict::Allow;
             }
+            subshell_cwd.sync(cmd.group, &parsed.groups, budget);
             if let Some(reason) = track_and_check_symlinks(&cmd.words, norm, budget) {
+                subshell_cwd.finish(budget);
                 return HostVerdict::Deny(reason);
             }
             let any_expanded = !norm.expanded.is_empty();
@@ -583,9 +606,11 @@ fn check_parsed_depth(
                 classify_ctx,
                 &mut unknown_text,
             ) {
+                subshell_cwd.finish(budget);
                 return HostVerdict::Deny(reason);
             }
             if budget.is_redirect_scan_exhausted() || classify_ctx.is_redirect_scan_exhausted() {
+                subshell_cwd.finish(budget);
                 return HostVerdict::Allow;
             }
             for exp in &norm.expanded {
@@ -599,14 +624,17 @@ fn check_parsed_depth(
                     classify_ctx,
                     &mut unknown_text,
                 ) {
+                    subshell_cwd.finish(budget);
                     return HostVerdict::Deny(reason);
                 }
                 if budget.is_redirect_scan_exhausted() || classify_ctx.is_redirect_scan_exhausted()
                 {
+                    subshell_cwd.finish(budget);
                     return HostVerdict::Allow;
                 }
             }
         }
+        subshell_cwd.finish(budget);
         if budget.is_redirect_scan_exhausted() || classify_ctx.is_redirect_scan_exhausted() {
             return HostVerdict::Allow;
         }
@@ -801,6 +829,22 @@ fn xargs_recursive_rm(words: &[String], unwrapped: &[String]) -> Option<String> 
 ///   `DROP DATABASE`, `docker rm -fv`, `docker volume rm`, `docker rm` sobre contenedores
 ///   protegidos, `docker exec …`);
 /// - `aws`/`gcloud`/`az`/`kubectl` salvo `--version`/`version`/`help`/`--help`.
+fn hash_redirect(r: &Redirect, h: &mut DefaultHasher) {
+    r.fd.hash(h);
+    r.op.as_str().hash(h);
+    r.target.hash(h);
+    if let Some(hd) = &r.heredoc {
+        true.hash(h);
+        hd.body.hash(h);
+        hd.quoted.hash(h);
+    } else {
+        false.hash(h);
+    }
+    r.synthetic.hash(h);
+    r.exact_only.hash(h);
+    r.process_sub.hash(h);
+}
+
 fn host_rule_cache_key(
     words: &[String],
     redirects: &[Redirect],
@@ -809,13 +853,13 @@ fn host_rule_cache_key(
 ) -> u64 {
     let mut h = DefaultHasher::new();
     words.hash(&mut h);
-    if !redirects.is_empty() {
-        (redirects.as_ptr() as usize).hash(&mut h);
-        redirects.len().hash(&mut h);
+    redirects.len().hash(&mut h);
+    for r in redirects {
+        hash_redirect(r, &mut h);
     }
     depth.hash(&mut h);
-    budget.dangerous_links.len().hash(&mut h);
-    budget.symlink_cwd.parts.len().hash(&mut h);
+    budget.in_exact_only.hash(&mut h);
+    budget.symlink_state_version.hash(&mut h);
     h.finish()
 }
 
@@ -831,6 +875,7 @@ fn host_rule(
     if depth > MAX_NESTED_DEPTH {
         return Some(NESTED_DEPTH_EXHAUSTED_REASON.to_owned());
     }
+    let version_before = budget.symlink_state_version;
     let cache_key = host_rule_cache_key(words, redirects, depth, budget);
     if budget.host_rule_safe.contains(&cache_key) {
         return None;
@@ -842,8 +887,15 @@ fn host_rule(
     if norm.exhausted {
         return Some(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
     }
+    if let Some(reason) = track_and_check_symlinks(words, &norm, budget) {
+        return Some(reason);
+    }
     let res = host_rule_with_norm(words, &norm, redirects, depth, budget);
-    if res.is_none() && !budget.is_redirect_scan_exhausted() && budget.host_rule_safe.len() < 4096 {
+    if res.is_none()
+        && !budget.is_redirect_scan_exhausted()
+        && budget.symlink_state_version == version_before
+        && budget.host_rule_safe.len() < 4096
+    {
         budget.host_rule_safe.insert(cache_key);
     }
     res
@@ -952,25 +1004,33 @@ fn host_rule_in_text(
     if norms.iter().any(|n| n.exhausted) {
         return Some(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
     }
+    let mut subshell_cwd = SubshellCwdTracker::new(&parsed, &norms);
     for (inner, norm) in parsed.commands.iter().zip(&norms) {
         if budget.is_redirect_scan_exhausted() {
+            subshell_cwd.finish(budget);
             return None;
         }
+        subshell_cwd.sync(inner.group, &parsed.groups, budget);
         if let Some(reason) = track_and_check_symlinks(&inner.words, norm, budget) {
+            subshell_cwd.finish(budget);
             return Some(reason);
         }
         if depth + 1 > MAX_NESTED_DEPTH {
+            subshell_cwd.finish(budget);
             return Some(NESTED_DEPTH_EXHAUSTED_REASON.to_owned());
         }
         if !budget.consume(HOST_CALL_COST.saturating_add(words_byte_len(&inner.words))) {
+            subshell_cwd.finish(budget);
             return Some(BUDGET_EXHAUSTED_REASON.to_owned());
         }
         if let Some(hit) =
             host_rule_with_norm(&inner.words, norm, &inner.redirects, depth + 1, budget)
         {
+            subshell_cwd.finish(budget);
             return Some(hit);
         }
     }
+    subshell_cwd.finish(budget);
     None
 }
 
@@ -995,11 +1055,11 @@ fn host_rule_unwrapped(
                     {
                         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                     }
-                    let prev_cwd = budget.symlink_cwd.clone();
+                    let prev_cwd = budget.save_cwd_state();
                     let hit = budget.with_exact_only(r.exact_only, |budget| {
                         host_rule_in_text(&r.target, &[], depth, budget)
                     });
-                    budget.symlink_cwd = prev_cwd;
+                    budget.restore_cwd_state(prev_cwd);
                     if let Some(hit) = hit {
                         return Some(hit);
                     }
@@ -1031,9 +1091,9 @@ fn host_rule_unwrapped(
             return host_rule_in_text(&eval_args.join(" "), redirects, depth, budget);
         }
         for script in shell_inline_scripts(&program_lower, &args) {
-            let prev_cwd = budget.symlink_cwd.clone();
+            let prev_cwd = budget.save_cwd_state();
             let hit = host_rule_in_text(script, &[], depth, budget);
-            budget.symlink_cwd = prev_cwd;
+            budget.restore_cwd_state(prev_cwd);
             if let Some(hit) = hit {
                 return Some(hit);
             }
@@ -1051,11 +1111,11 @@ fn host_rule_unwrapped(
                 {
                     return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                 }
-                let prev_cwd = budget.symlink_cwd.clone();
+                let prev_cwd = budget.save_cwd_state();
                 let hit = budget.with_exact_only(r.exact_only, |budget| {
                     host_rule_in_text(&r.target, &[], depth, budget)
                 });
-                budget.symlink_cwd = prev_cwd;
+                budget.restore_cwd_state(prev_cwd);
                 if let Some(hit) = hit {
                     return Some(hit);
                 }
@@ -1068,9 +1128,9 @@ fn host_rule_unwrapped(
         return match rtk_cmd {
             RtkCommand::Exec(inner) => unwrap_exec_chain(inner, redirects, depth, budget),
             RtkCommand::Shell(script) => {
-                let prev_cwd = budget.symlink_cwd.clone();
+                let prev_cwd = budget.save_cwd_state();
                 let hit = host_rule_in_text(script, &[], depth, budget);
-                budget.symlink_cwd = prev_cwd;
+                budget.restore_cwd_state(prev_cwd);
                 hit
             }
             RtkCommand::ReadOnly | RtkCommand::Other => None,
@@ -1080,9 +1140,9 @@ fn host_rule_unwrapped(
         return match unwrap_flock(&args) {
             FlockCommand::Exec(inner) => unwrap_exec_chain(inner, redirects, depth, budget),
             FlockCommand::Shell(script) => {
-                let prev_cwd = budget.symlink_cwd.clone();
+                let prev_cwd = budget.save_cwd_state();
                 let hit = host_rule_in_text(script, &[], depth, budget);
-                budget.symlink_cwd = prev_cwd;
+                budget.restore_cwd_state(prev_cwd);
                 hit
             }
             FlockCommand::None => None,
@@ -1181,9 +1241,9 @@ fn unwrap_exec_chain<'a>(
                     continue;
                 }
                 RtkCommand::Shell(script) => {
-                    let prev_cwd = budget.symlink_cwd.clone();
+                    let prev_cwd = budget.save_cwd_state();
                     let hit = host_rule_in_text(script, &[], depth, budget);
-                    budget.symlink_cwd = prev_cwd;
+                    budget.restore_cwd_state(prev_cwd);
                     return hit;
                 }
                 RtkCommand::ReadOnly | RtkCommand::Other => return None,
@@ -1196,9 +1256,9 @@ fn unwrap_exec_chain<'a>(
                     continue;
                 }
                 FlockCommand::Shell(script) => {
-                    let prev_cwd = budget.symlink_cwd.clone();
+                    let prev_cwd = budget.save_cwd_state();
                     let hit = host_rule_in_text(script, &[], depth, budget);
-                    budget.symlink_cwd = prev_cwd;
+                    budget.restore_cwd_state(prev_cwd);
                     return hit;
                 }
                 FlockCommand::None => return None,
@@ -1211,11 +1271,24 @@ fn unwrap_exec_chain<'a>(
 }
 
 /// Extrae scripts en línea de `sh`/`bash`/`zsh`/`dash`/`ksh`/`fish`:
-/// - POSIX (`-c`, `-lc`, `-c --`, `-c -u`, `-o pipefail -c`, etc.): primer posicional tras opciones;
-/// - `fish`: `-c`/`--command[=]` y `-C`/`--init-command[=]` (pueden repetirse).
+/// - POSIX (`-c`, `-lc`, `-c --`, `-c -u`, `-o pipefail -c`, `-O extglob -c`, `+O extglob -c`, etc.):
+///   primer posicional tras opciones;
+/// - `fish`: `-c`/`--command[=]` y `-C`/`--init-command[=]` (pueden repetirse), saltando flags
+///   con valor (`-d`/`--debug`, `-o`/`--debug-output`, `-f`/`--features`, `-p`/`--profile`).
 fn shell_inline_scripts<'a>(program_lower: &str, args: &[&'a str]) -> Vec<&'a str> {
     let mut out = Vec::new();
     if program_lower == "fish" {
+        const FISH_VALUE_FLAGS: &[&str] = &[
+            "-d",
+            "--debug",
+            "-o",
+            "--debug-output",
+            "-f",
+            "--features",
+            "-p",
+            "--profile",
+            "--profile-startup",
+        ];
         let mut i = 0;
         let mut saw_c = false;
         while i < args.len() {
@@ -1246,6 +1319,8 @@ fn shell_inline_scripts<'a>(program_lower: &str, args: &[&'a str]) -> Vec<&'a st
                 } else {
                     i += 1;
                 }
+            } else if FISH_VALUE_FLAGS.contains(&arg) {
+                i += 2;
             } else if arg.starts_with('-') && !arg.starts_with("--") {
                 if arg[1..].contains(['c', 'C']) {
                     saw_c = true;
@@ -1273,7 +1348,7 @@ fn shell_inline_scripts<'a>(program_lower: &str, args: &[&'a str]) -> Vec<&'a st
             }
             break;
         }
-        if matches!(arg, "-o" | "+o" | "--rcfile" | "--init-file") {
+        if matches!(arg, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file") {
             i += 2;
             continue;
         }
@@ -1281,7 +1356,19 @@ fn shell_inline_scripts<'a>(program_lower: &str, args: &[&'a str]) -> Vec<&'a st
             if arg[1..].contains('c') {
                 saw_c = true;
             }
-            i += 1;
+            if arg.ends_with(['o', 'O']) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('+') && !arg.starts_with("++") {
+            if arg.ends_with(['o', 'O']) {
+                i += 2;
+            } else {
+                i += 1;
+            }
             continue;
         }
         if arg.starts_with("--") || arg.starts_with('+') {
@@ -1311,15 +1398,24 @@ fn find_exec_host_rule(
             while end < args.len() && !matches!(args[end], ";" | "\\;" | "+") {
                 end += 1;
             }
-            let inner: Vec<String> = args[start..end]
-                .iter()
-                .filter(|a| **a != "{}")
-                .map(|a| (*a).to_owned())
-                .collect();
-            if !inner.is_empty()
-                && let Some(hit) = host_rule(&inner, redirects, depth + 1, budget)
-            {
-                return Some(hit);
+            let raw_owned: Vec<String> = args[start..end].iter().map(|a| (*a).to_owned()).collect();
+            if !raw_owned.is_empty() {
+                let (u0, u1) = strip_wrappers_detail_readings(&raw_owned, budget.lex_mode);
+                for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
+                    if let Some(cmd0) = u.words.first()
+                        && cmd0.contains("{}")
+                    {
+                        return Some(format!(
+                            "`find {}` con `{}` en posición de comando está bloqueado en el host; \
+                             usa un ejecutable literal",
+                            args[i],
+                            short(cmd0)
+                        ));
+                    }
+                }
+                if let Some(hit) = host_rule(&raw_owned, redirects, depth + 1, budget) {
+                    return Some(hit);
+                }
             }
             if budget.is_redirect_scan_exhausted() {
                 return None;
@@ -1372,9 +1468,9 @@ fn watch_host_rule(
     if budget.is_redirect_scan_exhausted() || use_exec {
         return None;
     }
-    let prev_cwd = budget.symlink_cwd.clone();
+    let prev_cwd = budget.save_cwd_state();
     let hit = host_rule_in_text(&rest.join(" "), &[], depth, budget);
-    budget.symlink_cwd = prev_cwd;
+    budget.restore_cwd_state(prev_cwd);
     hit
 }
 
@@ -1417,22 +1513,49 @@ fn has_drop_database(args: &[&str], redirects: &[Redirect]) -> bool {
     })
 }
 
-/// Reemplaza comentarios SQL (`/* ... */` y `-- ... \n`) por un espacio para que `DROP/*x*/DATABASE`
-/// no evada la detección textual.
+/// Reemplaza comentarios SQL (`/* ... */` anidados según PostgreSQL y `-- ... \n`) por un
+/// espacio, respetando literales entre comillas simples `'...'` e identificadores entre comillas
+/// dobles `"..."` (RH-16 r3 B5), para que ni `DROP/*/*x*/*/DATABASE` ni `SELECT '--'; DROP DATABASE`
+/// evadan la detección textual.
 fn strip_sql_comments(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let quote = bytes[i];
+            out.push(quote as char);
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    out.push(quote as char);
+                    i += 1;
+                    if bytes.get(i) == Some(&quote) {
+                        out.push(quote as char);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let ch = text[i..].chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
             out.push(' ');
             i += 2;
-            while i < bytes.len() {
-                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
                     i += 2;
-                    break;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
                 }
-                i += 1;
             }
         } else if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
             out.push(' ');
@@ -1488,6 +1611,23 @@ fn docker_destructive_or_exec(
         "--tlscert",
         "--tlskey",
         "-c",
+        // nerdctl
+        "-n",
+        "--namespace",
+        "--address",
+        "--data-root",
+        "--snapshotter",
+        "--cgroup-manager",
+        "--hosts-dir",
+        // podman
+        "--root",
+        "--runroot",
+        "--connection",
+        "--url",
+        "--storage-driver",
+        "--storage-opt",
+        "--tmpdir",
+        "--identity",
     ];
     let mut i = 0;
     while let Some(arg) = args.get(i).copied() {
@@ -1705,13 +1845,20 @@ fn check_docker_run(
         "-w",
         "--workdir",
     ];
+    let mut entrypoint: Option<&str> = None;
     let mut i = 0;
     while let Some(arg) = args.get(i).copied() {
         if arg == "--" {
             i += 1;
             break;
         }
-        if RUN_VALUE_FLAGS.contains(&arg) {
+        if arg == "--entrypoint" {
+            entrypoint = args.get(i + 1).copied();
+            i += 2;
+        } else if let Some(ep) = arg.strip_prefix("--entrypoint=") {
+            entrypoint = Some(ep);
+            i += 1;
+        } else if RUN_VALUE_FLAGS.contains(&arg) {
             i += 2;
         } else if arg.starts_with('-') {
             i += 1;
@@ -1719,12 +1866,19 @@ fn check_docker_run(
             break;
         }
     }
-    // `args[i]` es la imagen; lo que sigue es el comando interno.
-    let inner = args.get(i + 1..)?;
-    if inner.is_empty() || depth >= MAX_NESTED_DEPTH {
+    // `args[i]` es la imagen; lo que sigue es el comando interno (y `--entrypoint` precede como
+    // `argv[0]` del contenedor).
+    let inner = args.get(i + 1..).unwrap_or(&[]);
+    let mut inner_owned: Vec<String> = Vec::with_capacity(inner.len() + 1);
+    if let Some(ep) = entrypoint
+        && !ep.is_empty()
+    {
+        inner_owned.push(ep.to_owned());
+    }
+    inner_owned.extend(inner.iter().map(|s| (*s).to_owned()));
+    if inner_owned.is_empty() || depth >= MAX_NESTED_DEPTH {
         return None;
     }
-    let inner_owned: Vec<String> = inner.iter().map(|s| (*s).to_owned()).collect();
     host_rule(&inner_owned, redirects, depth + 1, budget)
 }
 
@@ -1814,6 +1968,14 @@ fn check_docker_compose(
         "--ansi",
         "--progress",
         "--parallel",
+        "-c",
+        "--context",
+        "-H",
+        "--host",
+        "--log-level",
+        "--tlscacert",
+        "--tlscert",
+        "--tlskey",
     ];
     let mut projects: Vec<&str> = env_assigns
         .iter()
@@ -1882,6 +2044,7 @@ fn check_docker_compose_run(
     const COMPOSE_RUN_VALUE_FLAGS: &[&str] = &[
         "-e",
         "--env",
+        "--env-file",
         "-l",
         "--label",
         "-u",
@@ -1897,13 +2060,20 @@ fn check_docker_compose_run(
         "--cap-add",
         "--cap-drop",
     ];
+    let mut entrypoint: Option<&str> = None;
     let mut i = 0;
     while let Some(arg) = args.get(i).copied() {
         if arg == "--" {
             i += 1;
             break;
         }
-        if COMPOSE_RUN_VALUE_FLAGS.contains(&arg) {
+        if arg == "--entrypoint" {
+            entrypoint = args.get(i + 1).copied();
+            i += 2;
+        } else if let Some(ep) = arg.strip_prefix("--entrypoint=") {
+            entrypoint = Some(ep);
+            i += 1;
+        } else if COMPOSE_RUN_VALUE_FLAGS.contains(&arg) {
             i += 2;
         } else if arg.starts_with('-') {
             i += 1;
@@ -1911,12 +2081,19 @@ fn check_docker_compose_run(
             break;
         }
     }
-    // `args[i]` es el servicio; lo que sigue es el comando interno.
-    let inner = args.get(i + 1..)?;
-    if inner.is_empty() {
+    // `args[i]` es el servicio; lo que sigue es el comando interno (precedido por `--entrypoint`
+    // si se especificó).
+    let inner = args.get(i + 1..).unwrap_or(&[]);
+    let mut inner_owned: Vec<String> = Vec::with_capacity(inner.len() + 1);
+    if let Some(ep) = entrypoint
+        && !ep.is_empty()
+    {
+        inner_owned.push(ep.to_owned());
+    }
+    inner_owned.extend(inner.iter().map(|s| (*s).to_owned()));
+    if inner_owned.is_empty() {
         return None;
     }
-    let inner_owned: Vec<String> = inner.iter().map(|s| (*s).to_owned()).collect();
     host_rule(&inner_owned, redirects, depth + 1, budget)
 }
 
@@ -1946,6 +2123,13 @@ fn check_docker_compose_rm(args: &[&str], projects: &[&str]) -> Option<String> {
                 .to_owned(),
         );
     }
+    if projects.is_empty() && services.is_empty() {
+        return Some(
+            "`docker compose rm` sin `-p <proyecto-propio>` ni servicios explícitos puede borrar \
+             contenedores compartidos y está bloqueado en el host"
+                .to_owned(),
+        );
+    }
     for svc in services {
         if is_protected_docker_target(svc) {
             return Some(format!(
@@ -1957,18 +2141,93 @@ fn check_docker_compose_rm(args: &[&str], projects: &[&str]) -> Option<String> {
     None
 }
 
+fn words_may_change_cwd(words: &[String]) -> bool {
+    words.iter().any(|w| {
+        let base = w.rsplit('/').next().unwrap_or(w);
+        matches!(base, "cd" | "pushd" | "popd")
+    })
+}
+
+/// Restaura `symlink_cwd` y `symlink_dir_stack` al salir de subshells `(…)` sin perder los
+/// enlaces creados en disco dentro de la subshell (RH-16 r3 B4). Solo se activa si el `Parsed`
+/// tiene al menos una subshell y algún comando puede cambiar de directorio, manteniendo costo cero
+/// en entradas con miles de grupos sin `cd`.
+struct SubshellCwdTracker {
+    enabled: bool,
+    prev_group: Option<u32>,
+    stack: Vec<(u32, (SymlinkCwd, Vec<SymlinkCwd>))>,
+}
+
+impl SubshellCwdTracker {
+    fn new(parsed: &Parsed, norms: &[EnvSplitReadings]) -> Self {
+        let has_subshell = parsed
+            .groups
+            .iter()
+            .any(|g| g.kind == shell::GroupKind::Subshell);
+        let enabled = has_subshell
+            && parsed.commands.iter().zip(norms).any(|(cmd, norm)| {
+                words_may_change_cwd(&cmd.words)
+                    || norm.expanded.iter().any(|e| words_may_change_cwd(e))
+            });
+        Self {
+            enabled,
+            prev_group: None,
+            stack: Vec::new(),
+        }
+    }
+
+    fn sync(&mut self, group: Option<u32>, groups: &[shell::GroupInfo], budget: &mut HostBudget) {
+        if !self.enabled || group == self.prev_group {
+            return;
+        }
+        self.prev_group = group;
+        let mut target = Vec::new();
+        let mut cur = group;
+        while let Some(idx) = cur {
+            let Some(info) = groups.get(idx as usize) else {
+                break;
+            };
+            if info.kind == shell::GroupKind::Subshell {
+                target.push(idx);
+            }
+            cur = info.parent;
+        }
+        target.reverse();
+        let common = self
+            .stack
+            .iter()
+            .zip(&target)
+            .take_while(|((sid, _), tid)| *sid == **tid)
+            .count();
+        if self.stack.len() > common {
+            let (_, saved) = self.stack.drain(common..).next().unwrap();
+            budget.restore_cwd_state(saved);
+        }
+        for &gid in &target[common..] {
+            self.stack.push((gid, budget.save_cwd_state()));
+        }
+    }
+
+    fn finish(&mut self, budget: &mut HostBudget) {
+        if let Some((_, saved)) = self.stack.drain(..).next() {
+            budget.restore_cwd_state(saved);
+        }
+    }
+}
+
 fn words_may_touch_symlinks(words: &[String], has_links: bool) -> bool {
     words.iter().any(|w| {
         let base = w.rsplit('/').next().unwrap_or(w);
         base.eq_ignore_ascii_case("ln")
-            || matches!(base, "cd" | "pushd")
+            || matches!(base, "cd" | "pushd" | "popd")
             || (has_links && base.eq_ignore_ascii_case("rm"))
     })
 }
 
-/// Rastrea `ln -s`, `cd`/`pushd` y valida `rm` sobre enlaces simbólicos peligrosos en el orden de
-/// ejecución, compartiendo estado en `HostBudget` (incluyendo fronteras `sh -c`/`eval`) con costo
-/// lineal (`HashSet`) y cobro explícito a `HostBudget`.
+/// Rastrea `ln -s`, `cd`/`pushd`/`popd` y valida `rm` sobre enlaces simbólicos peligrosos en el
+/// orden de ejecución, compartiendo estado en `HostBudget` (incluyendo fronteras `sh -c`/`eval`,
+/// subshells `(…)` y envoltorios `rtk`/`find -exec`) con costo lineal (`BTreeSet` + prefijos) y
+/// cobro explícito a `HostBudget`.
 fn track_and_check_symlinks(
     words: &[String],
     norm: &EnvSplitReadings,
@@ -2019,6 +2278,13 @@ fn update_symlink_cwd(words: &[String], budget: &mut HostBudget) -> bool {
         return false;
     };
     let prog = first.rsplit('/').next().unwrap_or(first);
+    if prog == "popd" {
+        if let Some(prev) = budget.symlink_dir_stack.pop() {
+            budget.symlink_cwd = prev;
+            budget.bump_symlink_state();
+        }
+        return true;
+    }
     if !matches!(prog, "cd" | "pushd") {
         return false;
     }
@@ -2035,12 +2301,35 @@ fn update_symlink_cwd(words: &[String], budget: &mut HostBudget) -> bool {
         target = Some(a.as_str());
         break;
     }
+    if prog == "pushd" {
+        if let Some(dir) = target {
+            if budget.symlink_dir_stack.len() < 256 {
+                budget.symlink_dir_stack.push(budget.symlink_cwd.clone());
+            }
+            budget.symlink_cwd.apply_dir(dir, budget.lex_mode);
+        } else if let Some(top) = budget.symlink_dir_stack.last_mut() {
+            std::mem::swap(&mut budget.symlink_cwd, top);
+        }
+        budget.bump_symlink_state();
+        return true;
+    }
     if let Some(dir) = target {
         budget.symlink_cwd.apply_dir(dir, budget.lex_mode);
     } else {
         budget.symlink_cwd.apply_dir("~", budget.lex_mode);
     }
+    budget.bump_symlink_state();
     true
+}
+
+fn parent_cwd_for_link(cwd: &SymlinkCwd, link_path: &str, mode: LexMode) -> SymlinkCwd {
+    let mut parent = cwd.clone();
+    let trimmed = link_path.trim_end_matches('/');
+    if let Some((dir, _)) = trimmed.rsplit_once('/') {
+        let dir = if dir.is_empty() { "/" } else { dir };
+        parent.apply_dir(dir, mode);
+    }
+    parent
 }
 
 fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Option<String> {
@@ -2124,13 +2413,17 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
             if !budget.consume(1) {
                 return Some(BUDGET_EXHAUSTED_REASON.to_owned());
             }
-            budget.dangerous_links.insert(norm);
+            if budget.dangerous_links.insert(norm) {
+                budget.bump_symlink_state();
+            }
         }
         None
     };
     if let Some(dir) = target_dir {
+        let mut dir_cwd = cwd.clone();
+        dir_cwd.apply_dir(dir, mode);
         for &target in &pos {
-            if is_dangerous_symlink_target(target, &cwd, &budget.dangerous_links, mode) {
+            if is_dangerous_symlink_target(target, &dir_cwd, &cwd, &budget.dangerous_links, mode) {
                 if let Some(err) = insert_norm(dir, budget) {
                     return Some(err);
                 }
@@ -2144,7 +2437,7 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
         }
     } else if pos.len() == 1 {
         let target = pos[0];
-        if is_dangerous_symlink_target(target, &cwd, &budget.dangerous_links, mode)
+        if is_dangerous_symlink_target(target, &cwd, &cwd, &budget.dangerous_links, mode)
             && let Some(base) = path_basename(target)
             && let Some(err) = insert_norm(base, budget)
         {
@@ -2153,10 +2446,16 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
     } else {
         let dest = pos[pos.len() - 1];
         let targets = &pos[..pos.len() - 1];
-        if targets
-            .iter()
-            .any(|t| is_dangerous_symlink_target(t, &cwd, &budget.dangerous_links, mode))
-        {
+        let link_dir_cwd = if targets.len() > 1 {
+            let mut d = cwd.clone();
+            d.apply_dir(dest, mode);
+            d
+        } else {
+            parent_cwd_for_link(&cwd, dest, mode)
+        };
+        if targets.iter().any(|t| {
+            is_dangerous_symlink_target(t, &link_dir_cwd, &cwd, &budget.dangerous_links, mode)
+        }) {
             if let Some(err) = insert_norm(dest, budget) {
                 return Some(err);
             }
@@ -2177,8 +2476,9 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
 
 fn is_dangerous_symlink_target(
     target: &str,
+    link_dir_cwd: &SymlinkCwd,
     cwd: &SymlinkCwd,
-    links: &HashSet<String>,
+    links: &BTreeSet<String>,
     mode: LexMode,
 ) -> bool {
     if target.starts_with('~')
@@ -2191,18 +2491,22 @@ fn is_dangerous_symlink_target(
     if links.is_empty() {
         return false;
     }
-    let resolved = cwd.resolve(target, mode);
-    links_contains_exact_or_prefix(links, &resolved)
+    let resolved_rel = link_dir_cwd.resolve(target, mode);
+    if links_contains_exact_or_prefix(links, &resolved_rel) {
+        return true;
+    }
+    let resolved_cwd = cwd.resolve(target, mode);
+    links_contains_exact_or_prefix(links, &resolved_cwd)
 }
 
-fn links_contains_exact_or_prefix(links: &HashSet<String>, norm: &str) -> bool {
+fn links_contains_exact_or_prefix(links: &BTreeSet<String>, norm: &str) -> bool {
     if links.contains(norm) {
         return true;
     }
     links_contains_strict_prefix(links, norm)
 }
 
-fn links_contains_strict_prefix(links: &HashSet<String>, norm: &str) -> bool {
+fn links_contains_strict_prefix(links: &BTreeSet<String>, norm: &str) -> bool {
     for (idx, b) in norm.bytes().enumerate() {
         if b == b'/' && idx > 0 && links.contains(&norm[..idx]) {
             return true;
@@ -2252,33 +2556,171 @@ fn has_glob_meta(path: &str) -> bool {
     path.contains(['*', '?', '['])
 }
 
-/// Coincidencia simple de comodines (`*` y `?`) en tiempo lineal `O(|pat| + |text|)`.
-fn glob_match(pattern: &str, text: &str) -> bool {
+fn glob_literal_prefix(pat: &str) -> &str {
+    match pat.find(['*', '?', '[']) {
+        Some(idx) => &pat[..idx],
+        None => pat,
+    }
+}
+
+fn glob_literal_suffix(pat: &str) -> &str {
+    let Some(last_meta) = pat.rfind(['*', '?', '[', ']']) else {
+        return pat;
+    };
+    if pat.as_bytes()[last_meta] == b'[' {
+        return "";
+    }
+    &pat[last_meta + 1..]
+}
+
+/// Evalúa una clase de caracteres `[…]` (incluyendo rangos `a-z` y negación `[!...]`/`[^...]`).
+/// Devuelve `Some((coincide, siguiente_índice))` o `None` si `[` no tiene cierre `]`.
+fn match_char_class(p: &[u8], start: usize, ch: u8) -> Option<(bool, usize)> {
+    let mut i = start + 1;
+    if i >= p.len() {
+        return None;
+    }
+    let negated = if p[i] == b'!' || p[i] == b'^' {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let content_start = i;
+    let mut matched = false;
+    while i < p.len() {
+        if p[i] == b']' && i > content_start {
+            return Some((if negated { !matched } else { matched }, i + 1));
+        }
+        if i + 2 < p.len() && p[i + 1] == b'-' && p[i + 2] != b']' {
+            if p[i] <= ch && ch <= p[i + 2] {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if p[i] == ch {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Coincidencia de comodines (`*`, `?` y clases `[…]`) con cobro exacto de pasos al presupuesto
+/// (`remaining`), cortando en `Err(())` si se agota (RH-16 r3 B3/B4).
+fn glob_match_budgeted(pattern: &str, text: &str, remaining: &mut usize) -> Result<bool, ()> {
+    let prefix = glob_literal_prefix(pattern);
+    if !text.starts_with(prefix) {
+        return Ok(false);
+    }
+    let suffix = glob_literal_suffix(pattern);
+    if !suffix.is_empty() {
+        let sb = suffix.as_bytes();
+        let tb = text.as_bytes();
+        if tb.len() < sb.len() || tb[tb.len() - 1] != sb[sb.len() - 1] || !text.ends_with(suffix) {
+            return Ok(false);
+        }
+    }
     let p = pattern.as_bytes();
     let t = text.as_bytes();
-    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut pi, mut ti) = (prefix.len(), prefix.len());
     let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
+    let mut star_ti = ti;
+    let mut steps = 0usize;
+    let limit = *remaining;
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
+        steps += 1;
+        if steps > limit {
+            *remaining = 0;
+            return Err(());
+        }
+        if pi < p.len() && p[pi] == b'*' {
             star_pi = Some(pi);
             pi += 1;
             star_ti = ti;
+        } else if pi < p.len() && p[pi] == b'[' {
+            if let Some((ok, next_pi)) = match_char_class(p, pi, t[ti]) {
+                steps = steps.saturating_add(next_pi - pi);
+                if steps > limit {
+                    *remaining = 0;
+                    return Err(());
+                }
+                if ok {
+                    pi = next_pi;
+                    ti += 1;
+                } else if let Some(sp) = star_pi {
+                    pi = sp + 1;
+                    star_ti += 1;
+                    ti = star_ti;
+                } else {
+                    *remaining = remaining.saturating_sub(steps);
+                    return Ok(false);
+                }
+            } else if p[pi] == t[ti] {
+                pi += 1;
+                ti += 1;
+            } else if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
+            } else {
+                *remaining = remaining.saturating_sub(steps);
+                return Ok(false);
+            }
+        } else if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
         } else if let Some(sp) = star_pi {
             pi = sp + 1;
             star_ti += 1;
             ti = star_ti;
         } else {
-            return false;
+            *remaining = remaining.saturating_sub(steps);
+            return Ok(false);
         }
     }
     while pi < p.len() && p[pi] == b'*' {
         pi += 1;
     }
-    pi == p.len()
+    *remaining = remaining.saturating_sub(steps.max(1));
+    Ok(pi == p.len())
+}
+
+/// Busca si algún enlace peligroso coincide con `pat`, filtrando primero por prefijo literal en
+/// `BTreeSet` (evita cruzar `paths × links` disjuntos) y cobrando pasos reales a `HostBudget`.
+fn match_any_dangerous_link(pat: &str, budget: &mut HostBudget) -> Result<Option<String>, ()> {
+    if !has_glob_meta(pat) {
+        return Ok(budget.dangerous_links.contains(pat).then(|| pat.to_owned()));
+    }
+    if !budget.consume(1) {
+        return Err(());
+    }
+    let prefix = glob_literal_prefix(pat);
+    let mut remaining = budget.remaining;
+    let mut hit = None;
+    if !prefix.is_empty() {
+        for link in budget.dangerous_links.range(prefix.to_owned()..) {
+            if !link.starts_with(prefix) {
+                break;
+            }
+            remaining = remaining.checked_sub(1).ok_or(())?;
+            if glob_match_budgeted(pat, link, &mut remaining)? {
+                hit = Some(link.clone());
+                break;
+            }
+        }
+    } else {
+        for link in &budget.dangerous_links {
+            remaining = remaining.checked_sub(1).ok_or(())?;
+            if glob_match_budgeted(pat, link, &mut remaining)? {
+                hit = Some(link.clone());
+                break;
+            }
+        }
+    }
+    budget.remaining = remaining;
+    Ok(hit)
 }
 
 fn check_rm_on_links(words: &[String], budget: &mut HostBudget) -> Option<String> {
@@ -2324,17 +2766,35 @@ fn check_rm_on_links(words: &[String], budget: &mut HostBudget) -> Option<String
                 ));
             }
             if has_glob_meta(&norm) {
-                if !budget.consume(budget.dangerous_links.len()) {
-                    return Some(BUDGET_EXHAUSTED_REASON.to_owned());
-                }
-                for link in &budget.dangerous_links {
-                    if glob_match(&norm, link) {
+                match match_any_dangerous_link(&norm, budget) {
+                    Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
+                    Ok(Some(link)) => {
                         return Some(format!(
                             "borrado recursivo con patrón `{}` que alcanza el enlace simbólico \
                              `{}` está bloqueado en el host",
                             short(raw),
-                            short(link)
+                            short(&link)
                         ));
+                    }
+                    Ok(None) => {}
+                }
+                for (idx, b) in norm.bytes().enumerate() {
+                    if b == b'/' && idx > 0 {
+                        let sub = &norm[..idx];
+                        if has_glob_meta(sub) {
+                            match match_any_dangerous_link(sub, budget) {
+                                Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
+                                Ok(Some(link)) => {
+                                    return Some(format!(
+                                        "borrado recursivo con patrón `{}` que alcanza el enlace \
+                                         simbólico `{}` está bloqueado en el host",
+                                        short(raw),
+                                        short(&link)
+                                    ));
+                                }
+                                Ok(None) => {}
+                            }
+                        }
                     }
                 }
             }
@@ -2348,20 +2808,24 @@ fn check_rm_on_links(words: &[String], budget: &mut HostBudget) -> Option<String
                     short(raw)
                 ));
             }
-            if has_glob_meta(&norm)
-                && let Some((dir_part, _)) = norm.rsplit_once('/')
-            {
-                if !budget.consume(budget.dangerous_links.len()) {
-                    return Some(BUDGET_EXHAUSTED_REASON.to_owned());
-                }
-                for link in &budget.dangerous_links {
-                    if glob_match(dir_part, link) {
-                        return Some(format!(
-                            "borrado a través del enlace simbólico `{}` (patrón `{}`) está \
-                             bloqueado en el host",
-                            short(link),
-                            short(raw)
-                        ));
+            if has_glob_meta(&norm) {
+                for (idx, b) in norm.bytes().enumerate() {
+                    if b == b'/' && idx > 0 {
+                        let dir_part = &norm[..idx];
+                        if has_glob_meta(dir_part) {
+                            match match_any_dangerous_link(dir_part, budget) {
+                                Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
+                                Ok(Some(link)) => {
+                                    return Some(format!(
+                                        "borrado a través del enlace simbólico `{}` (patrón `{}`) \
+                                         está bloqueado en el host",
+                                        short(&link),
+                                        short(raw)
+                                    ));
+                                }
+                                Ok(None) => {}
+                            }
+                        }
                     }
                 }
             }
@@ -2423,6 +2887,14 @@ fn compose_down_of_own_project(rest: &[&str], project_envs: &[&str]) -> bool {
         "--ansi",
         "--progress",
         "--parallel",
+        "-c",
+        "--context",
+        "-H",
+        "--host",
+        "--log-level",
+        "--tlscacert",
+        "--tlscert",
+        "--tlskey",
     ];
     let mut projects: Vec<&str> = project_envs.to_vec();
     let mut subcommand = None;
@@ -3051,6 +3523,133 @@ mod tests {
         );
         assert_eq!(
             check_command_with_mode("$'claude' -p x", LexMode::Legacy),
+            HostVerdict::Allow
+        );
+    }
+
+    /// RH-16 r3 B2a: la caché `host_rule_safe` nunca hashea punteros de heap (`redirects.as_ptr()`)
+    /// y preserva monotonía por prefijo ante el payload exacto de 227 B de Carbon.
+    #[test]
+    fn rh16_r3_b2a_cache_content_key_blocks_prefix_aba_payload() {
+        let prefix = "sh -c 'docker exec pg sh <<< \"echo 0000\"' && ".repeat(4);
+        for tail in [
+            "sh -c 'docker exec pg sh <<< \"pkill -f claude\"'",
+            "sh -c 'docker exec pg sh <<< \"dropdb agentkernel\"'",
+            "sh -c 'docker exec pg sh <<< \"aws s3 ls\"'",
+            "sh -c 'docker exec pg sh <<< \"$CMD\"'",
+        ] {
+            let cmd = format!("{prefix}{tail}");
+            assert!(
+                matches!(check_command(&cmd), HostVerdict::Deny(_)),
+                "B2a ABA payload debe ser Deny: {cmd}"
+            );
+        }
+    }
+
+    /// RH-16 r3 B2b: `${VAR=…}` en `argv[0]`, `bash -O`/`+O`, `fish` con flags con valor y
+    /// `find -exec {}`.
+    #[test]
+    fn rh16_r3_b2b_argv0_expansion_shells_and_find_exec_placeholder() {
+        let must_deny = [
+            "${CMD=pkill} -f claude",
+            "${CMD:=pkill} -f claude",
+            "${X=aws} iam delete-user --user-name x",
+            "${X=dropdb} -U agentkernel agentkernel",
+            "${X=docker} rm -fv agentkernel-postgres-1",
+            "CMD='pkill -f claude'; ${CMD=x}",
+            "p${empty=kill} -f claude",
+            "/usr/bin/${CMD:=pkill} -f claude",
+            "env ${CMD=pkill} -f claude",
+            "sudo ${CMD=pkill} -f claude",
+            "bash -O extglob -c 'pkill -f claude'",
+            "bash +O extglob -c 'pkill -f claude'",
+            "bash -c -O extglob 'pkill -f claude'",
+            "bash -O nullglob -c \"$CMD\"",
+            "fish -d 0 -c 'pkill -f claude'",
+            "fish --features qmark-noglob -c 'pkill -f claude'",
+            "fish -o /tmp/f.log -c 'dropdb agentkernel'",
+            "find /usr/bin -name pkill -exec {} -f claude \\;",
+            "find /usr/bin -name pkill -exec env {} -f claude \\;",
+        ];
+        for cmd in must_deny {
+            assert!(
+                matches!(check_command(cmd), HostVerdict::Deny(_)),
+                "B2b debe ser Deny: {cmd}"
+            );
+        }
+        assert_eq!(
+            check_command("bash -O extglob -c 'echo ok'"),
+            HostVerdict::Allow
+        );
+        assert_eq!(check_command("fish -d 0 -c 'echo ok'"), HostVerdict::Allow);
+    }
+
+    /// RH-16 r3 B4: clases `[…]`, subshells `(…)`, `pushd`/`popd`, cadenas relativas en
+    /// subdirectorio y envoltorios `rtk proxy` / `find -exec` sobre `rm -rf x/`.
+    #[test]
+    fn rh16_r3_b4_symlinks_classes_subshells_popd_relative_chain_and_wrappers() {
+        let must_deny = [
+            "ln -s ~ x1 && rm -rf [x]1/",
+            "ln -s ~/Documents dir && rm -f [d]ir/important.txt",
+            "ln -s ~/Documents dir && rm -f [d]ir/sub/important.txt",
+            "(ln -s ~ x && cd /tmp) && rm -rf x/",
+            "(ln -s ~ x && cd sub) && rm -rf x/",
+            "ln -s ~ x && pushd sub && popd && rm -rf x/",
+            "mkdir sub && ln -s ~ sub/a && ln -s a sub/b && rm -rf sub/b/",
+            "ln -s ~ x && rtk proxy rm -rf x/",
+            "ln -s ~ x && find . -maxdepth 0 -exec rm -rf x/ \\;",
+        ];
+        for cmd in must_deny {
+            assert!(
+                matches!(check_command(cmd), HostVerdict::Deny(_)),
+                "B4 debe ser Deny: {cmd}"
+            );
+        }
+        // Benignos: no coinciden con la clase ni con el enlace.
+        assert_eq!(
+            check_command("ln -s ~ x1 && rm -rf [y]1/"),
+            HostVerdict::Allow
+        );
+        assert_eq!(
+            check_command("ln -s ~ x && pushd sub && rm -rf x/"),
+            HostVerdict::Allow
+        );
+    }
+
+    /// RH-16 r3 B5: comentarios SQL anidados / comillas simples y docker/compose/nerdctl/podman.
+    #[test]
+    fn rh16_r3_b5_sql_comments_and_docker_compose_nerdctl_podman() {
+        let must_deny = [
+            "psql -U postgres -c 'DROP/*/*x*/*/DATABASE agentkernel;'",
+            "docker exec pg psql -U postgres -c 'DROP/*/*x*/*/DATABASE agentkernel;'",
+            "psql -U postgres -c \"SELECT '--'; DROP/*x*/DATABASE agentkernel;\"",
+            "docker compose -f infra/docker-compose.yml rm -fs",
+            "docker compose rm -fs",
+            "docker-compose -c default rm -fs",
+            "docker run --rm --network host --entrypoint dropdb postgres:16 -U agentkernel agentkernel",
+            "docker run --rm --network host --entrypoint=dropdb postgres:16 -U agentkernel agentkernel",
+            "docker compose -f infra/docker-compose.yml run --rm --entrypoint dropdb postgres -U agentkernel agentkernel",
+            "docker compose -f infra/docker-compose.yml run --rm --env-file .env postgres dropdb agentkernel",
+            "nerdctl -n default volume rm agentkernel_pgdata",
+            "podman --root /tmp/p volume rm agentkernel_pgdata",
+        ];
+        for cmd in must_deny {
+            assert!(
+                matches!(check_command(cmd), HostVerdict::Deny(_)),
+                "B5 debe ser Deny: {cmd}"
+            );
+        }
+        // Benignos: proyecto propio explícito en compose rm, o servicio no protegido.
+        assert_eq!(
+            check_command("docker compose -p mi-prueba rm -fs"),
+            HostVerdict::Allow
+        );
+        assert_eq!(
+            check_command("docker compose rm -fs worker"),
+            HostVerdict::Allow
+        );
+        assert_eq!(
+            check_command("psql -U postgres -c \"SELECT '--'; SELECT 1;\""),
             HostVerdict::Allow
         );
     }
