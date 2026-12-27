@@ -5685,7 +5685,7 @@ fn strip_wrappers_scan(
                     j += 1;
                     break;
                 }
-                if flag != "-p" {
+                if !(flag.len() >= 2 && flag[1..].bytes().all(|b| b == b'p')) {
                     non_builtin_flag = true;
                 }
                 if !flag.starts_with("--") && flag[1..].contains(['v', 'V']) {

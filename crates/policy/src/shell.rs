@@ -2378,17 +2378,104 @@ struct PendingHereDoc {
     quoted: bool,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum AssignState {
+    /// Inicio de palabra: esperando primer carácter de identificador (`[A-Za-z_]`).
+    #[default]
+    Start,
+    /// Dentro del identificador (`[A-Za-z0-9_]*`).
+    Ident,
+    /// Dentro de subíndice `[…]` con profundidad de corchetes `>= 1`.
+    Subscript(u32),
+    /// Justo después del `]` que cerró el subíndice (solo admite `+` o `=`).
+    AfterSubscript,
+    /// Justo después de `+` (solo admite `=`).
+    AfterPlus,
+    /// Ya se vio `=` válido sin comillas: la palabra es una asignación.
+    Done,
+    /// Inválida como asignación del shell padre.
+    Invalid,
+}
+
+impl AssignState {
+    fn reset(&mut self) {
+        *self = Self::Start;
+    }
+
+    fn is_assign(self) -> bool {
+        self == Self::Done
+    }
+
+    fn on_quoted_or_expansion(&mut self) {
+        match *self {
+            Self::Done | Self::Subscript(_) => {}
+            _ => *self = Self::Invalid,
+        }
+    }
+
+    fn on_unquoted_byte(&mut self, b: u8) {
+        match *self {
+            Self::Done | Self::Invalid => {}
+            Self::Start => {
+                *self = if b.is_ascii_alphabetic() || b == b'_' {
+                    Self::Ident
+                } else {
+                    Self::Invalid
+                };
+            }
+            Self::Ident => {
+                if b.is_ascii_alphanumeric() || b == b'_' {
+                    // continúa en identificador
+                } else if b == b'[' {
+                    *self = Self::Subscript(1);
+                } else if b == b'+' {
+                    *self = Self::AfterPlus;
+                } else if b == b'=' {
+                    *self = Self::Done;
+                } else {
+                    *self = Self::Invalid;
+                }
+            }
+            Self::Subscript(depth) => {
+                if b == b'[' {
+                    *self = Self::Subscript(depth.saturating_add(1));
+                } else if b == b']' {
+                    *self = if depth == 1 {
+                        Self::AfterSubscript
+                    } else {
+                        Self::Subscript(depth - 1)
+                    };
+                }
+            }
+            Self::AfterSubscript => {
+                *self = match b {
+                    b'+' => Self::AfterPlus,
+                    b'=' => Self::Done,
+                    _ => Self::Invalid,
+                };
+            }
+            Self::AfterPlus => {
+                *self = if b == b'=' { Self::Done } else { Self::Invalid };
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct ScopeCmdMeta {
     compound_redir_start: Option<(usize, i32)>,
     compound_redir_seq: i32,
     double_bracket_start: Option<usize>,
-    word_assign_unquoted: bool,
+    word_assign_state: AssignState,
     words_assign_unquoted: Vec<bool>,
-    had_prefix_redir: bool,
+    first_redir_word_idx: Option<usize>,
 }
 
 impl ScopeCmdMeta {
+    fn mark_redir(&mut self, words_len: usize) {
+        self.first_redir_word_idx.get_or_insert(words_len);
+    }
+
     fn set_compound_redir(&mut self, start: usize) {
         self.compound_redir_seq = self.compound_redir_seq.saturating_add(1);
         self.compound_redir_start = Some((start, self.compound_redir_seq));
@@ -2646,13 +2733,8 @@ fn truncate_frames(
     }
 }
 
-fn frame_compound_redir_start(frame: &ScopeFrame, arena: &PipeArena) -> Option<usize> {
-    let gid = frame.group_id?;
-    if arena.groups.get(gid as usize)?.kind == GroupKind::Function {
-        None
-    } else {
-        Some(frame.start_cmd_idx)
-    }
+fn frame_compound_redir_start(frame: &ScopeFrame) -> Option<usize> {
+    frame.group_id.map(|_| frame.start_cmd_idx)
 }
 
 fn close_weak_frame(
@@ -2678,7 +2760,7 @@ fn close_weak_frame(
             frames[base_idx].weak_counts[s] = frames[base_idx].weak_counts[s].saturating_sub(1);
         }
         if popped.close == target {
-            return frame_compound_redir_start(&popped, arena);
+            return frame_compound_redir_start(&popped);
         }
     }
     None
@@ -2935,10 +3017,10 @@ impl<'a> Lexer<'a> {
             if *in_word {
                 let w = std::mem::take(word);
                 let quoted = *word_quoted;
-                let assign_unquoted = compound_redir_start.word_assign_unquoted;
+                let assign_unquoted = compound_redir_start.word_assign_state.is_assign();
                 *in_word = false;
                 *word_quoted = false;
-                compound_redir_start.word_assign_unquoted = false;
+                compound_redir_start.word_assign_state.reset();
                 let mut closed_brace = false;
                 let mut closed_compound = false;
                 let top_flow_idx = flow_frames.last().copied();
@@ -2964,8 +3046,7 @@ impl<'a> Lexer<'a> {
                         }
                         CaseState::ExpectPatternStart => {
                             if !quoted && w == "esac" {
-                                let closed_redir =
-                                    frame_compound_redir_start(&frames[flow_idx], arena);
+                                let closed_redir = frame_compound_redir_start(&frames[flow_idx]);
                                 flow_frames.pop();
                                 truncate_frames(
                                     frames,
@@ -3002,12 +3083,10 @@ impl<'a> Lexer<'a> {
                         Some(b']') if w == "]]" => {
                             if *in_double_bracket {
                                 *in_double_bracket = false;
-                                if let Some(start) =
-                                    compound_redir_start.double_bracket_start.take()
-                                {
-                                    compound_redir_start.set_compound_redir(start);
-                                    closed_compound = true;
-                                }
+                            }
+                            if let Some(start) = compound_redir_start.double_bracket_start.take() {
+                                compound_redir_start.set_compound_redir(start);
+                                closed_compound = true;
                             }
                             *pending_func_def = false;
                         }
@@ -3049,8 +3128,7 @@ impl<'a> Lexer<'a> {
                                 && let Some(flow_idx) = top_flow_idx
                                 && frames[flow_idx].close == CloseKind::Esac
                             {
-                                let closed_redir =
-                                    frame_compound_redir_start(&frames[flow_idx], arena);
+                                let closed_redir = frame_compound_redir_start(&frames[flow_idx]);
                                 flow_frames.pop();
                                 truncate_frames(
                                     frames,
@@ -3320,12 +3398,12 @@ impl<'a> Lexer<'a> {
                         words,
                         words_quoted,
                         &compound_redir_start.words_assign_unquoted,
-                        compound_redir_start.had_prefix_redir,
+                        compound_redir_start.first_redir_word_idx,
                     )
                 };
                 words_quoted.clear();
                 compound_redir_start.words_assign_unquoted.clear();
-                compound_redir_start.had_prefix_redir = false;
+                compound_redir_start.first_redir_word_idx = None;
                 if flow_cmd_pos.idx != 0 || flow_cmd_pos.in_time_opts || flow_cmd_pos.dead {
                     *flow_cmd_pos = CmdPosCursor::DEFAULT;
                 }
@@ -3354,7 +3432,7 @@ impl<'a> Lexer<'a> {
                 *pending_heredoc_assigned = pending_heredocs.len();
             } else {
                 compound_redir_start.words_assign_unquoted.clear();
-                compound_redir_start.had_prefix_redir = false;
+                compound_redir_start.first_redir_word_idx = None;
             }
             compound_redir_start.clear_compound_redir();
             *case_header_cmd = false;
@@ -3514,7 +3592,6 @@ impl<'a> Lexer<'a> {
                         self.arena,
                     );
                     in_double_bracket = false;
-                    compound_redir_start.double_bracket_start = None;
                     extglob_depth = 0;
                     self.pos += 1;
                     if !pending_heredocs.is_empty() {
@@ -3547,18 +3624,27 @@ impl<'a> Lexer<'a> {
                 b'\'' => {
                     in_word = true;
                     word_quoted = true;
+                    compound_redir_start
+                        .word_assign_state
+                        .on_quoted_or_expansion();
                     self.read_single_quoted(&mut word);
                 }
                 // Comillas dobles `"..."` (D3).
                 b'"' => {
                     in_word = true;
                     word_quoted = true;
+                    compound_redir_start
+                        .word_assign_state
+                        .on_quoted_or_expansion();
                     self.read_double_quoted(&mut word, &mut deferred_cmds);
                 }
                 // Escape fuera de comillas (`\<LF>` ya fue consumido arriba).
                 b'\\' => {
                     in_word = true;
                     word_quoted = true;
+                    compound_redir_start
+                        .word_assign_state
+                        .on_quoted_or_expansion();
                     self.pos += 1;
                     if let Some(ch) = self.bump_char() {
                         word.push(ch);
@@ -3567,11 +3653,17 @@ impl<'a> Lexer<'a> {
                 // `$`: `$'…'`, `$"…"`, `$((…))`, `$(…)`, `${…}` o literal.
                 b'$' => {
                     in_word = true;
+                    compound_redir_start
+                        .word_assign_state
+                        .on_quoted_or_expansion();
                     self.read_dollar(false, &mut word, &mut word_quoted, &mut deferred_cmds);
                 }
                 // Comillas invertidas `` `…` `` (D9).
                 b'`' => {
                     in_word = true;
+                    compound_redir_start
+                        .word_assign_state
+                        .on_quoted_or_expansion();
                     self.read_backticks(false, &mut word, &mut deferred_cmds);
                 }
                 // Operadores de control `;`, `;;`, `;&`, `;;&`.
@@ -3714,9 +3806,7 @@ impl<'a> Lexer<'a> {
                         } else {
                             RedirectOp::AndOut
                         };
-                        if words.is_empty() {
-                            compound_redir_start.had_prefix_redir = true;
-                        }
+                        compound_redir_start.mark_redir(words.len());
                         let (redir_cmd_idx, redir_order) =
                             compound_redir_start.redir_target(scope_cmds.len());
                         self.scope_cmd_count =
@@ -4081,8 +4171,7 @@ impl<'a> Lexer<'a> {
                         );
                         flow_frames.pop();
                         let start_cmd_idx = frames[flow_idx].start_cmd_idx;
-                        let closed_redir =
-                            frame_compound_redir_start(&frames[flow_idx], self.arena);
+                        let closed_redir = frame_compound_redir_start(&frames[flow_idx]);
                         truncate_frames(
                             &mut frames,
                             flow_idx,
@@ -4195,6 +4284,7 @@ impl<'a> Lexer<'a> {
                                 self.arena,
                             );
                             in_word = true;
+                            compound_redir_start.word_assign_state.on_unquoted_byte(b);
                             word.push(b as char);
                             self.pos += 1;
                             continue;
@@ -4204,6 +4294,9 @@ impl<'a> Lexer<'a> {
                     if self.bytes.get(next) == Some(&b'(') {
                         let sub_start = self.pos;
                         in_word = true;
+                        compound_redir_start
+                            .word_assign_state
+                            .on_quoted_or_expansion();
                         if let Some(end_pos) = self.lookup_seen_sub(sub_start, false) {
                             self.pos = end_pos;
                             word.push_str("$(...)");
@@ -4218,7 +4311,7 @@ impl<'a> Lexer<'a> {
                     let fd = if in_word && !word_quoted && is_redirect_fd(&word) {
                         in_word = false;
                         word_quoted = false;
-                        compound_redir_start.word_assign_unquoted = false;
+                        compound_redir_start.word_assign_state.reset();
                         Some(std::mem::take(&mut word))
                     } else {
                         flush_word(
@@ -4245,9 +4338,7 @@ impl<'a> Lexer<'a> {
                         None
                     };
                     let op = self.read_redirect_op(b);
-                    if words.is_empty() {
-                        compound_redir_start.had_prefix_redir = true;
-                    }
+                    compound_redir_start.mark_redir(words.len());
                     let (redir_cmd_idx, redir_order) =
                         compound_redir_start.redir_target(scope_cmds.len());
                     self.scope_cmd_count = self.scope_cmd_base.saturating_add(redir_cmd_idx as u32);
@@ -4264,13 +4355,7 @@ impl<'a> Lexer<'a> {
                 // Cualquier otro carácter de palabra (incluidos `\r`, `\v`, `\f` y espacios Unicode).
                 _ => {
                     in_word = true;
-                    if b == b'='
-                        && !word_quoted
-                        && !compound_redir_start.word_assign_unquoted
-                        && is_shell_ident(&word)
-                    {
-                        compound_redir_start.word_assign_unquoted = true;
-                    }
+                    compound_redir_start.word_assign_state.on_unquoted_byte(b);
                     if b.is_ascii() {
                         word.push(b as char);
                         self.pos += 1;
@@ -5992,35 +6077,34 @@ fn parent_shell_builtin_idx(
     words: &[String],
     words_quoted: &[bool],
     words_assign_unquoted: &[bool],
-    had_prefix_redir: bool,
+    first_redir_word_idx: Option<usize>,
 ) -> Option<u32> {
     let is_unquoted = |idx: usize| !words_quoted.get(idx).copied().unwrap_or(false);
+    let kw_limit = first_redir_word_idx.unwrap_or(words.len());
     let mut i = 0usize;
-    if !had_prefix_redir {
-        while i < words.len() {
-            if !is_unquoted(i) {
-                break;
+    while i < kw_limit {
+        if !is_unquoted(i) {
+            break;
+        }
+        match words[i].as_str() {
+            "if" | "elif" | "while" | "until" | "then" | "do" | "else" | "!" | "{" | "}" | "fi"
+            | "done" | "esac" => {
+                i += 1;
             }
-            match words[i].as_str() {
-                "if" | "elif" | "while" | "until" | "then" | "do" | "else" | "!" | "{" | "}"
-                | "fi" | "done" | "esac" => {
-                    i += 1;
-                }
-                "time" => {
-                    i += 1;
-                    while i < words.len() && is_unquoted(i) {
-                        match words[i].as_str() {
-                            "-p" => i += 1,
-                            "--" => {
-                                i += 1;
-                                break;
-                            }
-                            _ => break,
+            "time" => {
+                i += 1;
+                while i < kw_limit && is_unquoted(i) {
+                    match words[i].as_str() {
+                        "-p" => i += 1,
+                        "--" => {
+                            i += 1;
+                            break;
                         }
+                        _ => break,
                     }
                 }
-                _ => break,
             }
+            _ => break,
         }
     }
     while i < words.len() && words_assign_unquoted.get(i).copied().unwrap_or(false) {
@@ -6037,7 +6121,7 @@ fn parent_shell_builtin_idx(
             "command" => {
                 i += 1;
                 while let Some(w) = words.get(i).map(String::as_str) {
-                    if w == "-p" {
+                    if w.len() >= 2 && w.starts_with('-') && w[1..].bytes().all(|b| b == b'p') {
                         i += 1;
                     } else if w == "--" {
                         i += 1;

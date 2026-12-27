@@ -5081,4 +5081,69 @@ mod tests {
             );
         }
     }
+
+    /// RH-16 r10 B4: `[[ … \n … ]]` multilínea, funciones con redirección adjunta, redirecciones
+    /// tras prefijos compuestos (`first_redir_word_idx`), asignaciones `+=`/`[sub]=`/`[sub]+=`,
+    /// y grupos cortos `command -pp…`.
+    #[test]
+    fn rh16_r10_b4_multiline_bracket_func_redir_and_assign_cmd_p() {
+        let must_deny = [
+            // B4.1a: `[[ … \n … ]]` multilínea con redirección adjunta.
+            "[[\n \"\" == \"$(rm -rf x/)\"\n]] <<< \"$(ln -s ~ x)\"",
+            "[[ a == a &&\n \"\" == \"$(rm -rf x/)\" ]] <<< \"$(ln -s ~ x)\"",
+            // B4.1b: funciones con redirección adjunta en `{…}`, `(…)`, `if`, `for`, `case`.
+            r#"f() { rm -rf x/; } <<< "$(ln -s ~ x)"; f"#,
+            r#"function f() { rm -rf x/; } <<< "$(ln -s ~ x)"; f"#,
+            r#"f() ( rm -rf x/ ) <<< "$(ln -s ~ x)"; f"#,
+            r#"f() if true; then rm -rf x/; fi <<< "$(ln -s ~ x)"; f"#,
+            r#"f() for i in 1; do rm -rf x/; done <<< "$(ln -s ~ x)"; f"#,
+            r#"f() case 1 in *) rm -rf x/;; esac <<< "$(ln -s ~ x)"; f"#,
+            // B4.2a: redirección tras prefijo compuesto invalida keywords/opciones posteriores.
+            r#"ln -s ~ x && time >/dev/null time cd /tmp && rm -rf $'x/'"#,
+            r#"ln -s ~ x && if >/dev/null time cd /tmp; then :; fi && rm -rf $'x/'"#,
+            r#"ln -s ~ x && { >/dev/null time cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x; if >/dev/null ! cd /tmp 2>/dev/null; then :; fi; rm -rf $'x/'"#,
+            r#"ln -s ~ x; time >/dev/null -p cd /tmp 2>/dev/null; rm -rf $'x/'"#,
+            // B4.2b: asignaciones `+=` / `[sub]=` / `[sub]+=` / `["sub"]=` y `command -pp…`
+            // sí ejecutan `cd`/`eval` en el shell padre y deben rastrearse en `symlink_cwd`.
+            r#"mkdir -p sub && ln -s ~ sub/x && A+=1 cd sub && rm -rf x/"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && A[0]=1 cd sub && rm -rf $'x/'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && A[0]+=1 cd sub && rm -rf $'x/'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && A["0"]=1 cd sub && rm -rf $'x/'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && command -pp cd sub && rm -rf x/"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && command -pp eval "cd sub" && rm -rf x/"#,
+            // Asignaciones con comillas fuera de `[…]` o basura entre `]` y `=` NO son prefijos.
+            r#"ln -s ~ x && A""=1 cd /tmp && rm -rf x/"#,
+            r#"ln -s ~ x && A\+=1 cd /tmp && rm -rf x/"#,
+            r#"ln -s ~ x && A\[0]=1 cd /tmp && rm -rf x/"#,
+            r#"ln -s ~ x && A[0\]=1 cd /tmp && rm -rf x/"#,
+            r#"ln -s ~ x && A[0]x=1 cd /tmp && rm -rf x/"#,
+            r#"ln -s ~ x && A[0]""=1 cd /tmp && rm -rf x/"#,
+            r#"ln -s ~ x && A[0]+""=1 cd /tmp && rm -rf x/"#,
+            r#"ln -s ~ x && command -Z cd /tmp && rm -rf x/"#,
+        ];
+        for cmd in must_deny {
+            assert!(
+                matches!(check_command(cmd), HostVerdict::Deny(_)),
+                "r10 B4 debe ser Deny: {cmd}"
+            );
+        }
+        let must_allow = [
+            "cd -P /tmp",
+            "time -p true",
+            "command -p ls",
+            "command -pp ls",
+            "ln -s ~ x && cd /tmp && rm -rf build",
+            "ln -s ~ x && A+=1 cd /tmp && rm -rf x/",
+            "ln -s ~ x && A[0]=1 cd /tmp && rm -rf x/",
+            "ln -s ~ x && command -pp cd /tmp && rm -rf x/",
+        ];
+        for cmd in must_allow {
+            assert_eq!(
+                check_command(cmd),
+                HostVerdict::Allow,
+                "r10 B4 benigno debe ser Allow: {cmd}"
+            );
+        }
+    }
 }
