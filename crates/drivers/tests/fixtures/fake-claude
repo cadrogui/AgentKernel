@@ -112,6 +112,55 @@ read_oauth_fd() {
     fi
 }
 
+# Lee la clave de la API desde `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR` (RH-31 / ADR-0078 §7),
+# cierra el descriptor y borra la variable del entorno (igual que la CLI real). Nunca la exporta.
+api_key_fd_value=""
+api_key_fd_kind="none"
+api_key_fd_status="absent"
+read_api_key_fd() {
+    local fd="${CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR:-}"
+    api_key_fd_value=""
+    api_key_fd_kind="none"
+    api_key_fd_status="absent"
+    if [ -z "$fd" ]; then
+        return 1
+    fi
+    if [ "$fd" != "3" ]; then
+        case "$fd" in
+            ''|*[!0-9]*) ;;
+            *) eval "exec ${fd}<&-" 2>/dev/null || true ;;
+        esac
+        unset CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR
+        api_key_fd_status="invalid"
+        return 1
+    fi
+    local out
+    if out="$(/usr/bin/perl -e '
+        my $fd = $ARGV[0];
+        open(my $fh, "<&=", $fd) or exit 2;
+        my $kind = (-S $fh) ? "socket" : ((-p $fh) ? "pipe" : "other");
+        local $/;
+        my $data = <$fh>;
+        close($fh);
+        exit 3 if !defined($data) || $data eq "";
+        $data =~ s/\n\z//;
+        exit 3 if $data eq "";
+        print "$kind\n$data";
+    ' "$fd" 2>/dev/null)"; then
+        api_key_fd_kind="${out%%$'\n'*}"
+        api_key_fd_value="${out#*$'\n'}"
+        api_key_fd_status="received"
+        eval "exec ${fd}<&-" 2>/dev/null || true
+        unset CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR
+        return 0
+    else
+        eval "exec ${fd}<&-" 2>/dev/null || true
+        unset CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR
+        api_key_fd_status="unreadable"
+        return 1
+    fi
+}
+
 if [ "${1:-}" = "--version" ]; then
     if [ -n "${FAKE_CLAUDE_RECORD:-}" ]; then
         mkdir -p "$FAKE_CLAUDE_RECORD"
@@ -120,6 +169,11 @@ if [ "${1:-}" = "--version" ]; then
             echo set > "$FAKE_CLAUDE_RECORD/version_oauth_fd"
         else
             echo unset > "$FAKE_CLAUDE_RECORD/version_oauth_fd"
+        fi
+        if [ -n "${CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR:-}" ]; then
+            echo set > "$FAKE_CLAUDE_RECORD/version_api_key_fd"
+        else
+            echo unset > "$FAKE_CLAUDE_RECORD/version_api_key_fd"
         fi
     fi
     echo "2.1.285 (Claude Code)"
@@ -167,9 +221,10 @@ if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
     esac
 fi
 
-# Consume el descriptor OAuth al arrancar (cierra FD y borra la variable del entorno) antes de
-# registrar `env_keys` o lanzar herramientas.
+# Consume los descriptores OAuth / API key al arrancar (cierra FD y borra la variable del
+# entorno) antes de registrar `env_keys` o lanzar herramientas.
 read_oauth_fd || true
+read_api_key_fd || true
 
 record="${FAKE_CLAUDE_RECORD:-}"
 if [ -n "$record" ]; then
@@ -178,6 +233,7 @@ if [ -n "$record" ]; then
     # Solo las claves: el archivo no debe tener valores.
     env | cut -d= -f1 | sort > "$record/env_keys"
     printf '%s %s\n' "$oauth_fd_status" "$oauth_fd_kind" > "$record/oauth_fd"
+    printf '%s %s\n' "$api_key_fd_status" "$api_key_fd_kind" > "$record/api_key_fd"
     cat > "$record/stdin"
     pwd > "$record/cwd"
     printf '%s\n' "${HOME:-}" > "$record/home"
@@ -188,6 +244,10 @@ else
 fi
 
 if [ "${FAKE_CLAUDE_AUTH:-}" = "oauth_token" ] && { [ "$oauth_fd_status" != "received" ] || [ "$oauth_fd_kind" != "socket" ]; }; then
+    cat "$here/stream/not_logged_in.jsonl"
+    exit 1
+fi
+if [ "${FAKE_CLAUDE_AUTH:-}" = "api_key_fd" ] && { [ "$api_key_fd_status" != "received" ] || [ "$api_key_fd_kind" != "socket" ]; }; then
     cat "$here/stream/not_logged_in.jsonl"
     exit 1
 fi
@@ -492,9 +552,9 @@ case "$scenario" in
         exit 0
         ;;
     leaky_oauth_fd)
-        # ADR-0078: imprime el token leído del descriptor 3 en stdout y stderr para comprobar
-        # que el redactor lo sigue tapando en traza, stderr_tail y RunOutcome.
-        tok="$oauth_fd_token"
+        # ADR-0078 / RH-31: imprime el secreto leído del descriptor 3 (OAuth o API key) en stdout
+        # y stderr para comprobar que el redactor lo sigue tapando en traza, stderr_tail y RunOutcome.
+        tok="${oauth_fd_token:-$api_key_fd_value}"
         printf 'stderr filtró %s\n' "$tok" >&2
         if [ "${FAKE_LEAK_FAIL:-}" = "missing" ]; then
             exit 1
@@ -681,16 +741,22 @@ case "$scenario" in
         exit 0
         ;;
     api_call)
-        # E4-S7: corrida por la API. Registra si llegaron la clave de la API y el login de la
-        # suscripción (nunca los valores) y llama con la clave a un servidor FALSO local
-        # (`FAKE_API_URL`, nunca Anthropic) para que el test vea qué clave recibió el proceso.
+        # E4-S7 / RH-31: corrida por la API. La clave llega por descriptor FD 3 (`api_key_fd_value`)
+        # y nunca por entorno (`ANTHROPIC_API_KEY`). Registra si llegaron la clave de la API y el
+        # login de la suscripción (nunca los valores), vuelca `env; printenv; set; export -p` de un
+        # subproceso hijo y llama con la clave leída de FD 3 al servidor FALSO local (`FAKE_API_URL`).
         if [ -n "$record" ]; then
-            if [ -n "${ANTHROPIC_API_KEY:-}" ]; then echo set; else echo unset; fi > "$record/api_key"
+            if [ "$api_key_fd_status" = "received" ] && [ "$api_key_fd_kind" = "socket" ] && [ -n "$api_key_fd_value" ]; then
+                echo set
+            else
+                echo unset
+            fi > "$record/api_key"
             if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then echo set; else echo unset; fi > "$record/oauth"
+            bash -c 'env; printenv; set; export -p' > "$record/tool_env" 2>&1 || true
         fi
         if [ -n "${FAKE_API_URL:-}" ]; then
             case "$FAKE_API_URL" in
-                http://127.0.0.1:*) curl -s -o /dev/null -X POST -H "x-api-key: ${ANTHROPIC_API_KEY:-}" \
+                http://127.0.0.1:*) curl -s -o /dev/null -X POST -H "x-api-key: ${api_key_fd_value}" \
                     --data '{}' "$FAKE_API_URL/v1/messages" || true ;;
             esac
         fi

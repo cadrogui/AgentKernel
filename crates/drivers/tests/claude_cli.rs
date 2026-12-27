@@ -1030,6 +1030,7 @@ impl ak_drivers::Launcher for DroppingOAuthLauncher {
             verifier: invocation.verifier,
             tool_job: invocation.tool_job,
             oauth_token: None,
+            api_key: None,
             network: invocation.network,
         };
         ak_drivers::HostLauncher.command(&stripped)
@@ -1465,13 +1466,16 @@ max_turns = 5
         );
     }
 
-    // 3. Sonda `--version`: tampoco recibe FD 3 ni variables OAuth aunque estén en `env`.
+    // 3. Sonda `--version`: tampoco recibe FD 3 ni variables OAuth/API aunque estén en `env`.
     let ver_record = tempfile::tempdir().unwrap();
     let ver_env = base_env()
         .with("FAKE_CLAUDE_RECORD", ver_record.path().to_str().unwrap())
         .with(ak_drivers::OAUTH_TOKEN_ENV, OAUTH_VAL)
         .with("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "3")
-        .with(ak_drivers::OAUTH_RELAY_ENV, OAUTH_VAL);
+        .with(ak_drivers::OAUTH_RELAY_ENV, OAUTH_VAL)
+        .with(ak_drivers::API_KEY_ENV, FAKE_API_KEY)
+        .with("CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "3")
+        .with(ak_drivers::API_KEY_RELAY_ENV, FAKE_API_KEY);
     let cli = ClaudeCodeCli::new(common::fake_claude());
     let version = cli.version(&ver_env).unwrap();
     assert_eq!(version, "2.1.285");
@@ -1480,6 +1484,9 @@ max_turns = 5
         "CLAUDE_CODE_OAUTH_TOKEN",
         "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
         "AK_RELAY_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+        "AK_RELAY_API_KEY",
     ] {
         assert!(
             !ver_keys.lines().any(|k| k == forbidden),
@@ -1489,5 +1496,247 @@ max_turns = 5
     assert_eq!(
         common::read(&ver_record, "version_oauth_fd").trim(),
         "unset"
+    );
+    assert_eq!(
+        common::read(&ver_record, "version_api_key_fd").trim(),
+        "unset"
+    );
+}
+
+// --- RH-31 (ADR-0078 §7): entrega de ANTHROPIC_API_KEY del failover por descriptor FD 3 ---
+
+fn failover_api_profile_with(
+    launcher: std::sync::Arc<dyn ak_drivers::Launcher>,
+    extra: &[&str],
+) -> ak_drivers::Profile {
+    let api_role_toml = r#"
+name = "sre-failover"
+tools = ["Bash", "Read"]
+[[profiles]]
+name = "sre-subscription"
+harness = "claude_code_cli"
+provider = "subscription"
+model = "claude-sonnet-5-5"
+max_turns = 5
+[[profiles]]
+name = "sre-api"
+harness = "claude_code_cli"
+provider = "anthropic_api"
+api_key_credential = "anthropic-api"
+model = "claude-sonnet-5-5"
+max_turns = 5
+"#;
+    let mut allowed = common::test_allowed_env();
+    allowed.extend(extra.iter().map(|s| (*s).to_owned()));
+    let factory = ak_drivers::ProfileFactory::new(ak_drivers::FactoryConfig {
+        tenant: internal_tenant(),
+        internal_tenant: internal_tenant(),
+        claude_bin: common::fake_claude(),
+        launcher,
+        probe_env: base_env(),
+        allowed_env: allowed,
+        own_loop: ak_drivers::OwnLoopConfig::default(),
+    });
+    factory
+        .load_role_str(api_role_toml, "sre-failover.toml")
+        .unwrap()
+        .profiles
+        .into_iter()
+        .nth(1)
+        .unwrap()
+}
+
+/// Criterio de aceptación de RH-31 (ADR-0078 §7): en el perfil de failover a la API,
+/// `ANTHROPIC_API_KEY` llega por FD 3 (socket) y no aparece ni por valor ni por nombre en el
+/// subproceso hijo (`env`, `printenv`, `set`, `export -p`).
+#[test]
+fn api_key_delivered_by_fd_in_failover_profile_is_absent_from_env_printenv_set_export() {
+    const FAILOVER_KEY: &str = "sk-ant-api03-rh31-failover-fd3-0123456789";
+    const OAUTH_VAL: &str = "ak-test-oauth-never-in-failover-0123456789";
+    let profile = failover_api_profile_with(
+        std::sync::Arc::new(ak_drivers::HostLauncher),
+        &[
+            ak_drivers::API_KEY_ENV,
+            "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+            ak_drivers::API_KEY_RELAY_ENV,
+            ak_drivers::OAUTH_TOKEN_ENV,
+        ],
+    );
+
+    for scenario in ["oauth_tool_env", "api_call"] {
+        let spool = tempfile::tempdir().unwrap();
+        let mut s = common::scenario(scenario);
+        s.request.spool_dir = Some(spool.path().to_path_buf());
+        s.request.env.set(ak_drivers::OAUTH_TOKEN_ENV, OAUTH_VAL);
+        s.request
+            .credentials
+            .set(ak_drivers::API_KEY_ENV, FAILOVER_KEY);
+
+        let result = profile.run(&s.request);
+        assert_eq!(
+            result.outcome,
+            RunOutcome::Completed,
+            "{scenario}: {result:?}"
+        );
+        assert_eq!(
+            common::read(&s.record, "api_key_fd").trim(),
+            "received socket",
+            "{scenario}"
+        );
+        assert_eq!(
+            common::read(&s.record, "oauth_fd").trim(),
+            "absent none",
+            "{scenario}"
+        );
+        if scenario == "api_call" {
+            assert_eq!(common::read(&s.record, "api_key").trim(), "set");
+            assert_eq!(common::read(&s.record, "oauth").trim(), "unset");
+        }
+
+        let env_keys = common::read(&s.record, "env_keys");
+        let tool_env = common::read(&s.record, "tool_env");
+        let stream = common::read(&spool, "stream.jsonl");
+        assert!(
+            tool_env.contains("PATH="),
+            "{scenario}: salida vacía: {tool_env}"
+        );
+
+        for forbidden in [
+            FAILOVER_KEY,
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+            "AK_RELAY_API_KEY",
+            OAUTH_VAL,
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+            "AK_RELAY_OAUTH_TOKEN",
+        ] {
+            assert!(
+                !env_keys.contains(forbidden),
+                "{scenario}: {forbidden} apareció en env_keys: {env_keys}"
+            );
+            assert!(
+                !tool_env.contains(forbidden),
+                "{scenario}: {forbidden} apareció en env/printenv/set/export del hijo"
+            );
+            assert!(
+                !stream.contains(forbidden),
+                "{scenario}: {forbidden} apareció en stream.jsonl"
+            );
+        }
+    }
+}
+
+/// RH-31: aunque la clave de la API viaje por FD 3, el redactor sigue tapando su valor en
+/// `stream.jsonl`, `stderr_tail` y `RunOutcome`.
+#[test]
+fn api_key_remains_redacted_in_trace_stderr_and_errors_when_delivered_by_fd() {
+    const FAILOVER_KEY: &str = "sk-ant-api03-rh31-redact-fd3-9876543210";
+    let profile = failover_api_profile_with(
+        std::sync::Arc::new(ak_drivers::HostLauncher),
+        &["FAKE_LEAK_FAIL"],
+    );
+
+    let spool = tempfile::tempdir().unwrap();
+    let mut s = common::scenario("leaky_oauth_fd");
+    s.request.spool_dir = Some(spool.path().to_path_buf());
+    s.request
+        .credentials
+        .set(ak_drivers::API_KEY_ENV, FAILOVER_KEY);
+    let ok_res = profile.run(&s.request);
+    assert_eq!(ok_res.outcome, RunOutcome::Completed, "{ok_res:?}");
+    assert_eq!(
+        common::read(&s.record, "api_key_fd").trim(),
+        "received socket"
+    );
+    let stream = common::read(&spool, "stream.jsonl");
+    assert!(!stream.contains(FAILOVER_KEY), "clave en traza: {stream}");
+    assert!(stream.contains("***"), "faltó redacción en traza: {stream}");
+    let rendered = format!("{ok_res:?}");
+    assert!(
+        !rendered.contains(FAILOVER_KEY),
+        "clave en resultado: {rendered}"
+    );
+    assert!(rendered.contains("***"), "faltó redacción en resultado");
+
+    let mut s_stderr = common::scenario("leaky_oauth_fd");
+    s_stderr
+        .request
+        .credentials
+        .set(ak_drivers::API_KEY_ENV, FAILOVER_KEY);
+    s_stderr.request.env.set("FAKE_LEAK_FAIL", "missing");
+    let stderr_res = profile.run(&s_stderr.request);
+    let RunOutcome::Failed(FailureKind::MissingResult { stderr_tail, .. }) = &stderr_res.outcome
+    else {
+        panic!("se esperaba MissingResult, llegó {:?}", stderr_res.outcome);
+    };
+    assert!(
+        !stderr_tail.contains(FAILOVER_KEY),
+        "clave en stderr_tail: {stderr_tail}"
+    );
+    assert!(
+        stderr_tail.contains("***"),
+        "faltó redacción en stderr_tail: {stderr_tail}"
+    );
+}
+
+/// RH-31: falla cerrada (código 126 ante clave inválida, `NotLoggedIn` si se pierde FD 3) sin
+/// caer jamás en `ANTHROPIC_API_KEY` por entorno.
+#[test]
+fn api_key_fd_failure_fails_closed_without_env_fallback() {
+    let profile = failover_api_profile_with(std::sync::Arc::new(ak_drivers::HostLauncher), &[]);
+
+    for (label, bad_key) in [
+        ("4097 bytes", "k".repeat(ak_drivers::API_KEY_MAX_BYTES + 1)),
+        (
+            "control ASCII",
+            "sk-ant-api03-con\nsalto-0123456789".to_owned(),
+        ),
+    ] {
+        let mut s = common::scenario("success");
+        s.request.credentials.set(ak_drivers::API_KEY_ENV, bad_key);
+        let result = profile.run(&s.request);
+        assert!(
+            matches!(
+                result.outcome,
+                RunOutcome::Failed(FailureKind::MissingResult {
+                    exit_code: Some(126),
+                    ..
+                })
+            ),
+            "{label}: se esperaba MissingResult(126), llegó {:?}",
+            result.outcome
+        );
+        assert!(
+            !s.record.path().join("env_keys").exists(),
+            "{label}: el binario no debía ejecutarse"
+        );
+    }
+
+    let dropping_profile =
+        failover_api_profile_with(std::sync::Arc::new(DroppingOAuthLauncher), &[]);
+    let mut s_drop = common::scenario("success");
+    s_drop.request.env.set("FAKE_CLAUDE_AUTH", "api_key_fd");
+    s_drop
+        .request
+        .credentials
+        .set(ak_drivers::API_KEY_ENV, "sk-ant-api03-dropped-0123456789");
+    let drop_result = dropping_profile.run(&s_drop.request);
+    assert!(
+        matches!(
+            drop_result.outcome,
+            RunOutcome::Failed(FailureKind::NotLoggedIn { .. })
+        ),
+        "se esperaba NotLoggedIn con DroppingOAuthLauncher, llegó {:?}",
+        drop_result.outcome
+    );
+    let drop_keys = common::read(&s_drop.record, "env_keys");
+    assert!(
+        !drop_keys.lines().any(|k| k == "ANTHROPIC_API_KEY"),
+        "ANTHROPIC_API_KEY cayó al entorno: {drop_keys}"
+    );
+    assert_eq!(
+        common::read(&s_drop.record, "api_key_fd").trim(),
+        "absent none"
     );
 }

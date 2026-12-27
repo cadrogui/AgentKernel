@@ -157,6 +157,7 @@ impl SandboxExec {
             verifier: true,
             tool_job: None,
             oauth_token: None,
+            api_key: None,
             network: self.network,
         };
         let spawned = self.launcher.command(&invocation).and_then(|mut cmd| {

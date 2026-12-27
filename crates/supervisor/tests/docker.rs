@@ -538,6 +538,7 @@ print $data;
         verifier: false,
         tool_job: None,
         oauth_token: Some(OAuthToken::new(token)),
+        api_key: None,
         network: SandboxNetwork::Disabled,
     };
     let out = l
@@ -627,6 +628,7 @@ print $data . "\n";
         verifier: false,
         tool_job: None,
         oauth_token: Some(OAuthToken::new(token)),
+        api_key: None,
         network: SandboxNetwork::Sandbox,
     };
     let child = l
@@ -682,6 +684,7 @@ close($f);
         verifier: false,
         tool_job: None,
         oauth_token: Some(OAuthToken::new("ak-test-con\nsalto")),
+        api_key: None,
         network: SandboxNetwork::Sandbox,
     };
     let bad_child = l
@@ -949,6 +952,7 @@ fn run_seccomp_probe_with_launcher(
         verifier,
         tool_job,
         oauth_token: None,
+        api_key: None,
         network,
     };
     let child = l

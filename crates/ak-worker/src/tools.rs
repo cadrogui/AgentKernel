@@ -585,6 +585,7 @@ fn build_tool_invocation<'a>(
         verifier: false,
         tool_job: Some(ToolJobId::from_uuid(job_id)),
         oauth_token: None,
+        api_key: None,
         network: SandboxNetwork::Disabled,
     }
 }
@@ -1023,5 +1024,6 @@ mod tests {
         assert_eq!(inv.tool_job, Some(ToolJobId::from_uuid(job_id)));
         assert!(!inv.verifier);
         assert!(inv.oauth_token.is_none());
+        assert!(inv.api_key.is_none());
     }
 }

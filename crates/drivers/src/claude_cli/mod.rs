@@ -12,13 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::anthropic_api::API_KEY_ENV;
 use crate::capabilities::Capabilities;
 use crate::declared::{CheckpointLimiter, Declared};
 use crate::env::SandboxEnv;
 use crate::factory::ProfileSpec;
 use crate::handoff::Handoff;
 use crate::kinds::{HarnessKind, ProviderKind};
-use crate::launcher::{HostLauncher, Invocation, Launcher, OAuthToken, SandboxNetwork};
+use crate::launcher::{ApiKey, HostLauncher, Invocation, Launcher, OAuthToken, SandboxNetwork};
 use crate::port::{FailureKind, Harness, ProviderAdapter, RunOutcome, RunRequest, RunResult};
 use crate::subscription::{OAUTH_TOKEN_ENV, is_blocked};
 use crate::trace::TraceWriter;
@@ -139,6 +140,7 @@ impl ClaudeCodeCli {
             verifier: false,
             tool_job: None,
             oauth_token,
+            api_key: None,
             network: SandboxNetwork::Disabled,
         };
         self.launcher
@@ -187,6 +189,7 @@ impl ClaudeCodeCli {
         request: &RunRequest,
         env: &SandboxEnv,
         oauth_token: Option<OAuthToken>,
+        api_key: Option<ApiKey>,
         redactor: &SandboxEnv,
     ) -> RunResult {
         let failed = |kind: FailureKind| RunResult {
@@ -211,6 +214,7 @@ impl ClaudeCodeCli {
             verifier: false,
             tool_job: None,
             oauth_token,
+            api_key,
             network: SandboxNetwork::Sandbox,
         };
         // El launcher da grupo de procesos propio (host) o contenedor propio (Docker): al
@@ -520,11 +524,20 @@ impl Harness for ClaudeCodeCli {
         provider.prepare_env(&mut env);
         // Las credenciales del broker entran después del filtro del proveedor: la lista negra
         // de nombres la aplica el catálogo (ADR-0048) y, además, el proveedor (ADR-0059).
+        // Para `anthropic_api`, `ANTHROPIC_API_KEY` viaja por descriptor FD 3
+        // (`CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR=3`, RH-31 / ADR-0078 §7) y nunca en el entorno.
+        let mut api_key = None;
         for (name, value) in request.credentials.iter() {
-            if provider.admits_credential(name) {
-                env.set(name, value);
+            if !provider.admits_credential(name) {
+                continue;
             }
+            if provider.kind() == ProviderKind::AnthropicApi && name == API_KEY_ENV {
+                api_key = Some(ApiKey::new(value));
+                continue;
+            }
+            env.set(name, value);
         }
+        env.remove(API_KEY_ENV);
         // Identidad git de la plataforma (H40, ADR-0074): después del filtro del proveedor y de
         // las credenciales, pisa cualquier variable homónima y no entra al redactor.
         if let Some(identity) = &request.git_identity {
@@ -536,7 +549,7 @@ impl Harness for ClaudeCodeCli {
         // búsqueda si la variable no está. Sin verificarlo con la CLI real, viaja exactamente
         // `--tools` (ADR-0066); ni el agente, ni `AK_AGENT_ENV`, ni una credencial lo cambian.
         env.set(TOOL_SEARCH_ENV, "false");
-        let mut result = self.execute(spec, request, &env, oauth_token, &redactor);
+        let mut result = self.execute(spec, request, &env, oauth_token, api_key, &redactor);
         // Se redacta con el entorno completo del pedido, también lo que el proveedor quitó:
         // todo texto del proceso pasa por aquí antes de quedar en el resultado (invariante 5).
         result.outcome = provider.refine_outcome(result.outcome).redacted(&redactor);

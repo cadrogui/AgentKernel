@@ -506,4 +506,227 @@ if (($ARGV[1] // '') eq '--format') {{
         assert!(logged.contains("gain --format json"), "{logged}");
         assert!(logged.contains("gain --history"), "{logged}");
     }
+
+    const TEST_API_KEY: &str = "sk-ant-api03-relay-fixture-0123456789";
+
+    #[test]
+    fn relay_delivers_api_key_on_fd3_and_scrubs_relay_and_anthropic_api_key_vars() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        write_fake_rtk(
+            &bin,
+            "#!/bin/bash\nif [ \"$2\" = \"--format\" ]; then printf '{\"summary\":{\"total_saved\":5}}\\n'; \
+             else printf 'history-ok\\n'; fi\n",
+        );
+
+        let reader = r#"
+use strict;
+use warnings;
+use POSIX ();
+die "fd_env=" . ($ENV{CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR} // '<undef>')
+    unless ($ENV{CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR} // '') eq '3';
+die "oauth_fd_present" if exists $ENV{CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR};
+die "relay_present" if exists $ENV{AK_RELAY_API_KEY};
+die "anthropic_key_present" if exists $ENV{ANTHROPIC_API_KEY};
+for my $fd (4..31) {
+    if (open(my $leaked, '<&=', $fd)) {
+        close($leaked);
+        die "leaked_fd=$fd";
+    }
+    die "unexpected_errno_fd_$fd=$!" unless $! == POSIX::EBADF;
+}
+open(my $fh, '<&=', 3) or die "open_fd3: $!";
+die "fd3_not_socket" unless -S $fh;
+local $SIG{ALRM} = sub { die "eof_timeout_write_end_open\n" };
+alarm(2);
+local $/;
+my $data = <$fh>;
+alarm(0);
+close($fh);
+die "no_newline" unless defined($data) && $data =~ s/\n\z//;
+print $data . "\n";
+exit 9;
+"#;
+
+        let multibyte_4096 = "é".repeat(ak_drivers::API_KEY_MAX_BYTES / 2);
+        assert_eq!(multibyte_4096.len(), ak_drivers::API_KEY_MAX_BYTES);
+
+        for expected in [
+            TEST_API_KEY.to_owned(),
+            "k".repeat(ak_drivers::API_KEY_MAX_BYTES),
+            multibyte_4096,
+        ] {
+            let out = relay_command_clean_fds()
+                .arg("perl")
+                .arg("-e")
+                .arg(reader)
+                .env_clear()
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env(ak_drivers::API_KEY_RELAY_ENV, &expected)
+                .env("ANTHROPIC_API_KEY", "ak-test-debe-borrarse")
+                .env("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "3")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(9),
+                "len={} falló con {:?}: stderr={}",
+                expected.len(),
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let lines: Vec<&str> = stdout.lines().collect();
+            assert_eq!(lines.len(), 2, "len={}: {stdout}", expected.len());
+            assert_eq!(lines[0], expected);
+            let gain: serde_json::Value = serde_json::from_str(lines[1]).expect(lines[1]);
+            assert_eq!(gain["type"], "ak_rtk_gain");
+            assert!(!lines[1].contains(&expected));
+        }
+    }
+
+    #[test]
+    fn relay_fails_closed_exit_126_on_invalid_api_key_or_both_relay_vars() {
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join("no-debe-crearse-api");
+        let marker = r#"
+open(my $f, '>', $ARGV[0]) or die $!;
+print $f "ran\n";
+close($f);
+"#;
+        let multibyte_4097 = format!("{}a", "é".repeat(ak_drivers::API_KEY_MAX_BYTES / 2));
+        let invalid_cases: Vec<(&str, String)> = vec![
+            ("vacío", String::new()),
+            (
+                "4097 bytes ASCII",
+                "k".repeat(ak_drivers::API_KEY_MAX_BYTES + 1),
+            ),
+            ("4097 bytes UTF-8 multibyte", multibyte_4097),
+            ("salto de línea", "ak-api-con\nsalto".into()),
+            ("retorno de carro", "ak-api-con\rretorno".into()),
+            ("tabulador", "ak-api-con\ttab".into()),
+            ("DEL 0x7f", "ak-api-con\x7fdel".into()),
+        ];
+
+        for (label, bad_key) in invalid_cases {
+            let _ = std::fs::remove_file(&sentinel);
+            let out = Command::new("perl")
+                .arg("-e")
+                .arg(RELAY)
+                .arg("--")
+                .arg("perl")
+                .arg("-e")
+                .arg(marker)
+                .arg(&sentinel)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env(ak_drivers::API_KEY_RELAY_ENV, &bad_key)
+                .env("ANTHROPIC_API_KEY", "ak-test-debe-borrarse")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(126),
+                "caso '{label}' debía salir con 126, salió con {:?}",
+                out.status.code()
+            );
+            assert!(
+                !sentinel.exists(),
+                "caso '{label}' no debía ejecutar el programa"
+            );
+            assert!(out.stdout.is_empty(), "caso '{label}' escribió stdout");
+            if !bad_key.is_empty() {
+                assert!(
+                    !String::from_utf8_lossy(&out.stderr).contains(&bad_key),
+                    "caso '{label}' filtró el valor en stderr"
+                );
+            }
+        }
+
+        // Ambos `AK_RELAY_OAUTH_TOKEN` y `AK_RELAY_API_KEY` a la vez: falla cerrado 126.
+        let _ = std::fs::remove_file(&sentinel);
+        let both = Command::new("perl")
+            .arg("-e")
+            .arg(RELAY)
+            .arg("--")
+            .arg("perl")
+            .arg("-e")
+            .arg(marker)
+            .arg(&sentinel)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env(ak_drivers::OAUTH_RELAY_ENV, TEST_OAUTH_TOKEN)
+            .env(ak_drivers::API_KEY_RELAY_ENV, TEST_API_KEY)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(both.status.code(), Some(126));
+        assert!(!sentinel.exists());
+        assert!(both.stdout.is_empty());
+    }
+
+    #[test]
+    fn relay_scrubs_api_key_vars_and_fd3_for_rtk_gain_subprocesses() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let log_file = dir.path().join("rtk-api-checks.log");
+        let rtk_script = format!(
+            r#"#!/usr/bin/env perl
+use strict;
+use warnings;
+use POSIX ();
+die "relay_present" if exists $ENV{{AK_RELAY_API_KEY}};
+die "anthropic_key_present" if exists $ENV{{ANTHROPIC_API_KEY}};
+die "fd_env_present" if exists $ENV{{CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR}};
+for my $fd (3..31) {{
+    if (open(my $leaked, '<&=', $fd)) {{
+        close($leaked);
+        die "leaked_fd=$fd";
+    }}
+    die "unexpected_errno_fd_$fd=$!" unless $! == POSIX::EBADF;
+}}
+open(my $log, '>>', '{}') or die $!;
+print $log join(' ', @ARGV) . "\n";
+close($log);
+if (($ARGV[1] // '') eq '--format') {{
+    print "{{\"summary\":{{\"total_saved\":2}}}}\n";
+}} else {{
+    print "hist-ok\n";
+}}
+"#,
+            log_file.display()
+        );
+        write_fake_rtk(&bin, &rtk_script);
+
+        let out = relay_command_clean_fds()
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg("echo 'cli-ok'")
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env(ak_drivers::API_KEY_RELAY_ENV, TEST_API_KEY)
+            .env("ANTHROPIC_API_KEY", "ak-test-debe-borrarse")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "falló con {:?}: stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 2, "{stdout}");
+        let gain: serde_json::Value = serde_json::from_str(lines[1]).expect(lines[1]);
+        assert_eq!(gain["type"], "ak_rtk_gain");
+
+        let logged = std::fs::read_to_string(&log_file).expect("rtk falso debía ejecutarse");
+        assert!(logged.contains("gain --format json"), "{logged}");
+        assert!(logged.contains("gain --history"), "{logged}");
+    }
 }
