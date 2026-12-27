@@ -778,6 +778,7 @@ fn nested_cli_parsed_with_redirects(
                 in_background: false,
                 group: None,
                 stage: None,
+                deferred_scope: None,
             });
         } else {
             for cmd in &mut parsed.commands {

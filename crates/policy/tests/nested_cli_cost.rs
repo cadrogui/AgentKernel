@@ -3243,3 +3243,82 @@ fn rh16_r6_b3_char_class_cache_and_cow_symlink_cwd_stay_sub_200ms() {
         );
     }
 }
+
+/// RH-16 r7 B3: `glob_literal_suffix` precalculado por patrón (sin `rfind` cuadrático en cada
+/// `'/'` ni por enlace) y `links_contains_strict_prefix` acotado por `max_dangerous_link_len`.
+#[test]
+fn rh16_r7_b3_glob_literal_suffix_and_strict_prefix_stay_bounded() {
+    let limit = if cfg!(debug_assertions) {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_millis(200)
+    };
+
+    // 1. `ln -s / x && rm -rf '*z/a/a/…'` (~166 KiB): antes vencía `DEADLINE` (5 s) en `--release`.
+    {
+        let mut cmd = String::with_capacity(170_100);
+        cmd.push_str("ln -s / x && rm -rf '*z");
+        for _ in 0..85_000 {
+            cmd.push_str("/a");
+        }
+        cmd.push('\'');
+        assert!(cmd.len() >= 166 * 1024, "entrada chica: {} B", cmd.len());
+
+        let (verdict, dt) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r7 B3 *z/a/a/… ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+        assert_eq!(
+            verdict,
+            ak_policy::host_guard::HostVerdict::Allow,
+            "RH-16 r7 B3 *z/a/a/… benigno debe quedar en Allow"
+        );
+    }
+
+    // 2. Muchos enlaces + sufijo literal largo (`rm -rf '*<170k z>'`): antes tardaba > 2,4 s.
+    {
+        let mut cmd = String::with_capacity(260_000);
+        cmd.push_str("ln -s");
+        for i in 0..4_000 {
+            cmd.push_str(&format!(" /{i:x}"));
+        }
+        cmd.push_str(" d && rm -rf '*");
+        for _ in 0..170_000 {
+            cmd.push('z');
+        }
+        cmd.push('\'');
+
+        let (_, dt) = measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r7 B3 4k links + *<170k z> ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+    }
+
+    // 3. `links_contains_strict_prefix` con ruta de 235 KiB acotada por `max_dangerous_link_len`.
+    {
+        let mut cmd = String::with_capacity(241_000);
+        cmd.push_str("ln -s / x && rm -rf a");
+        for _ in 0..120_000 {
+            cmd.push_str("/a");
+        }
+        assert!(cmd.len() >= 230 * 1024, "entrada chica: {} B", cmd.len());
+
+        let (verdict, dt) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r7 B3 strict_prefix 235 KiB ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+        assert_eq!(
+            verdict,
+            ak_policy::host_guard::HostVerdict::Allow,
+            "RH-16 r7 B3 strict_prefix benigno debe quedar en Allow"
+        );
+    }
+}

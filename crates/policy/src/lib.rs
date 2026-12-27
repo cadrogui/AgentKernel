@@ -2722,6 +2722,7 @@ mod legacy_veto_tests {
                         groups: Vec::new(),
                         isolated_groups: Vec::new(),
                         pipe_stages: Vec::new(),
+                        deferred_scopes: Vec::new(),
                     };
                     let single_text = sc.words.join(" ");
                     let base = eval_baseline(&single_text, &single);

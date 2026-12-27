@@ -214,6 +214,8 @@ pub(crate) struct Unwrapped<'a> {
     pub(crate) words: &'a [String],
     pub(crate) has_floor: bool,
     pub(crate) stripped_wrapper: bool,
+    pub(crate) external_wrapper: bool,
+    pub(crate) chdir_dirs: Vec<&'a str>,
     pub(crate) spawns_shell_when_empty: bool,
     pub(crate) saw_abbr_valued: bool,
     pub(crate) env_assigns: Vec<(&'a str, &'a str)>,
@@ -5618,6 +5620,8 @@ fn strip_wrappers_scan(
     let mut i = 0;
     let mut has_floor = false;
     let mut stripped_wrapper = false;
+    let mut external_wrapper = false;
+    let mut chdir_dirs: Vec<&str> = Vec::new();
     let mut spawns_shell_when_empty = false;
     let mut saw_abbr_valued = false;
     let mut env_assigns = Vec::new();
@@ -5690,6 +5694,7 @@ fn strip_wrappers_scan(
             }
             if has_path {
                 has_floor = true;
+                external_wrapper = true;
             }
             stripped_wrapper = true;
             spawns_shell_when_empty = false;
@@ -5702,6 +5707,9 @@ fn strip_wrappers_scan(
                 break;
             }
             stripped_wrapper = true;
+            if has_path || !matches!(base, "builtin" | "time") {
+                external_wrapper = true;
+            }
             spawns_shell_when_empty = matches!(base, "unshare" | "nsenter");
             if FLOOR_WRAPPERS.contains(&base) || (has_path && base != "env") {
                 has_floor = true;
@@ -5728,6 +5736,11 @@ fn strip_wrappers_scan(
                         i += 1;
                         continue;
                     }
+                    if let Some(dir) = strip_long_prefix_eq(flag, "--chdir", 3) {
+                        chdir_dirs.push(dir);
+                        i += 1;
+                        continue;
+                    }
                     if flag.starts_with('-') && !flag.starts_with("--") && flag.len() > 1 {
                         let shorts = &flag[1..];
                         if let Some((idx, ch)) = shorts
@@ -5741,17 +5754,30 @@ fn strip_wrappers_scan(
                             }
                             let at_end = idx + ch.len_utf8() == shorts.len();
                             if at_end {
+                                if ch == 'C'
+                                    && let Some(dir) = words.get(i + 1)
+                                {
+                                    chdir_dirs.push(dir.as_str());
+                                }
                                 if !matches!(flag, "-u" | "-P") {
                                     has_floor = true;
                                 }
                                 i += 2;
                             } else {
+                                if ch == 'C' {
+                                    chdir_dirs.push(&shorts[idx + ch.len_utf8()..]);
+                                }
                                 i += 1;
                             }
                             continue;
                         }
                     }
                     if ENV_VALUED_LONGS.contains(&flag) {
+                        if flag == "--chdir"
+                            && let Some(dir) = words.get(i + 1)
+                        {
+                            chdir_dirs.push(dir.as_str());
+                        }
                         has_floor = true;
                         i += 2;
                         continue;
@@ -5759,6 +5785,11 @@ fn strip_wrappers_scan(
                     if is_abbr_long_prefix(flag, ENV_VALUED_LONGS) {
                         saw_abbr_valued = true;
                         if abbr_valued {
+                            if is_long_prefix(flag, "--chdir", 3)
+                                && let Some(dir) = words.get(i + 1)
+                            {
+                                chdir_dirs.push(dir.as_str());
+                            }
                             has_floor = true;
                             i += 2;
                         } else {
@@ -5849,6 +5880,29 @@ fn strip_wrappers_scan(
                         (tv, XARGS_VALUED_LONGS, tv != old_valued)
                     }
                     "sudo" => {
+                        if let Some(dir) = strip_long_prefix_eq(flag, "--chdir", 3) {
+                            chdir_dirs.push(dir);
+                        } else if is_short_group
+                            && let Some((idx, ch)) = flag[1..].char_indices().find(|&(_, c)| {
+                                matches!(
+                                    c,
+                                    'u' | 'g' | 'C' | 'D' | 'h' | 'p' | 'r' | 't' | 'T' | 'U' | 'R'
+                                )
+                            })
+                            && ch == 'D'
+                        {
+                            let tail = &flag[1 + idx + ch.len_utf8()..];
+                            if !tail.is_empty() {
+                                chdir_dirs.push(tail);
+                            } else if let Some(dir) = words.get(i + 1) {
+                                chdir_dirs.push(dir.as_str());
+                            }
+                        } else if (flag == "--chdir"
+                            || (abbr_valued && is_long_prefix(flag, "--chdir", 3)))
+                            && let Some(dir) = words.get(i + 1)
+                        {
+                            chdir_dirs.push(dir.as_str());
+                        }
                         let tv = SUDO_VALUED_LONGS.contains(&flag)
                             || short_group_valued_flag(
                                 flag,
@@ -5885,6 +5939,7 @@ fn strip_wrappers_scan(
             }
         } else if base == "timeout" {
             stripped_wrapper = true;
+            external_wrapper = true;
             spawns_shell_when_empty = false;
             if has_path {
                 has_floor = true;
@@ -5919,6 +5974,8 @@ fn strip_wrappers_scan(
         words: &words[i.min(words.len())..],
         has_floor,
         stripped_wrapper,
+        external_wrapper,
+        chdir_dirs,
         spawns_shell_when_empty,
         saw_abbr_valued,
         env_assigns,
@@ -6518,6 +6575,7 @@ fn nested_with_redirects(
                 in_background: false,
                 group: None,
                 stage: None,
+                deferred_scope: None,
             });
         } else {
             for cmd in &mut parsed.commands {

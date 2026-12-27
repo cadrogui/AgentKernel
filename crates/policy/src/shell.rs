@@ -85,6 +85,20 @@ pub(crate) struct GroupInfo {
     pub(crate) stage: PipeStage,
 }
 
+/// Metadatos de un ámbito de sustitución diferida (`$(…)`, `` `…` ``, `<(…)`, `>(…)`, cuerpo de
+/// here-doc o `# $(…)`) en [`Parsed::deferred_scopes`] (RH-16 r7 B4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct DeferredScopeInfo {
+    /// Índice del ámbito padre en [`Parsed::deferred_scopes`] (`None` si es el ámbito raíz).
+    pub(crate) parent: Option<u32>,
+    /// Posición (0-based) dentro de los comandos propios del ámbito padre antes de la cual se
+    /// evalúa esta sustitución.
+    pub(crate) before_cmd_idx: u32,
+    /// Verdadero si proviene de un comentario `# …` (no debe mutar el CWD ni siquiera dentro de
+    /// su propio ámbito).
+    pub(crate) from_comment: bool,
+}
+
 /// Resultado de analizar un comando de shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Parsed {
@@ -101,6 +115,8 @@ pub(crate) struct Parsed {
     /// Cantidad de etapas (`>= 1`) de cada tubería identificada en el análisis (`LexMode::New`;
     /// vacío en `Legacy`).
     pub(crate) pipe_stages: Vec<u32>,
+    /// Ámbitos de sustitución diferida (`LexMode::New`; vacío en `Legacy`).
+    pub(crate) deferred_scopes: Vec<DeferredScopeInfo>,
 }
 
 /// Un comando simple: su `argv` sin redirecciones, sus redirecciones aparte y el operador con
@@ -126,6 +142,9 @@ pub(crate) struct SimpleCommand {
     /// Tubería y etapa de este comando dentro de su ámbito (`None` en `Legacy` y en marcadores
     /// puramente sintácticos).
     pub(crate) stage: Option<PipeStage>,
+    /// Índice en [`Parsed::deferred_scopes`] del ámbito diferido al que pertenece este comando
+    /// (`None` en el ámbito raíz y en `Legacy`).
+    pub(crate) deferred_scope: Option<u32>,
 }
 
 impl SimpleCommand {
@@ -1965,6 +1984,10 @@ fn parse_new(src: &str) -> Parsed {
         lex.parse_scope(false, &mut commands);
     }
     if ambiguous && !truncated {
+        let root_cmds_so_far = commands
+            .iter()
+            .filter(|c| c.deferred_scope.is_none())
+            .count() as u32;
         let mut lex2 = Lexer::new(
             src,
             0,
@@ -1976,6 +1999,7 @@ fn parse_new(src: &str) -> Parsed {
             None,
             &mut arena,
         );
+        lex2.scope_cmd_base = root_cmds_so_far;
         lex2.parse_scope(false, &mut commands);
     }
     Parsed {
@@ -1985,6 +2009,7 @@ fn parse_new(src: &str) -> Parsed {
         groups: arena.groups,
         isolated_groups: arena.group_isolated_cwd,
         pipe_stages: arena.pipe_stages,
+        deferred_scopes: arena.deferred_scopes,
     }
 }
 
@@ -2005,6 +2030,7 @@ fn parse_legacy(src: &str) -> Parsed {
         groups: Vec::new(),
         isolated_groups: Vec::new(),
         pipe_stages: Vec::new(),
+        deferred_scopes: Vec::new(),
     }
 }
 
@@ -2171,6 +2197,7 @@ fn legacy_split_into(
                         in_background: false,
                         group: None,
                         stage: None,
+                        deferred_scope: None,
                     });
                 }
                 i += 1;
@@ -2244,6 +2271,7 @@ fn legacy_split_into(
             in_background: false,
             group: None,
             stage: None,
+            deferred_scope: None,
         });
     }
 }
@@ -2345,9 +2373,24 @@ struct PipeArena {
     group_isolated_cwd: Vec<bool>,
     closed_gids: Vec<u32>,
     pipe_stages: Vec<u32>,
+    deferred_scopes: Vec<DeferredScopeInfo>,
 }
 
 impl PipeArena {
+    fn push_deferred_scope(
+        &mut self,
+        parent: Option<u32>,
+        before_cmd_idx: u32,
+        from_comment: bool,
+    ) -> u32 {
+        let id = u32::try_from(self.deferred_scopes.len()).unwrap_or(u32::MAX);
+        self.deferred_scopes.push(DeferredScopeInfo {
+            parent,
+            before_cmd_idx,
+            from_comment,
+        });
+        id
+    }
     fn new_pipe(&mut self) -> u32 {
         // Con entradas < 4 GiB nunca se supera `u32::MAX`.
         let id = u32::try_from(self.pipe_stages.len()).unwrap_or(u32::MAX);
@@ -2636,6 +2679,12 @@ struct Lexer<'a> {
     /// Posiciones `(sub_start, in_double_quotes)` donde ya falló la lectura aritmética tentativa
     /// de `$((`, para no reintentarla y evitar retrocesos repetidos.
     failed_arith: HashSet<(usize, bool)>,
+    /// Ámbito diferido actual (`None` en la raíz) y posición del próximo comando propio del
+    /// ámbito, usados para anotar `DeferredScopeInfo` (RH-16 r7 B4).
+    current_scope: Option<u32>,
+    scope_cmd_count: u32,
+    scope_cmd_base: u32,
+    in_comment: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -2665,6 +2714,10 @@ impl<'a> Lexer<'a> {
             seen_subs_depth: depth,
             arena,
             failed_arith: HashSet::new(),
+            current_scope: None,
+            scope_cmd_count: 0,
+            scope_cmd_base: 0,
+            in_comment: false,
         }
     }
 
@@ -3181,6 +3234,7 @@ impl<'a> Lexer<'a> {
                     in_background: false,
                     group,
                     stage,
+                    deferred_scope: None,
                 });
                 for ph in &mut pending_heredocs[*pending_heredoc_assigned..] {
                     ph.cmd_idx = Some(idx);
@@ -3260,7 +3314,10 @@ impl<'a> Lexer<'a> {
             }
         };
 
+        let saved_scope_cmd_count = self.scope_cmd_count;
+        self.scope_cmd_count = self.scope_cmd_base;
         while !*self.truncated {
+            self.scope_cmd_count = self.scope_cmd_base.saturating_add(scope_cmds.len() as u32);
             self.skip_continuations();
             if *self.truncated || self.pos >= self.bytes.len() {
                 break;
@@ -3358,7 +3415,10 @@ impl<'a> Lexer<'a> {
                     if !self.charge(comment_end.saturating_sub(start)) {
                         break;
                     }
+                    let prev_in_comment = self.in_comment;
+                    self.in_comment = true;
                     self.scan_raw_substitutions_range(start, comment_end, &mut deferred_cmds);
+                    self.in_comment = prev_in_comment;
                 }
                 // Comillas simples `'...'`: todo literal, sin continuación de línea.
                 b'\'' => {
@@ -4140,6 +4200,10 @@ impl<'a> Lexer<'a> {
             }
         }
 
+        for cmd in &mut scope_cmds {
+            cmd.deferred_scope = self.current_scope;
+        }
+        self.scope_cmd_count = saved_scope_cmd_count;
         out.extend(scope_cmds);
         out.extend(deferred_cmds);
         closed_rparen
@@ -4771,13 +4835,27 @@ impl<'a> Lexer<'a> {
         if !self.enter_nested(next_depth) {
             return;
         }
+        let new_scope = self.arena.push_deferred_scope(
+            self.current_scope,
+            self.scope_cmd_count,
+            self.in_comment,
+        );
         let saved_depth = self.depth;
         let saved_comments = self.comments_enabled;
+        let saved_scope = self.current_scope;
+        let saved_base = self.scope_cmd_base;
+        let saved_in_comment = self.in_comment;
         self.depth = next_depth;
         self.comments_enabled = true;
+        self.current_scope = Some(new_scope);
+        self.scope_cmd_base = 0;
+        self.in_comment = false;
         self.parse_scope(true, deferred_cmds);
         self.depth = saved_depth;
         self.comments_enabled = saved_comments;
+        self.current_scope = saved_scope;
+        self.scope_cmd_base = saved_base;
+        self.in_comment = saved_in_comment;
         word.push_str("$(...)");
     }
 
@@ -4828,6 +4906,11 @@ impl<'a> Lexer<'a> {
             }
         }
         let end_pos = self.pos;
+        let new_scope = self.arena.push_deferred_scope(
+            self.current_scope,
+            self.scope_cmd_count,
+            self.in_comment,
+        );
         let mut sub = Lexer::new(
             &inner,
             next_depth,
@@ -4839,6 +4922,7 @@ impl<'a> Lexer<'a> {
             None,
             self.arena,
         );
+        sub.current_scope = Some(new_scope);
         sub.parse_scope(false, deferred_cmds);
         word.push_str("$(...)");
         self.record_seen_sub(sub_start, in_double_quotes, end_pos);
@@ -5114,8 +5198,14 @@ impl<'a> Lexer<'a> {
             // UNA sola vez por contexto `(start, in_double_quotes)` aunque la encuentren varias
             // lecturas (con `#`, sin `#` y cruda).
             let mut seen_subs: HashMap<SeenSubKey, usize> = HashMap::new();
+            let before_idx = self
+                .scope_cmd_base
+                .saturating_add(ph.cmd_idx.unwrap_or(scope_cmds.len()) as u32);
             // Lectura 1 (con comentarios `#`, por si el cuerpo va a un shell).
             {
+                let scope1 = self
+                    .arena
+                    .push_deferred_scope(self.current_scope, before_idx, false);
                 let mut sub = Lexer::new(
                     &body,
                     next_depth,
@@ -5127,11 +5217,15 @@ impl<'a> Lexer<'a> {
                     Some(&mut seen_subs),
                     self.arena,
                 );
+                sub.current_scope = Some(scope1);
                 sub.parse_scope(false, deferred_cmds);
             }
             // Punto 6c: lectura 2 con `#` como carácter cualquiera (por si va a `psql`, `lua`,
             // `python3`…); solo necesaria cuando el cuerpo contiene `#`.
             if !*self.truncated && body.contains('#') {
+                let scope2 = self
+                    .arena
+                    .push_deferred_scope(self.current_scope, before_idx, false);
                 let mut sub = Lexer::new(
                     &body,
                     next_depth,
@@ -5143,6 +5237,7 @@ impl<'a> Lexer<'a> {
                     Some(&mut seen_subs),
                     self.arena,
                 );
+                sub.current_scope = Some(scope2);
                 sub.parse_scope(false, deferred_cmds);
             }
             // D10.5: si el delimitador no tenía comillas, extraer además `$(…)` y `` `…` ``
@@ -5160,6 +5255,8 @@ impl<'a> Lexer<'a> {
                     Some(&mut seen_subs),
                     self.arena,
                 );
+                sub.current_scope = self.current_scope;
+                sub.scope_cmd_count = before_idx;
                 sub.scan_raw_substitutions_range(0, body.len(), deferred_cmds);
             }
             if let Some(cmd_idx) = ph.cmd_idx
