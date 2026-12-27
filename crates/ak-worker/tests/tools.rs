@@ -908,3 +908,107 @@ async fn long_halt_expires_queued_tool_as_lost_and_requeues_issue(pool: PgPool) 
     let tick = w.tick().await.unwrap();
     assert!(tick.runs.is_empty());
 }
+
+/// RH-21: pausar o cancelar un issue en `awaiting_tool` mientras la herramienta larga está
+/// corriendo corta el proceso en el worker sin esperar el timeout, no resucita ni sobrescribe el
+/// issue con un resultado tardío, y al reanudar tras una pausa el wake siguiente recibe el hecho
+/// de la interrupción y completa limpiamente.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn human_pause_and_cancel_kill_running_tool_and_never_resurrect_issue(pool: PgPool) {
+    let mut s = setup("success", None);
+    s.config.halt_poll_interval = Duration::from_millis(50);
+
+    // 1) Pausa humana mientras corre `sleep 30`, luego reanudación limpia.
+    let paused_id = new_issue(&pool, "pausar herramienta larga", None, 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+    let (_lease, pause_tool) =
+        delegate(&pool, &mut w, &s, "sleep 30", Duration::from_secs(60)).await;
+    // Arranca la herramienta en segundo plano sin bloquear el loop.
+    w.tick().await.unwrap();
+    let start = Instant::now();
+    while tool(&pool, pause_tool).await.state != ToolJobState::Running {
+        assert!(start.elapsed() < Duration::from_secs(5), "no arrancó");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let mut op = pool.acquire().await.unwrap();
+        let st = ak_store::issues::pause_manual(
+            &mut op,
+            ak_domain::TenantId::INTERNAL,
+            paused_id,
+            &ak_domain::HumanId::new("ana"),
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, IssueState::Paused);
+    }
+    // El worker detecta `is_live == false` y mata el proceso mucho antes de 30 s.
+    let kill_start = Instant::now();
+    let idle_reports = w.run_until_idle().await.unwrap();
+    assert!(
+        kill_start.elapsed() < Duration::from_secs(5),
+        "el worker no cortó la herramienta tras pause_issue ({:?})",
+        kill_start.elapsed()
+    );
+    assert!(idle_reports.is_empty());
+    assert_eq!(tool(&pool, pause_tool).await.state, ToolJobState::Lost);
+    assert_eq!(issue(&pool, paused_id).await.state, IssueState::Paused);
+
+    // Al reanudar, el issue despierta limpiamente y termina `done`.
+    {
+        let mut op = pool.acquire().await.unwrap();
+        let st = ak_store::issues::resume_manual(
+            &mut op,
+            ak_domain::TenantId::INTERNAL,
+            paused_id,
+            &ak_domain::HumanId::new("ana"),
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, IssueState::Queued);
+    }
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1, "un wake tras reanudar: {reports:?}");
+    assert_eq!(issue(&pool, paused_id).await.state, IssueState::Done);
+
+    // 2) Cancelación humana mientras corre `sleep 30`: mata el proceso y deja el issue `blocked`.
+    let cancelled_id = new_issue(&pool, "cancelar herramienta larga", None, 3).await;
+    let (_lease, cancel_tool) =
+        delegate(&pool, &mut w, &s, "sleep 30", Duration::from_secs(60)).await;
+    w.tick().await.unwrap();
+    let start = Instant::now();
+    while tool(&pool, cancel_tool).await.state != ToolJobState::Running {
+        assert!(start.elapsed() < Duration::from_secs(5), "no arrancó");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let mut op = pool.acquire().await.unwrap();
+        let st = ak_store::issues::cancel_awaiting_tool(
+            &mut op,
+            ak_domain::TenantId::INTERNAL,
+            cancelled_id,
+            &ak_domain::HumanId::new("ana"),
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, IssueState::Blocked);
+    }
+    let kill_start = Instant::now();
+    let idle_reports = w.run_until_idle().await.unwrap();
+    assert!(
+        kill_start.elapsed() < Duration::from_secs(5),
+        "el worker no cortó la herramienta tras cancel_issue ({:?})",
+        kill_start.elapsed()
+    );
+    assert!(idle_reports.is_empty());
+    assert_eq!(tool(&pool, cancel_tool).await.state, ToolJobState::Lost);
+    let cancelled = issue(&pool, cancelled_id).await;
+    assert_eq!(cancelled.state, IssueState::Blocked);
+    assert_eq!(
+        cancelled.block_reason,
+        Some(ak_store::issues::BlockReason::HumanCancel)
+    );
+}

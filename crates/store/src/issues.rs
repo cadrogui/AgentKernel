@@ -815,9 +815,11 @@ pub async fn reset_breaker(
     codec::parse_issue_state(&state)
 }
 
-/// Pausa manual de un issue en cola (`queued → paused`, motivo `manual`; E7-S4). Va por
-/// `pause_issue` (SECURITY DEFINER, solo `agentkernel_operator`), que exige el tenant del issue
-/// (si no, `no_data_found`) y deja `issue.paused` con el humano. `via` es solo auditoría.
+/// Pausa manual de un issue en cola o esperando herramienta (`queued | awaiting_tool → paused`,
+/// motivo `manual`; E7-S4, RH-21). Va por `pause_issue` (SECURITY DEFINER, solo
+/// `agentkernel_operator`), que exige el tenant del issue (si no, `no_data_found`), cierra la
+/// herramienta larga viva si estaba en `awaiting_tool` y deja `issue.paused` con el humano. `via`
+/// es solo auditoría.
 pub async fn pause_manual(
     conn: &mut PgConnection,
     tenant_id: TenantId,
@@ -835,6 +837,36 @@ pub async fn pause_manual(
     let stored = codec::parse_issue_state(&state)?;
     debug_assert_eq!(
         IssueState::Queued.apply(IssueEvent::Pause).ok(),
+        Some(stored)
+    );
+    debug_assert_eq!(
+        IssueState::AwaitingTool.apply(IssueEvent::Pause).ok(),
+        Some(stored)
+    );
+    Ok(stored)
+}
+
+/// Cancelación manual de un issue esperando una herramienta larga (`awaiting_tool → blocked`,
+/// motivo `human_cancel`; RH-21). Va por `cancel_issue` (SECURITY DEFINER, solo
+/// `agentkernel_operator`), que exige el tenant del issue, cierra la herramienta viva como `lost`
+/// (emite `tool.completed`), bloquea el issue sin reencolar y deja `issue.blocked` con el humano.
+pub async fn cancel_awaiting_tool(
+    conn: &mut PgConnection,
+    tenant_id: TenantId,
+    id: IssueId,
+    human: &HumanId,
+    via: &serde_json::Value,
+) -> Result<IssueState, StoreError> {
+    let state: String = sqlx::query_scalar("SELECT cancel_issue($1, $2, $3, $4)::text")
+        .bind(tenant_id.as_uuid())
+        .bind(id.as_uuid())
+        .bind(human.as_str())
+        .bind(via)
+        .fetch_one(conn)
+        .await?;
+    let stored = codec::parse_issue_state(&state)?;
+    debug_assert_eq!(
+        IssueState::AwaitingTool.apply(IssueEvent::Block).ok(),
         Some(stored)
     );
     Ok(stored)

@@ -138,6 +138,10 @@ impl ToolRunner {
                 return 0;
             }
         };
+        // Si una herramienta en cola fue cerrada externamente (pausa/cancelación humana o
+        // vencimiento), olvidamos su comando en memoria para no filtrar entradas huérfanas.
+        let live_ids: std::collections::HashSet<Uuid> = queued.iter().map(|j| j.id).collect();
+        self.pending.retain(|id, _| live_ids.contains(id));
         // Filtramos los tenants parados ANTES de tomar cupos (`free`) y ANTES de sacar de
         // `self.pending`: una herramienta retenida ni consume cupo de otros tenants ni pierde su
         // comando en memoria al reanudar (T-13b, ADR-0075 §5).
@@ -254,11 +258,13 @@ async fn run(
     }
     .unwrap_or(job.run_id);
     let handle_slot: Arc<Mutex<Option<SandboxHandle>>> = Arc::new(Mutex::new(None));
-    let halt_watch = crate::AbortOnDrop(tokio::spawn(crate::halt_watch_loop(
+    let tool_watch = crate::AbortOnDrop(tokio::spawn(tool_watch_loop(
         ctx.pool.clone(),
         job.tenant_id,
+        job.id,
         ctx.halt_poll_interval,
         halt_cancel.clone(),
+        tool_cancel.clone(),
     )));
     let exec_ctx = ctx.clone();
     let exec_job = job.clone();
@@ -285,7 +291,7 @@ async fn run(
             true,
         ),
     };
-    drop(halt_watch);
+    drop(tool_watch);
     let halted = halt_cancel.is_cancelled();
     // Antes de guardar la rama, confirmamos que el contenedor o grupo de procesos de la
     // herramienta murió (mismo criterio que en `run_job`): nadie puede seguir escribiendo el
@@ -304,6 +310,23 @@ async fn run(
         Some(sref) => ensure_tool_sandbox_dead(&ctx.docker, &sref).await == GroupState::StillAlive,
         None => false,
     };
+    // Si la herramienta ya fue cerrada externamente (pausa o cancelación humana, o vencimiento),
+    // descartamos el resultado tardío sin subir log ni tocar la rama del espejo; aun en carrera,
+    // `complete_tool_job` y `complete_tool_job_save_failed` devuelven `false` sin tocar el issue.
+    if !halted {
+        let already_closed = match ctx.pool.acquire().await {
+            Ok(mut conn) => matches!(tool_jobs::is_live(&mut conn, job.id).await, Ok(false)),
+            Err(_) => false,
+        };
+        if already_closed {
+            tracing::warn!(
+                tool_job = %job.id,
+                issue_id = %job.issue_id,
+                "la herramienta ya estaba cerrada externamente (pausa, cancelación o vencimiento); se descarta el resultado tardío"
+            );
+            return;
+        }
+    }
     let mut outcome = executed.outcome;
     if let Some(log) = executed.log {
         let key = tool_jobs::log_key(job.tenant_id, job.id);
@@ -505,6 +528,72 @@ async fn run(
                 tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
             }
         }
+    }
+}
+
+/// Vigila la parada de emergencia del tenant (`halt_cancel`) y si la herramienta larga sigue viva
+/// en la base (`tool_cancel`): si un humano pausa o cancela el issue (o la herramienta vence),
+/// corta el proceso/contenedor sin esperar al timeout completo.
+async fn tool_watch_loop(
+    pool: PgPool,
+    tenant_id: TenantId,
+    tool_job_id: Uuid,
+    interval: Duration,
+    halt_cancel: CancelFlag,
+    tool_cancel: CancelFlag,
+) {
+    loop {
+        match pool.acquire().await {
+            Ok(mut conn) => {
+                match ak_store::platform_halts::is_halted(&mut conn, tenant_id).await {
+                    Ok(true) => {
+                        tracing::warn!(
+                            tenant_id = %tenant_id,
+                            tool_job = %tool_job_id,
+                            "parada de emergencia detectada: se corta la herramienta larga"
+                        );
+                        halt_cancel.cancel();
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::error!(
+                            tenant_id = %tenant_id,
+                            tool_job = %tool_job_id,
+                            error = %err,
+                            "error al consultar la parada de emergencia; se reintenta"
+                        );
+                    }
+                }
+                match tool_jobs::is_live(&mut conn, tool_job_id).await {
+                    Ok(false) => {
+                        tracing::warn!(
+                            tool_job = %tool_job_id,
+                            "herramienta cerrada externamente (pausa, cancelación o vencimiento): se corta el proceso"
+                        );
+                        tool_cancel.cancel();
+                        return;
+                    }
+                    Ok(true) => {}
+                    Err(err) => {
+                        tracing::error!(
+                            tool_job = %tool_job_id,
+                            error = %err,
+                            "error al consultar si la herramienta sigue viva; se reintenta"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::error!(
+                    tenant_id = %tenant_id,
+                    tool_job = %tool_job_id,
+                    error = %err,
+                    "no se pudo obtener conexión para vigilar la herramienta larga; se reintenta"
+                );
+            }
+        }
+        tokio::time::sleep(interval).await;
     }
 }
 

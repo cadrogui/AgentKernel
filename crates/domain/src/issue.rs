@@ -68,8 +68,10 @@ pub enum IssueEvent {
     /// merging → blocked: el PDP negó el merge, la forja lo rechazó, el PR se cerró sin merge o
     /// la confirmación no llegó a tiempo.
     MergeBlocked,
-    /// queued | leased → paused: breaker o presupuesto. Desde `leased`, la corrida se abortó por
-    /// presupuesto y el issue no vuelve a la cola hasta un `reset` (ADR-0014, E2-S3).
+    /// queued | leased | awaiting_tool → paused: breaker, presupuesto o pausa manual humana
+    /// (RH-21). Desde `leased`, la corrida se abortó por presupuesto y el issue no vuelve a la
+    /// cola hasta un `reset` (ADR-0014, E2-S3). Desde `awaiting_tool`, la pausa manual cierra la
+    /// herramienta larga pendiente (`pause_issue`).
     Pause,
     /// paused → queued.
     Reset,
@@ -184,9 +186,9 @@ impl StateMachine for IssueState {
                 | AwaitingTool | AwaitingPr | Done | Failed => None,
             },
             IssueEvent::Pause => match self {
-                Queued | Leased => Some(Paused),
-                Open | Verifying | WaitingApproval | Blocked | Paused | Merging | AwaitingTool
-                | AwaitingPr | Done | Failed => None,
+                Queued | Leased | AwaitingTool => Some(Paused),
+                Open | Verifying | WaitingApproval | Blocked | Paused | Merging | AwaitingPr
+                | Done | Failed => None,
             },
             IssueEvent::Reset => match self {
                 Paused => Some(Queued),

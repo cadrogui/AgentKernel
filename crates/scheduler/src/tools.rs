@@ -34,8 +34,8 @@ pub struct ToolRequest {
 pub enum ToolFinish {
     /// Corrida cerrada `awaiting_tool`, issue en `awaiting_tool` y la herramienta en cola.
     Requested { finished: Finished, tool_job: Uuid },
-    /// El issue encadenó demasiadas herramientas seguidas: la corrida se cerró como falla y el
-    /// issue quedó `blocked` con `tool_limit`.
+    /// El issue superó el tope de herramientas largas en la ventana de 24 h: la corrida se cerró
+    /// como falla y el issue quedó `blocked` con `tool_limit`.
     ChainLimit { finished: Finished },
 }
 
@@ -95,7 +95,7 @@ impl Scheduler {
             }
             Err(err) if tool_jobs::is_chain_limit(&err) => {
                 tx.rollback().await?;
-                tracing::warn!(run_id = %lease.run_id, issue_id = %lease.issue_id, "tope de herramientas largas seguidas: issue bloqueado");
+                tracing::warn!(run_id = %lease.run_id, issue_id = %lease.issue_id, "tope de herramientas largas en ventana de 24 h: issue bloqueado");
                 let finished = self.finish(lease, crate::JobOutcome::ToolLimit).await?;
                 Ok(ToolFinish::ChainLimit { finished })
             }

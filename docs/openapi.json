@@ -1206,6 +1206,133 @@
         ]
       }
     },
+    "/v1/issues/{id}/cancel": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Cancelación manual de un issue esperando herramienta larga (`awaiting_tool → blocked`,\nmotivo `human_cancel`; RH-21). Cierra la herramienta viva como `lost` sin reencolar.",
+        "operationId": "cancel_issue",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Id del issue",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Canal de origen (auditoría)",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ControlRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Issue"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "El issue no está esperando una herramienta",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "operate"
+            ]
+          }
+        ]
+      }
+    },
     "/v1/issues/{id}/comments": {
       "post": {
         "tags": [
@@ -1331,7 +1458,7 @@
         "tags": [
           "issues"
         ],
-        "summary": "Pausa manual de un issue en cola (`queued → paused`).",
+        "summary": "Pausa manual de un issue en cola o esperando herramienta (`queued | awaiting_tool → paused`).",
         "operationId": "pause_issue",
         "parameters": [
           {
@@ -1414,7 +1541,7 @@
             }
           },
           "409": {
-            "description": "El issue no está en cola",
+            "description": "El issue no está en cola ni esperando herramienta",
             "content": {
               "application/json": {
                 "schema": {
