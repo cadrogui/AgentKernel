@@ -3007,3 +3007,44 @@ fn rh16_r3_b3_glob_match_257kib_and_500x500_disjoint_globs() {
         "500 enlaces × 500 globs disjuntos benignos deben quedar en Allow"
     );
 }
+
+/// RH-16 r4 (B3): `cd <aaa…> && ln -s -t sub /0 … /N && rm -rf other` a 250 KiB y 491 KiB no puede
+/// provocar `O(|cwd| · N · log N)` en `BTreeSet` ni vencer `DEADLINE`: `insert_norm` cobra
+/// `norm.len()` en `HostBudget` y falla cerrado en `Deny` en pocos milisegundos.
+#[test]
+fn rh16_r4_b3_long_cwd_many_symlinks_250kib_and_491kib_stay_bounded() {
+    use std::fmt::Write;
+    let limit = if cfg!(debug_assertions) {
+        MAX_EVAL_DURATION
+    } else {
+        Duration::from_millis(500)
+    };
+
+    for (label, cwd_len, n_links) in [
+        ("250 KiB", 138 * 1024usize, 18_000usize),
+        ("491 KiB", 256 * 1024usize, 36_000usize),
+    ] {
+        let mut cmd = String::with_capacity(cwd_len + n_links * 8 + 64);
+        cmd.push_str("cd ");
+        for _ in 0..cwd_len {
+            cmd.push('a');
+        }
+        cmd.push_str(" && ln -s -t sub");
+        for i in 0..n_links {
+            let _ = write!(cmd, " /{i}");
+        }
+        cmd.push_str(" && rm -rf other");
+
+        let (verdict, dt) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r4 B3 {label} ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+        assert!(
+            matches!(verdict, ak_policy::host_guard::HostVerdict::Deny(_)),
+            "RH-16 r4 B3 {label} que agota HostBudget debe fallar cerrado en Deny"
+        );
+    }
+}

@@ -154,6 +154,7 @@ struct HostBudget {
     piped_stdin: bool,
     piped_base_only: bool,
     in_exact_only: bool,
+    in_find_exec: bool,
     saw_piped_producer: bool,
     dangerous_links: BTreeSet<String>,
     symlink_cwd: SymlinkCwd,
@@ -181,6 +182,7 @@ impl HostBudget {
             piped_stdin,
             piped_base_only: false,
             in_exact_only: false,
+            in_find_exec: false,
             saw_piped_producer: false,
             dangerous_links: BTreeSet::new(),
             symlink_cwd: SymlinkCwd::default(),
@@ -237,6 +239,14 @@ impl HostBudget {
         }
         let res = f(self);
         self.in_exact_only = prev;
+        res
+    }
+
+    fn with_find_exec<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.in_find_exec;
+        self.in_find_exec = true;
+        let res = f(self);
+        self.in_find_exec = prev;
         res
     }
 
@@ -583,15 +593,21 @@ fn check_parsed_depth(
         }
         let mut unknown_text = Vec::new();
         let mut subshell_cwd = SubshellCwdTracker::new(parsed, &norms);
+        let mut prev_piped = false;
         for (cmd, norm) in parsed.commands.iter().zip(&norms) {
+            let allow_cwd_update =
+                !cmd_isolates_cwd(cmd, prev_piped, &parsed.pipe_stages, budget.lex_mode);
+            prev_piped = matches!(cmd.terminator, Terminator::Pipe | Terminator::PipeAnd);
             if !budget.charge_redirect_scan(&cmd.redirects)
                 || classify_ctx.is_redirect_scan_exhausted()
             {
                 subshell_cwd.finish(budget);
                 return HostVerdict::Allow;
             }
-            subshell_cwd.sync(cmd.group, &parsed.groups, budget);
-            if let Some(reason) = track_and_check_symlinks(&cmd.words, norm, budget) {
+            subshell_cwd.sync(cmd.group, &parsed.groups, &parsed.pipe_stages, budget);
+            if let Some(reason) =
+                track_and_check_symlinks(&cmd.words, norm, allow_cwd_update, budget)
+            {
                 subshell_cwd.finish(budget);
                 return HostVerdict::Deny(reason);
             }
@@ -859,6 +875,7 @@ fn host_rule_cache_key(
     }
     depth.hash(&mut h);
     budget.in_exact_only.hash(&mut h);
+    budget.in_find_exec.hash(&mut h);
     budget.symlink_state_version.hash(&mut h);
     h.finish()
 }
@@ -887,7 +904,7 @@ fn host_rule(
     if norm.exhausted {
         return Some(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
     }
-    if let Some(reason) = track_and_check_symlinks(words, &norm, budget) {
+    if let Some(reason) = track_and_check_symlinks(words, &norm, true, budget) {
         return Some(reason);
     }
     let res = host_rule_with_norm(words, &norm, redirects, depth, budget);
@@ -1005,13 +1022,18 @@ fn host_rule_in_text(
         return Some(ENV_SPLIT_EXHAUSTED_REASON.to_owned());
     }
     let mut subshell_cwd = SubshellCwdTracker::new(&parsed, &norms);
+    let mut prev_piped = false;
     for (inner, norm) in parsed.commands.iter().zip(&norms) {
+        let allow_cwd_update =
+            !cmd_isolates_cwd(inner, prev_piped, &parsed.pipe_stages, budget.lex_mode);
+        prev_piped = matches!(inner.terminator, Terminator::Pipe | Terminator::PipeAnd);
         if budget.is_redirect_scan_exhausted() {
             subshell_cwd.finish(budget);
             return None;
         }
-        subshell_cwd.sync(inner.group, &parsed.groups, budget);
-        if let Some(reason) = track_and_check_symlinks(&inner.words, norm, budget) {
+        subshell_cwd.sync(inner.group, &parsed.groups, &parsed.pipe_stages, budget);
+        if let Some(reason) = track_and_check_symlinks(&inner.words, norm, allow_cwd_update, budget)
+        {
             subshell_cwd.finish(budget);
             return Some(reason);
         }
@@ -1074,6 +1096,13 @@ fn host_rule_unwrapped(
     if budget.lex_mode == LexMode::New && has_cmd_expansion(first) {
         return Some(format!(
             "variable o expansión en posición de comando (`{}`) está bloqueada en el host; \
+             usa un ejecutable literal",
+            short(first)
+        ));
+    }
+    if budget.in_find_exec && first.contains("{}") {
+        return Some(format!(
+            "`find -exec` con `{}` en posición de comando está bloqueado en el host; \
              usa un ejecutable literal",
             short(first)
         ));
@@ -1290,13 +1319,9 @@ fn shell_inline_scripts<'a>(program_lower: &str, args: &[&'a str]) -> Vec<&'a st
             "--profile-startup",
         ];
         let mut i = 0;
-        let mut saw_c = false;
         while i < args.len() {
             let arg = args[i];
             if arg == "--" {
-                if saw_c && let Some(&next) = args.get(i + 1) {
-                    out.push(next);
-                }
                 break;
             }
             if let Some(cmd) = arg
@@ -1321,17 +1346,38 @@ fn shell_inline_scripts<'a>(program_lower: &str, args: &[&'a str]) -> Vec<&'a st
                 }
             } else if FISH_VALUE_FLAGS.contains(&arg) {
                 i += 2;
-            } else if arg.starts_with('-') && !arg.starts_with("--") {
-                if arg[1..].contains(['c', 'C']) {
-                    saw_c = true;
+            } else if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+                let shorts = &arg[1..];
+                let mut advance = 1usize;
+                for (idx, ch) in shorts.char_indices() {
+                    let rest = &shorts[idx + ch.len_utf8()..];
+                    if matches!(ch, 'c' | 'C') {
+                        if !rest.is_empty() {
+                            out.push(rest);
+                        } else if let Some(&next) = args.get(i + 1) {
+                            if next == "--" {
+                                if let Some(&after) = args.get(i + 2) {
+                                    out.push(after);
+                                }
+                                advance = 3;
+                            } else {
+                                out.push(next);
+                                advance = 2;
+                            }
+                        }
+                        break;
+                    }
+                    if matches!(ch, 'd' | 'o' | 'f' | 'p') {
+                        if rest.is_empty() {
+                            advance = 2;
+                        }
+                        break;
+                    }
                 }
-                i += 1;
+                i += advance;
             } else if arg.starts_with("--") {
                 i += 1;
             } else {
-                if saw_c {
-                    out.push(arg);
-                }
                 break;
             }
         }
@@ -1356,19 +1402,13 @@ fn shell_inline_scripts<'a>(program_lower: &str, args: &[&'a str]) -> Vec<&'a st
             if arg[1..].contains('c') {
                 saw_c = true;
             }
-            if arg.ends_with(['o', 'O']) {
-                i += 2;
-            } else {
-                i += 1;
-            }
+            let opt_args = arg[1..].bytes().filter(|&b| b == b'o' || b == b'O').count();
+            i += 1 + opt_args;
             continue;
         }
         if arg.starts_with('+') && !arg.starts_with("++") {
-            if arg.ends_with(['o', 'O']) {
-                i += 2;
-            } else {
-                i += 1;
-            }
+            let opt_args = arg[1..].bytes().filter(|&b| b == b'o' || b == b'O').count();
+            i += 1 + opt_args;
             continue;
         }
         if arg.starts_with("--") || arg.starts_with('+') {
@@ -1395,27 +1435,18 @@ fn find_exec_host_rule(
         if matches!(args[i], "-exec" | "-execdir" | "-ok" | "-okdir") {
             let start = i + 1;
             let mut end = start;
-            while end < args.len() && !matches!(args[end], ";" | "\\;" | "+") {
+            while end < args.len()
+                && !matches!(args[end], ";" | "\\;")
+                && !(args[end] == "+" && end > start && args[end - 1] == "{}")
+            {
                 end += 1;
             }
             let raw_owned: Vec<String> = args[start..end].iter().map(|a| (*a).to_owned()).collect();
-            if !raw_owned.is_empty() {
-                let (u0, u1) = strip_wrappers_detail_readings(&raw_owned, budget.lex_mode);
-                for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
-                    if let Some(cmd0) = u.words.first()
-                        && cmd0.contains("{}")
-                    {
-                        return Some(format!(
-                            "`find {}` con `{}` en posición de comando está bloqueado en el host; \
-                             usa un ejecutable literal",
-                            args[i],
-                            short(cmd0)
-                        ));
-                    }
-                }
-                if let Some(hit) = host_rule(&raw_owned, redirects, depth + 1, budget) {
-                    return Some(hit);
-                }
+            if !raw_owned.is_empty()
+                && let Some(hit) = budget
+                    .with_find_exec(|budget| host_rule(&raw_owned, redirects, depth + 1, budget))
+            {
+                return Some(hit);
             }
             if budget.is_redirect_scan_exhausted() {
                 return None;
@@ -1513,16 +1544,75 @@ fn has_drop_database(args: &[&str], redirects: &[Redirect]) -> bool {
     })
 }
 
+/// Reconoce un delimitador dollar-quote PostgreSQL (`$$` o `$tag$`) empezando en `start`.
+/// Devuelve el índice inmediatamente posterior al `$` de cierre.
+fn parse_dollar_quote_tag(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    let mut j = start + 1;
+    let first = *bytes.get(j)?;
+    if first == b'$' {
+        return Some(j + 1);
+    }
+    if !(first.is_ascii_alphabetic() || first == b'_' || first >= 0x80) {
+        return None;
+    }
+    j += 1;
+    while let Some(&b) = bytes.get(j) {
+        if b == b'$' {
+            return Some(j + 1);
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80) {
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
 /// Reemplaza comentarios SQL (`/* ... */` anidados según PostgreSQL y `-- ... \n`) por un
-/// espacio, respetando literales entre comillas simples `'...'` e identificadores entre comillas
-/// dobles `"..."` (RH-16 r3 B5), para que ni `DROP/*/*x*/*/DATABASE` ni `SELECT '--'; DROP DATABASE`
+/// espacio, respetando literales `'...'`, escape strings `E'...'` (`\'`), identificadores
+/// `"..."` y bloques dollar-quoted `$$...$$`/`$tag$...$tag$` (RH-16 r3/r4 B5), para que ni
+/// `DROP/*/*x*/*/DATABASE` ni `SELECT E'\'--'; DROP DATABASE` / `SELECT $$--$$; DROP DATABASE`
 /// evadan la detección textual.
 fn strip_sql_comments(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\'' || bytes[i] == b'"' {
+        if matches!(bytes[i], b'E' | b'e')
+            && bytes.get(i + 1) == Some(&b'\'')
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            out.push(bytes[i] as char);
+            out.push('\'');
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    out.push('\\');
+                    i += 1;
+                    if i < bytes.len() {
+                        let ch = text[i..].chars().next().unwrap();
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                } else if bytes[i] == b'\'' {
+                    out.push('\'');
+                    i += 1;
+                    if bytes.get(i) == Some(&b'\'') {
+                        out.push('\'');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let ch = text[i..].chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        } else if bytes[i] == b'\'' || bytes[i] == b'"' {
             let quote = bytes[i];
             out.push(quote as char);
             i += 1;
@@ -1541,6 +1631,22 @@ fn strip_sql_comments(text: &str) -> String {
                     out.push(ch);
                     i += ch.len_utf8();
                 }
+            }
+        } else if bytes[i] == b'$'
+            && let Some(tag_end) = parse_dollar_quote_tag(bytes, i)
+        {
+            let tag = &bytes[i..tag_end];
+            out.push_str(&text[i..tag_end]);
+            i = tag_end;
+            while i < bytes.len() {
+                if bytes[i..].starts_with(tag) {
+                    out.push_str(&text[i..i + tag.len()]);
+                    i += tag.len();
+                    break;
+                }
+                let ch = text[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
             }
         } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
             out.push(' ');
@@ -1589,6 +1695,65 @@ fn flag_enables_volumes(arg: &str) -> bool {
     arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('v')
 }
 
+/// En `pflag` (`docker`/`compose`/`nerdctl`/`podman`), un grupo corto como `-itu`, `-Tu` o `-Dl`
+/// consume el argumento siguiente cuando el primer flag con valor del grupo está al final.
+fn pflag_short_takes_next(arg: &str, valued_shorts: &[char]) -> bool {
+    if !arg.starts_with('-') || arg.starts_with("--") || arg.len() < 2 {
+        return false;
+    }
+    let shorts = &arg[1..];
+    if let Some((idx, ch)) = shorts
+        .char_indices()
+        .find(|&(_, c)| valued_shorts.contains(&c))
+    {
+        idx + ch.len_utf8() == shorts.len()
+    } else {
+        false
+    }
+}
+
+/// Evalúa el comando interno de `docker run` / `docker compose run`, partiendo `--entrypoint` si
+/// contiene espacios (como hace Compose con `shlex.Split`) y anteponiéndolo a `inner`.
+fn check_container_entrypoint_and_inner(
+    entrypoint: Option<&str>,
+    inner: &[&str],
+    redirects: &[Redirect],
+    depth: usize,
+    budget: &mut HostBudget,
+) -> Option<String> {
+    if depth >= MAX_NESTED_DEPTH {
+        return None;
+    }
+    let mut inner_owned: Vec<String> = Vec::with_capacity(inner.len() + 1);
+    if let Some(ep) = entrypoint
+        && !ep.is_empty()
+    {
+        if ep.bytes().any(|b| b.is_ascii_whitespace()) {
+            let ep_parsed = shell::parse_with_mode(ep, budget.lex_mode);
+            if ep_parsed.truncated {
+                return Some(LEXER_TRUNCATED_REASON.to_owned());
+            }
+            if ep_parsed.commands.len() > 1
+                && let Some(hit) = host_rule_in_text(ep, redirects, depth, budget)
+            {
+                return Some(hit);
+            }
+            if let Some(first_cmd) = ep_parsed.commands.first() {
+                inner_owned.extend(first_cmd.words.iter().cloned());
+            } else {
+                inner_owned.push(ep.to_owned());
+            }
+        } else {
+            inner_owned.push(ep.to_owned());
+        }
+    }
+    inner_owned.extend(inner.iter().map(|s| (*s).to_owned()));
+    if inner_owned.is_empty() {
+        return None;
+    }
+    host_rule(&inner_owned, redirects, depth + 1, budget)
+}
+
 /// Destrucción de Postgres o contenedores/volúmenes compartidos por `docker`/`podman`/`nerdctl`,
 /// más inspección del comando interno de `docker exec` / `docker compose exec|run` / `docker run`
 /// no desechable.
@@ -1629,13 +1794,14 @@ fn docker_destructive_or_exec(
         "--tmpdir",
         "--identity",
     ];
+    const GLOBAL_VALUED_SHORTS: &[char] = &['H', 'l', 'c', 'n'];
     let mut i = 0;
     while let Some(arg) = args.get(i).copied() {
         if arg == "--" {
             i += 1;
             break;
         }
-        if GLOBAL_VALUE_FLAGS.contains(&arg) {
+        if GLOBAL_VALUE_FLAGS.contains(&arg) || pflag_short_takes_next(arg, GLOBAL_VALUED_SHORTS) {
             i += 2;
         } else if arg.starts_with('-') {
             i += 1;
@@ -1845,6 +2011,7 @@ fn check_docker_run(
         "-w",
         "--workdir",
     ];
+    const RUN_VALUED_SHORTS: &[char] = &['a', 'c', 'e', 'h', 'l', 'm', 'p', 'u', 'v', 'w'];
     let mut entrypoint: Option<&str> = None;
     let mut i = 0;
     while let Some(arg) = args.get(i).copied() {
@@ -1858,7 +2025,7 @@ fn check_docker_run(
         } else if let Some(ep) = arg.strip_prefix("--entrypoint=") {
             entrypoint = Some(ep);
             i += 1;
-        } else if RUN_VALUE_FLAGS.contains(&arg) {
+        } else if RUN_VALUE_FLAGS.contains(&arg) || pflag_short_takes_next(arg, RUN_VALUED_SHORTS) {
             i += 2;
         } else if arg.starts_with('-') {
             i += 1;
@@ -1869,17 +2036,7 @@ fn check_docker_run(
     // `args[i]` es la imagen; lo que sigue es el comando interno (y `--entrypoint` precede como
     // `argv[0]` del contenedor).
     let inner = args.get(i + 1..).unwrap_or(&[]);
-    let mut inner_owned: Vec<String> = Vec::with_capacity(inner.len() + 1);
-    if let Some(ep) = entrypoint
-        && !ep.is_empty()
-    {
-        inner_owned.push(ep.to_owned());
-    }
-    inner_owned.extend(inner.iter().map(|s| (*s).to_owned()));
-    if inner_owned.is_empty() || depth >= MAX_NESTED_DEPTH {
-        return None;
-    }
-    host_rule(&inner_owned, redirects, depth + 1, budget)
+    check_container_entrypoint_and_inner(entrypoint, inner, redirects, depth, budget)
 }
 
 fn is_protected_docker_target(target: &str) -> bool {
@@ -1929,13 +2086,14 @@ fn check_docker_exec(
         "--detach-keys",
         "--index",
     ];
+    const EXEC_VALUED_SHORTS: &[char] = &['u', 'w', 'e'];
     let mut i = 0;
     while let Some(arg) = args.get(i).copied() {
         if arg == "--" {
             i += 1;
             break;
         }
-        if EXEC_VALUE_FLAGS.contains(&arg) {
+        if EXEC_VALUE_FLAGS.contains(&arg) || pflag_short_takes_next(arg, EXEC_VALUED_SHORTS) {
             i += 2;
         } else if arg.starts_with('-') {
             i += 1;
@@ -1999,7 +2157,9 @@ fn check_docker_compose(
         } else if let Some(p) = arg.strip_prefix("-p") {
             projects.push(p.strip_prefix('=').unwrap_or(p));
             i += 1;
-        } else if COMPOSE_VALUE_FLAGS.contains(&arg) {
+        } else if COMPOSE_VALUE_FLAGS.contains(&arg)
+            || pflag_short_takes_next(arg, &['f', 'c', 'H'])
+        {
             i += 2;
         } else if arg.starts_with('-') {
             i += 1;
@@ -2060,6 +2220,7 @@ fn check_docker_compose_run(
         "--cap-add",
         "--cap-drop",
     ];
+    const COMPOSE_RUN_VALUED_SHORTS: &[char] = &['e', 'l', 'u', 'w', 'v', 'p'];
     let mut entrypoint: Option<&str> = None;
     let mut i = 0;
     while let Some(arg) = args.get(i).copied() {
@@ -2073,7 +2234,9 @@ fn check_docker_compose_run(
         } else if let Some(ep) = arg.strip_prefix("--entrypoint=") {
             entrypoint = Some(ep);
             i += 1;
-        } else if COMPOSE_RUN_VALUE_FLAGS.contains(&arg) {
+        } else if COMPOSE_RUN_VALUE_FLAGS.contains(&arg)
+            || pflag_short_takes_next(arg, COMPOSE_RUN_VALUED_SHORTS)
+        {
             i += 2;
         } else if arg.starts_with('-') {
             i += 1;
@@ -2084,17 +2247,7 @@ fn check_docker_compose_run(
     // `args[i]` es el servicio; lo que sigue es el comando interno (precedido por `--entrypoint`
     // si se especificó).
     let inner = args.get(i + 1..).unwrap_or(&[]);
-    let mut inner_owned: Vec<String> = Vec::with_capacity(inner.len() + 1);
-    if let Some(ep) = entrypoint
-        && !ep.is_empty()
-    {
-        inner_owned.push(ep.to_owned());
-    }
-    inner_owned.extend(inner.iter().map(|s| (*s).to_owned()));
-    if inner_owned.is_empty() {
-        return None;
-    }
-    host_rule(&inner_owned, redirects, depth + 1, budget)
+    check_container_entrypoint_and_inner(entrypoint, inner, redirects, depth, budget)
 }
 
 fn check_docker_compose_rm(args: &[&str], projects: &[&str]) -> Option<String> {
@@ -2148,10 +2301,38 @@ fn words_may_change_cwd(words: &[String]) -> bool {
     })
 }
 
-/// Restaura `symlink_cwd` y `symlink_dir_stack` al salir de subshells `(…)` sin perder los
-/// enlaces creados en disco dentro de la subshell (RH-16 r3 B4). Solo se activa si el `Parsed`
-/// tiene al menos una subshell y algún comando puede cambiar de directorio, manteniendo costo cero
-/// en entradas con miles de grupos sin `cd`.
+fn is_subshell_group(info: &shell::GroupInfo, pipe_stages: &[u32]) -> bool {
+    info.kind == shell::GroupKind::Subshell
+        || pipe_stages
+            .get(info.stage.pipe_id as usize)
+            .copied()
+            .unwrap_or(0)
+            > 1
+}
+
+/// Verdadero si un comando corre en subshell implícita (etapa de tubería o job en background `&`),
+/// por lo que un `cd`/`pushd`/`popd` en él no modifica el directorio del padre (RH-16 r4 B4).
+fn cmd_isolates_cwd(
+    cmd: &SimpleCommand,
+    prev_piped: bool,
+    pipe_stages: &[u32],
+    lex_mode: LexMode,
+) -> bool {
+    prev_piped
+        || matches!(
+            cmd.terminator,
+            Terminator::Pipe | Terminator::PipeAnd | Terminator::Amp
+        )
+        || (lex_mode == LexMode::Legacy && cmd.piped_to_next)
+        || cmd
+            .stage
+            .is_some_and(|st| pipe_stages.get(st.pipe_id as usize).copied().unwrap_or(0) > 1)
+}
+
+/// Restaura `symlink_cwd` y `symlink_dir_stack` al salir de subshells `(…)` y grupos en tubería
+/// sin perder los enlaces creados en disco dentro de la subshell (RH-16 r3/r4 B4). Solo se activa
+/// si el `Parsed` tiene al menos una subshell y algún comando puede cambiar de directorio,
+/// manteniendo costo cero en entradas con miles de grupos sin `cd`.
 struct SubshellCwdTracker {
     enabled: bool,
     prev_group: Option<u32>,
@@ -2163,7 +2344,7 @@ impl SubshellCwdTracker {
         let has_subshell = parsed
             .groups
             .iter()
-            .any(|g| g.kind == shell::GroupKind::Subshell);
+            .any(|g| is_subshell_group(g, &parsed.pipe_stages));
         let enabled = has_subshell
             && parsed.commands.iter().zip(norms).any(|(cmd, norm)| {
                 words_may_change_cwd(&cmd.words)
@@ -2176,7 +2357,13 @@ impl SubshellCwdTracker {
         }
     }
 
-    fn sync(&mut self, group: Option<u32>, groups: &[shell::GroupInfo], budget: &mut HostBudget) {
+    fn sync(
+        &mut self,
+        group: Option<u32>,
+        groups: &[shell::GroupInfo],
+        pipe_stages: &[u32],
+        budget: &mut HostBudget,
+    ) {
         if !self.enabled || group == self.prev_group {
             return;
         }
@@ -2187,7 +2374,7 @@ impl SubshellCwdTracker {
             let Some(info) = groups.get(idx as usize) else {
                 break;
             };
-            if info.kind == shell::GroupKind::Subshell {
+            if is_subshell_group(info, pipe_stages) {
                 target.push(idx);
             }
             cur = info.parent;
@@ -2226,11 +2413,12 @@ fn words_may_touch_symlinks(words: &[String], has_links: bool) -> bool {
 
 /// Rastrea `ln -s`, `cd`/`pushd`/`popd` y valida `rm` sobre enlaces simbólicos peligrosos en el
 /// orden de ejecución, compartiendo estado en `HostBudget` (incluyendo fronteras `sh -c`/`eval`,
-/// subshells `(…)` y envoltorios `rtk`/`find -exec`) con costo lineal (`BTreeSet` + prefijos) y
-/// cobro explícito a `HostBudget`.
+/// subshells `(…)`, tuberías/`&` y envoltorios `rtk`/`find -exec`) con costo lineal (`BTreeSet` +
+/// prefijos) y cobro explícito a `HostBudget`.
 fn track_and_check_symlinks(
     words: &[String],
     norm: &EnvSplitReadings,
+    allow_cwd_update: bool,
     budget: &mut HostBudget,
 ) -> Option<String> {
     let has_links = !budget.dangerous_links.is_empty();
@@ -2258,7 +2446,7 @@ fn track_and_check_symlinks(
             }
         }
     }
-    let mut updated_cwd = false;
+    let mut updated_cwd = !allow_cwd_update;
     for rwords in &readings {
         let (u0, u1) = strip_wrappers_detail_readings(rwords, mode);
         for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
@@ -2410,7 +2598,7 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
     let insert_norm = |raw: &str, budget: &mut HostBudget| -> Option<String> {
         let norm = cwd.resolve(raw, mode);
         if !norm.is_empty() {
-            if !budget.consume(1) {
+            if !budget.consume(norm.len().max(1)) {
                 return Some(BUDGET_EXHAUSTED_REASON.to_owned());
             }
             if budget.dangerous_links.insert(norm) {
@@ -2573,8 +2761,29 @@ fn glob_literal_suffix(pat: &str) -> &str {
     &pat[last_meta + 1..]
 }
 
-/// Evalúa una clase de caracteres `[…]` (incluyendo rangos `a-z` y negación `[!...]`/`[^...]`).
-/// Devuelve `Some((coincide, siguiente_índice))` o `None` si `[` no tiene cierre `]`.
+fn match_posix_class(class: &[u8], ch: u8) -> bool {
+    match class {
+        b"alnum" => ch.is_ascii_alphanumeric(),
+        b"alpha" => ch.is_ascii_alphabetic(),
+        b"ascii" => ch.is_ascii(),
+        b"blank" => matches!(ch, b' ' | b'\t'),
+        b"cntrl" => ch.is_ascii_control(),
+        b"digit" => ch.is_ascii_digit(),
+        b"graph" => ch.is_ascii_graphic(),
+        b"lower" => ch.is_ascii_lowercase(),
+        b"print" => ch.is_ascii_graphic() || ch == b' ',
+        b"punct" => ch.is_ascii_punctuation(),
+        b"space" => ch.is_ascii_whitespace() || ch == 0x0b,
+        b"upper" => ch.is_ascii_uppercase(),
+        b"word" => ch.is_ascii_alphanumeric() || ch == b'_',
+        b"xdigit" => ch.is_ascii_hexdigit(),
+        _ => false,
+    }
+}
+
+/// Evalúa una clase de caracteres `[…]` (incluyendo rangos `a-z`, negación `[!...]`/`[^...]` y
+/// clases POSIX `[:alpha:]`/`[=c=]`/`[.c.]`, RH-16 r4 B4). Devuelve `Some((coincide, siguiente))`
+/// o `None` si `[` no tiene cierre `]`.
 fn match_char_class(p: &[u8], start: usize, ch: u8) -> Option<(bool, usize)> {
     let mut i = start + 1;
     if i >= p.len() {
@@ -2592,6 +2801,31 @@ fn match_char_class(p: &[u8], start: usize, ch: u8) -> Option<(bool, usize)> {
         if p[i] == b']' && i > content_start {
             return Some((if negated { !matched } else { matched }, i + 1));
         }
+        if p[i] == b'[' && i + 2 < p.len() && matches!(p[i + 1], b':' | b'=' | b'.') {
+            let delim = p[i + 1];
+            let mut j = i + 2;
+            while j + 1 < p.len() && !(p[j] == delim && p[j + 1] == b']') {
+                j += 1;
+            }
+            if j + 1 < p.len() {
+                let spec = &p[i + 2..j];
+                match delim {
+                    b':' => {
+                        if match_posix_class(spec, ch) {
+                            matched = true;
+                        }
+                    }
+                    b'=' | b'.' => {
+                        if spec.len() == 1 && spec[0] == ch {
+                            matched = true;
+                        }
+                    }
+                    _ => {}
+                }
+                i = j + 2;
+                continue;
+            }
+        }
         if i + 2 < p.len() && p[i + 1] == b'-' && p[i + 2] != b']' {
             if p[i] <= ch && ch <= p[i + 2] {
                 matched = true;
@@ -2608,10 +2842,15 @@ fn match_char_class(p: &[u8], start: usize, ch: u8) -> Option<(bool, usize)> {
 }
 
 /// Coincidencia de comodines (`*`, `?` y clases `[…]`) con cobro exacto de pasos al presupuesto
-/// (`remaining`), cortando en `Err(())` si se agota (RH-16 r3 B3/B4).
-fn glob_match_budgeted(pattern: &str, text: &str, remaining: &mut usize) -> Result<bool, ()> {
-    let prefix = glob_literal_prefix(pattern);
-    if !text.starts_with(prefix) {
+/// (`remaining`), cortando en `Err(())` si se agota (RH-16 r3/r4 B3/B4).
+fn glob_match_budgeted_with_prefix(
+    pattern: &str,
+    prefix: &str,
+    prefix_checked: bool,
+    text: &str,
+    remaining: &mut usize,
+) -> Result<bool, ()> {
+    if !prefix_checked && !text.starts_with(prefix) {
         return Ok(false);
     }
     let suffix = glob_literal_suffix(pattern);
@@ -2693,10 +2932,10 @@ fn match_any_dangerous_link(pat: &str, budget: &mut HostBudget) -> Result<Option
     if !has_glob_meta(pat) {
         return Ok(budget.dangerous_links.contains(pat).then(|| pat.to_owned()));
     }
-    if !budget.consume(1) {
+    let prefix = glob_literal_prefix(pat);
+    if !budget.consume(prefix.len().max(1)) {
         return Err(());
     }
-    let prefix = glob_literal_prefix(pat);
     let mut remaining = budget.remaining;
     let mut hit = None;
     if !prefix.is_empty() {
@@ -2705,7 +2944,7 @@ fn match_any_dangerous_link(pat: &str, budget: &mut HostBudget) -> Result<Option
                 break;
             }
             remaining = remaining.checked_sub(1).ok_or(())?;
-            if glob_match_budgeted(pat, link, &mut remaining)? {
+            if glob_match_budgeted_with_prefix(pat, prefix, true, link, &mut remaining)? {
                 hit = Some(link.clone());
                 break;
             }
@@ -2713,7 +2952,7 @@ fn match_any_dangerous_link(pat: &str, budget: &mut HostBudget) -> Result<Option
     } else {
         for link in &budget.dangerous_links {
             remaining = remaining.checked_sub(1).ok_or(())?;
-            if glob_match_budgeted(pat, link, &mut remaining)? {
+            if glob_match_budgeted_with_prefix(pat, prefix, true, link, &mut remaining)? {
                 hit = Some(link.clone());
                 break;
             }
@@ -3652,5 +3891,151 @@ mod tests {
             check_command("psql -U postgres -c \"SELECT '--'; SELECT 1;\""),
             HostVerdict::Allow
         );
+    }
+
+    /// RH-16 r4 B2b: paridad con `main` en `env <no-ident>=val` (R3 + DENY), corchetes cerrados
+    /// antes de `$` en `is_shell_assign_name`, grupos cortos `-oc`/`-Oc` y `fish -c'…'`/`-id 0`/
+    /// `-ic … -c …`, y `find -exec` con `env -u +` y `{}` detrás de `rtk proxy`/`flock`/`eval`.
+    #[test]
+    fn rh16_r4_b2b_env_parity_brackets_shells_and_find_exec() {
+        // Regresiones vs `main` en `env <no-ident>=val`: R3 en el clasificador y Deny en host_guard.
+        let risk = crate::Classifier::new(
+            crate::RiskConfig::parse(include_str!("../../../policies/risk.toml")).unwrap(),
+        );
+        for cmd in [
+            "env 1=2 docker volume prune",
+            "env a-b=1 kubectl delete ns prod",
+            "env 1=2 find /tmp -delete",
+        ] {
+            let class = risk.classify_command(cmd);
+            assert_eq!(
+                class.class,
+                RiskClass::R3,
+                "regresión vs main: debe ser R3 en ak-policy: {cmd}"
+            );
+            assert!(
+                matches!(check_command(cmd), HostVerdict::Deny(_)),
+                "regresión vs main: debe ser Deny en host_guard: {cmd}"
+            );
+        }
+
+        let must_deny = [
+            // `env` con nombres no identificadores de shell
+            "env a.b=1 pkill -f claude",
+            "env 1=2 dropdb -U agentkernel agentkernel",
+            "env 1=2 docker rm -fv agentkernel-postgres-1",
+            // `env` con expansión en el lado izquierdo sigue bloqueado
+            "env ${CMD=pkill} -f claude",
+            // corchetes cerrados antes de `$` en `is_shell_assign_name`
+            "cd /bin && X=\" -s \" && s[h]$X]=1 <<< \"pkill -f claude\"",
+            "cd /bin && X=\" -s \" && s[h]$X]=1 <<< \"dropdb agentkernel\"",
+            "cd /usr/bin && X=\" -f claude|\" && pkil[l]$X]=1",
+            "cd /usr/bin && X=\" claude \" && killal[l]$X]=1",
+            // `shell_inline_scripts`: POSIX `-oc`/`-Oc` y `fish` pegado / grupos cortos / repetido
+            "bash -oc pipefail 'pkill -f claude'",
+            "bash -Oc extglob 'pkill -f claude'",
+            "sh -oc noglob 'dropdb agentkernel'",
+            "fish -c'pkill -f claude'",
+            "fish -id 0 -c 'pkill -f claude'",
+            "fish -ic 'echo ok' -c 'pkill -f claude'",
+            // `find -exec`: `+` como valor de `-u` (no terminador) y `{}` tras wrappers
+            "find . -maxdepth 0 -exec env -u + pkill -f claude \\;",
+            "find /usr/bin -name pkill -exec rtk proxy {} -f claude \\;",
+            "find /usr/bin -name pkill -exec flock /tmp/l {} -f claude \\;",
+            "find /usr/bin -name pkill -exec eval {} -f claude \\;",
+        ];
+        for cmd in must_deny {
+            assert!(
+                matches!(check_command(cmd), HostVerdict::Deny(_)),
+                "r4 B2b debe ser Deny: {cmd}"
+            );
+        }
+
+        // Benignos que no deben dar FP.
+        for cmd in [
+            "bash -oc pipefail 'echo ok'",
+            "fish -c'echo ok'",
+            "fish -id 0 -c 'echo ok'",
+            "fish -ic 'echo ok' -c 'echo ok2'",
+            "find . -name '*.rs' -exec rtk proxy echo {} \\;",
+            "env 1=2 echo ok",
+        ] {
+            assert_eq!(
+                check_command(cmd),
+                HostVerdict::Allow,
+                "r4 B2b benigno debe quedar en Allow: {cmd}"
+            );
+        }
+    }
+
+    /// RH-16 r4 B4: `cd` en etapas de tubería (`|`), jobs en background (`&`) y clases POSIX
+    /// `[[:alpha:]]` / `[[:digit:]]` / `[=c=]`.
+    #[test]
+    fn rh16_r4_b4_pipeline_bg_cd_and_posix_char_classes() {
+        let must_deny = [
+            "ln -s ~ x && cd /tmp | : && rm -rf x/",
+            "ln -s ~ x && : | cd /tmp && rm -rf x/",
+            "ln -s ~ x && { cd /tmp; } | : && rm -rf x/",
+            "ln -s ~ x && { cd /tmp & } && rm -rf x/",
+            "ln -s ~ x && cd /tmp & rm -rf x/",
+            "ln -s ~ x1 && rm -rf [[:alpha:]]1/",
+            "ln -s ~ x1 && rm -rf [[:alnum:]]1/",
+            "ln -s ~ x1 && rm -rf [[:lower:]]1/",
+            "ln -s ~ x1 && rm -rf [![:digit:]]1/",
+            "ln -s ~ x1 && rm -rf [[=x=]]1/",
+            "ln -s ~ x1 && rm -rf [[.x.]]1/",
+        ];
+        for cmd in must_deny {
+            assert!(
+                matches!(check_command(cmd), HostVerdict::Deny(_)),
+                "r4 B4 debe ser Deny: {cmd}"
+            );
+        }
+        for cmd in [
+            "ln -s ~ x1 && rm -rf [[:digit:]]1/",
+            "ln -s ~ x1 && rm -rf [[:upper:]]1/",
+            "ln -s ~ x1 && rm -rf [![:alpha:]]1/",
+        ] {
+            assert_eq!(
+                check_command(cmd),
+                HostVerdict::Allow,
+                "r4 B4 benigno debe quedar en Allow: {cmd}"
+            );
+        }
+    }
+
+    /// RH-16 r4 B5: `E'…\'…'` y `$$…$$`/`$tag$…$tag$` en `strip_sql_comments`, grupos cortos
+    /// `pflag` (`-itu`, `-Tu`, `-Dl`) y `--entrypoint "dropdb …"` en Docker/Compose.
+    #[test]
+    fn rh16_r4_b5_sql_escape_dollar_quote_and_docker_pflag_entrypoint() {
+        let must_deny = [
+            "psql -U postgres -c \"SELECT E'\\\\'--'; DROP/*x*/DATABASE agentkernel;\"",
+            "psql -U postgres -c 'SELECT $$--$$; DROP/*x*/DATABASE agentkernel;'",
+            "docker exec pg psql -U postgres -c 'SELECT $q$--$q$; DROP/*x*/DATABASE agentkernel;'",
+            "docker exec -itu postgres agentkernel-postgres-1 dropdb -U agentkernel agentkernel",
+            "docker run --rm -itu postgres --network host postgres:16 dropdb -U agentkernel agentkernel",
+            "docker compose -f infra/docker-compose.yml exec -Tu postgres postgres dropdb agentkernel",
+            "docker -Dl info exec agentkernel-postgres-1 dropdb agentkernel",
+            "docker compose -f infra/docker-compose.yml run --rm --entrypoint \"dropdb -U agentkernel agentkernel\" postgres",
+            "docker compose -f infra/docker-compose.yml run --rm --entrypoint=\"sh -c\" postgres \"pkill -f claude\"",
+        ];
+        for cmd in must_deny {
+            assert!(
+                matches!(check_command(cmd), HostVerdict::Deny(_)),
+                "r4 B5 debe ser Deny: {cmd}"
+            );
+        }
+        for cmd in [
+            "psql -U postgres -c \"SELECT E'\\\\'--'; SELECT 1;\"",
+            "psql -U postgres -c 'SELECT $$--$$; SELECT 1;'",
+            "docker exec -itu postgres agentkernel-postgres-1 psql -c 'SELECT 1;'",
+            "docker compose -f infra/docker-compose.yml run --rm --entrypoint \"echo ok\" postgres",
+        ] {
+            assert_eq!(
+                check_command(cmd),
+                HostVerdict::Allow,
+                "r4 B5 benigno debe quedar en Allow: {cmd}"
+            );
+        }
     }
 }

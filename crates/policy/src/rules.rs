@@ -220,12 +220,33 @@ pub(crate) struct Unwrapped<'a> {
 }
 
 /// Verdadero si `name` es un identificador de asignación de shell válido (`[A-Za-z_][A-Za-z0-9_]*`,
-/// opcionalmente con subíndice de arreglo `[…]`), excluyendo expansiones como `${CMD=pkill}` o
-/// `p${empty=kill}` (RH-16 r3 B2b).
+/// opcionalmente con subíndice de arreglo `[…]` balanceado y sin expansiones `$`/`` ` ``),
+/// excluyendo expansiones como `${CMD=pkill}`, `p${empty=kill}` o `s[h]$X]=1` (RH-16 r3/r4 B2b).
 fn is_shell_assign_name(name: &str) -> bool {
     let base = match name.split_once('[') {
-        Some((prefix, rest)) if rest.ends_with(']') => prefix,
-        Some(_) => return false,
+        Some((prefix, rest)) => {
+            let Some(inner) = rest.strip_suffix(']') else {
+                return false;
+            };
+            let mut depth = 1usize;
+            for b in inner.bytes() {
+                if b == b'$' || b == b'`' {
+                    return false;
+                }
+                if b == b'[' {
+                    depth += 1;
+                } else if b == b']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+            }
+            if depth != 1 {
+                return false;
+            }
+            prefix
+        }
         None => name,
     };
     let mut bytes = base.bytes();
@@ -244,6 +265,20 @@ fn parse_assignment(word: &str) -> Option<(&str, &str)> {
     let (raw_name, value) = word.split_once('=')?;
     let name = raw_name.strip_suffix('+').unwrap_or(raw_name);
     if !is_shell_assign_name(name) {
+        return None;
+    }
+    Some((name, value))
+}
+
+/// Extrae `(nombre, valor)` de una asignación aceptada por `/usr/bin/env` (`NAME=val`),
+/// permitiendo nombres no identificadores de shell (`1=2`, `a-b=1`, `a.b=1`) como en `main`, pero
+/// rechazando expansiones (`$`, `` ` ``, `{`, `}`) en el lado izquierdo (`env ${CMD=pkill}`).
+fn parse_env_assignment(word: &str) -> Option<(&str, &str)> {
+    if word.starts_with('-') || word.starts_with('=') {
+        return None;
+    }
+    let (name, value) = word.split_once('=')?;
+    if name.is_empty() || name.contains(['$', '`', '{', '}']) {
         return None;
     }
     Some((name, value))
@@ -5842,6 +5877,18 @@ fn strip_wrappers_scan(
             // Posicional obligatorio antes del comando en `taskset <mask>` y `chrt <prio>`.
             if matches!(base, "taskset" | "chrt") && !has_cpu_or_pid && i + 1 < words.len() {
                 i += 1;
+            }
+            // `/usr/bin/env` acepta cualquier `NAME=VAL` tras sus opciones (`1=2`, `a-b=1`),
+            // preservando la paridad con `main` sin absorber `${CMD=pkill}` (RH-16 r4 B2b).
+            if base == "env" {
+                while i < words.len() {
+                    if let Some(pair) = parse_env_assignment(&words[i]) {
+                        env_assigns.push(pair);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
             }
         } else if base == "timeout" {
             stripped_wrapper = true;
