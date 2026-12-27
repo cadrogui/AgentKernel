@@ -51,6 +51,12 @@ const COLUMNS: &str = "id, tenant_id, role, project, kind::text AS kind, \
 fn decode(row: &PgRow) -> Result<MemoryEntry, StoreError> {
     let kind: String = row.try_get("kind")?;
     let provenance: String = row.try_get("provenance")?;
+    let purged_at: Option<DateTime<Utc>> = row.try_get("purged_at")?;
+    let body = if purged_at.is_some() {
+        String::new()
+    } else {
+        row.try_get("body")?
+    };
     Ok(MemoryEntry {
         id: row.try_get("id")?,
         tenant_id: TenantId::from_uuid(row.try_get("tenant_id")?),
@@ -65,7 +71,7 @@ fn decode(row: &PgRow) -> Result<MemoryEntry, StoreError> {
             value: provenance.clone(),
         })?,
         title: row.try_get("title")?,
-        body: row.try_get("body")?,
+        body,
         source_run_id: RunId::from_uuid(row.try_get("source_run_id")?),
         source_issue_id: IssueId::from_uuid(row.try_get("source_issue_id")?),
         source_event_id: row
@@ -73,7 +79,7 @@ fn decode(row: &PgRow) -> Result<MemoryEntry, StoreError> {
             .map(EventId::from_uuid),
         created_at: row.try_get("created_at")?,
         expires_at: row.try_get("expires_at")?,
-        purged_at: row.try_get("purged_at")?,
+        purged_at,
         purged_by: row.try_get("purged_by")?,
     })
 }

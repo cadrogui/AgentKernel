@@ -5542,8 +5542,10 @@ impl Worker {
         Ok(origin.and_then(|o| o.event.subject.repo))
     }
 
-    /// Memoria del rol en el proyecto del issue (E10-S5): solo con `[context] memory = true` y un
-    /// repo que pasa `is_safe_project_field` (la clave nunca es un dato crudo de un tercero).
+    /// Memoria del rol en el proyecto del issue (E10-S5, RH-23): solo con `[context] memory = true`,
+    /// un evento de origen de fuente confiable (`github`, `gitlab` o `internal`, nunca un hook
+    /// genérico ni alertas) y un repo que pasa `is_safe_project_field` (la clave nunca es un dato
+    /// crudo de un tercero).
     async fn memory_run(
         &self,
         lease: &Lease,
@@ -5559,8 +5561,26 @@ impl Worker {
             Some(id) => events::get(&mut conn, id).await?,
             None => None,
         };
+        let Some(origin) = origin else {
+            return Ok(None);
+        };
+        if !matches!(
+            origin.event.source,
+            EventSource::Github | EventSource::Gitlab | EventSource::Internal
+        ) {
+            if origin.event.subject.repo.is_some() {
+                tracing::warn!(
+                    issue_id = %issue.id,
+                    source = ?origin.event.source,
+                    "memoria deshabilitada: subject.repo solo se acepta de github, gitlab o internal"
+                );
+            }
+            return Ok(None);
+        }
         let Some(project) = origin
-            .and_then(|o| o.event.subject.repo)
+            .event
+            .subject
+            .repo
             .filter(|r| ak_context::is_safe_project_field(r))
         else {
             return Ok(None);

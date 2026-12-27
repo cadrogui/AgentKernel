@@ -415,6 +415,30 @@ async fn memory_purge_is_human_audited_and_keeps_the_row(pool: PgPool) {
         .unwrap();
     assert_eq!(purged["purged_by"], "ana");
     assert!(purged["purged_at"].is_string());
+    // RH-23: la purga borra el cuerpo; ni con `include_inactive=true` ni en la fila queda texto.
+    assert_eq!(purged["body"], "");
+    assert!(!purged.to_string().contains("cuerpo de primera"));
+    let db_body: String = sqlx::query_scalar("SELECT body FROM memory_entries WHERE id = $1")
+        .bind(a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(db_body, "");
+    let (_, by_body) = api
+        .call(
+            Method::GET,
+            "/v1/memory?role=dev&project=org/r&q=cuerpo&include_inactive=true",
+            Some(&read),
+            None,
+        )
+        .await;
+    let matched_ids: Vec<_> = by_body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].clone())
+        .collect();
+    assert!(!matched_ids.contains(&json!(a)), "{matched_ids:?}");
 
     let (human, ids): (String, Value) = sqlx::query_as(
         "SELECT payload->>'human', payload->'ids' FROM events WHERE kind = 'memory.purged'",

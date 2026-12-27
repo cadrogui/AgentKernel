@@ -289,13 +289,19 @@ async fn memory_is_written_without_llm_and_read_as_a_snapshot(pool: PgPool) {
     .await
     .unwrap();
     sqlx::query(
-        "UPDATE memory_entries SET purged_at = now(), purged_by = 'ana', purged_key_id = id
+        "UPDATE memory_entries SET body = '', purged_at = now(), purged_by = 'ana', purged_key_id = id
          WHERE id = $1",
     )
     .bind(concern)
     .execute(&pool)
     .await
     .unwrap();
+    let scrubbed_body: String = sqlx::query_scalar("SELECT body FROM memory_entries WHERE id = $1")
+        .bind(concern)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(scrubbed_body, "");
     let mut conn = pool.acquire().await.unwrap();
     let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT now()")
         .fetch_one(&mut *conn)
@@ -386,5 +392,81 @@ async fn a_red_verdict_keeps_checks_and_reason_not_the_raw_output(pool: PgPool) 
         )
         .await,
         0
+    );
+}
+
+/// RH-23: un hook genérico (`EventSource::Hook`) no puede apuntar `subject.repo` a la memoria de
+/// otro proyecto (ni leer su instantánea ni escribir en ella); un evento `Internal` con `repo`
+/// seguro sí mantiene el comportamiento normal.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn generic_hook_cannot_read_or_write_another_repos_memory(pool: PgPool) {
+    let s = declared(true, None, None);
+    issue_in(&pool, PROJECT, "Legítimo", 3).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+    let first = w.run_until_idle().await.unwrap();
+    assert_eq!(first.len(), 1);
+    let before = count(&pool, "SELECT count(*) FROM memory_entries").await;
+    assert!(before > 0);
+
+    // Issue originado en un hook genérico que declara el mismo `subject.repo`.
+    {
+        let app = app_pool(&pool).await;
+        let mut tx = app.begin().await.unwrap();
+        let correlation_id = CorrelationId::from_uuid(Uuid::now_v7());
+        let id = Uuid::now_v7();
+        let origin = events::append(
+            &mut tx,
+            &CanonicalEvent {
+                id: EventId::from_uuid(id),
+                tenant_id: TenantId::INTERNAL,
+                source: EventSource::Hook,
+                kind: EventKind::new("deploy.failed"),
+                dedupe_key: DedupeKey::new(format!("hook:{id}")),
+                correlation_id,
+                occurred_at: chrono::DateTime::from_timestamp(1_791_000_100, 0).unwrap(),
+                subject: Subject {
+                    repo: Some(PROJECT.to_owned()),
+                    ..Subject::default()
+                },
+                payload: serde_json::json!({ "hook": "deploy-bot", "data": {} }),
+                raw_ref: RawRef::new(format!("hook:{id}")),
+            },
+        )
+        .await
+        .unwrap();
+        issues::create(
+            &mut tx,
+            &issues::NewIssue {
+                tenant_id: TenantId::INTERNAL,
+                objective_id: None,
+                title: "Hook externo".into(),
+                body: "Intento de leer memoria de otro repo".into(),
+                priority: 0,
+                risk_class: RiskClass::R1,
+                fingerprint: None,
+                role: ROLE.into(),
+                correlation_id,
+                created_from_event: Some(origin.id()),
+                max_attempts: 3,
+                max_pending_reentries: 3,
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let hook_runs = w.run_until_idle().await.unwrap();
+    assert_eq!(hook_runs.len(), 1);
+    assert_eq!(
+        read(s.record.path().join("memory_tamper")).trim(),
+        "sin memoria"
+    );
+    let spool = ak_worker::RunPaths::new(s.workspaces.path(), hook_runs[0].run_id).spool;
+    assert!(!read(spool.join("l2.txt")).contains("~~~~ dato:memoria"));
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM memory_entries").await,
+        before,
+        "un hook genérico no debe escribir memoria"
     );
 }

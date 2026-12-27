@@ -113,6 +113,11 @@ pub struct MemoryEntry {
 
 impl From<Entry> for MemoryEntry {
     fn from(e: Entry) -> Self {
+        let body = if e.purged_at.is_some() {
+            String::new()
+        } else {
+            e.body
+        };
         Self {
             id: e.id,
             role: e.role,
@@ -120,7 +125,7 @@ impl From<Entry> for MemoryEntry {
             kind: e.kind.into(),
             provenance: e.provenance.into(),
             title: e.title,
-            body: e.body,
+            body,
             source_run_id: e.source_run_id.as_uuid(),
             source_issue_id: e.source_issue_id.as_uuid(),
             source_event_id: e.source_event_id.map(|id| id.as_uuid()),
