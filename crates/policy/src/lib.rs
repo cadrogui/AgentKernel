@@ -2721,6 +2721,7 @@ mod legacy_veto_tests {
                         ambiguous: parsed_raw.ambiguous,
                         groups: Vec::new(),
                         cwd_groups: Vec::new(),
+                        redir_weak_overflow: false,
                         pipe_stages: Vec::new(),
                         deferred_scopes: Vec::new(),
                     };

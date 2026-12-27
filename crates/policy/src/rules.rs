@@ -287,34 +287,78 @@ fn parse_env_assignment(word: &str) -> Option<(&str, &str)> {
 }
 
 /// Extrae `(nombre, valor)` de una asignación con subíndice en prefijo directo del shell
-/// (`IDENT[…][+]=…`) con `is_shell_ident(IDENT)` y corchetes balanceados (RH-16 r12 B4.2).
+/// (`IDENT[…][+]=…`) con `is_shell_ident(IDENT)` y un cierre `]=` o `]+=` tras `IDENT[`
+/// (RH-16 r12/r13 B4.2). Salta `${…}` y `$(…)` para no confundir `[`/`]` internos
+/// (`A[${1#[}0]=1`, `A[${1#]}0]=1`), admite `[` citados que quedaron desencapsulados
+/// (`A["$i"'[']=1`), y rechaza cierres prematuros sin `=`/`+=` como el glob `s[h]$X]=1`.
 fn parse_shell_subscript_assignment(word: &str) -> Option<(&str, &str)> {
     let bracket = word.find('[')?;
     let ident = &word[..bracket];
     if !shell::is_shell_ident(ident) {
         return None;
     }
-    let mut depth = 0u32;
-    let mut close = None;
-    for (offset, b) in word[bracket..].bytes().enumerate() {
-        if b == b'[' {
-            depth = depth.saturating_add(1);
-        } else if b == b']' {
-            depth -= 1;
-            if depth == 0 {
-                close = Some(bracket + offset);
-                break;
+    let bytes = word.as_bytes();
+    let mut i = bracket + 1;
+    let mut depth = 1u32;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                i += 2;
+                let mut brace_depth = 1u32;
+                while i < bytes.len() && brace_depth > 0 {
+                    match bytes[i] {
+                        b'\\' => i = (i + 2).min(bytes.len()),
+                        b'{' => {
+                            brace_depth = brace_depth.saturating_add(1);
+                            i += 1;
+                        }
+                        b'}' => {
+                            brace_depth -= 1;
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
             }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                i += 2;
+                let mut paren_depth = 1u32;
+                while i < bytes.len() && paren_depth > 0 {
+                    match bytes[i] {
+                        b'\\' => i = (i + 2).min(bytes.len()),
+                        b'(' => {
+                            paren_depth = paren_depth.saturating_add(1);
+                            i += 1;
+                        }
+                        b')' => {
+                            paren_depth -= 1;
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            b'[' => {
+                depth = depth.saturating_add(1);
+                i += 1;
+            }
+            b']' => {
+                if bytes.get(i + 1) == Some(&b'=') {
+                    return Some((&word[..=i], &word[i + 2..]));
+                }
+                if bytes.get(i + 1) == Some(&b'+') && bytes.get(i + 2) == Some(&b'=') {
+                    return Some((&word[..=i], &word[i + 3..]));
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return None;
+                }
+                i += 1;
+            }
+            _ => i += 1,
         }
     }
-    let close = close?;
-    let lhs = &word[..=close];
-    if !shell::has_balanced_subscript_lhs(lhs) {
-        return None;
-    }
-    let rest = &word[close + 1..];
-    let value = rest.strip_prefix('=').or_else(|| rest.strip_prefix("+="))?;
-    Some((lhs, value))
+    None
 }
 
 /// Asignaciones de entorno del comando simple: prefijo directo, detrás de `env`/`sudo`, y
@@ -8457,6 +8501,12 @@ mod tests {
             "A[${i}]=1 kubectl delete ns prod",
             "A[$((1))]=1 kubectl delete ns prod",
             r#"A[0 + $(: $'\''; echo 1)$ZERO]=1 kubectl delete ns prod"#,
+            r#"A[0 + "$(echo "'" >/dev/null)"1$ZERO]=1 kubectl delete ns prod"#,
+            r#"A[0 + $(case [ in ?) echo 1;; esac)$ZERO]=1 kubectl delete ns prod"#,
+            r#"A[${1#[}0]=1 kubectl delete ns prod"#,
+            r#"A[${1#]}0]=1 kubectl delete ns prod"#,
+            r#"A["$i"'[']=1 kubectl delete ns prod"#,
+            "A[0 + $(# ] ' \"\necho 1)$ZERO]=1 kubectl delete ns prod",
         ] {
             let parsed = crate::shell::parse_with_mode(cmd, LexMode::New);
             let mut ctx = ClassifyCtx::new(cmd.len());

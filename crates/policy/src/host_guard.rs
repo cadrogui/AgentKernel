@@ -342,6 +342,95 @@ impl HostBudget {
         })
     }
 
+    /// Aplica una transición `cd`/`pushd`/`popd` al conjunto de estados `(cwd, dir_stack)`:
+    /// - si `certain == true`, calcula $T(S)$;
+    /// - si `certain == false`, calcula $S' = S \cup T(S)$ aplicando $T$ tanto a `symlink_cwd`
+    ///   como a copias de todos los estados previos en `alt_symlink_cwds` y reteniendo los
+    ///   estados previos vía `push_alt_symlink_cwd` (fallo cerrado si supera
+    ///   `MAX_ALT_SYMLINK_CWDS`) (RH-16 r13 B4.2).
+    fn apply_symlink_transition<F>(&mut self, certain: bool, mut f: F) -> Result<bool, ()>
+    where
+        F: FnMut(
+            &mut SymlinkCwd,
+            &mut Rc<Vec<SymlinkCwd>>,
+            LexMode,
+            &mut usize,
+        ) -> Result<bool, ()>,
+    {
+        let mode = self.lex_mode;
+        if certain {
+            let mut changed = f(
+                &mut self.symlink_cwd,
+                &mut self.symlink_dir_stack,
+                mode,
+                &mut self.remaining,
+            )?;
+            let mut alt_changed = false;
+            self.apply_to_alt_cwds(|alt, mode, remaining| {
+                if f(&mut alt.cwd, &mut alt.dir_stack, mode, remaining)? {
+                    alt_changed = true;
+                }
+                Ok(())
+            })?;
+            changed |= alt_changed;
+            if changed {
+                self.bump_symlink_state();
+            }
+            return Ok(changed);
+        }
+        let prev_primary = SymlinkCwdState {
+            cwd: self.symlink_cwd.clone(),
+            dir_stack: Rc::clone(&self.symlink_dir_stack),
+        };
+        let prev_alts = Rc::clone(&self.alt_symlink_cwds);
+        let primary_changed = f(
+            &mut self.symlink_cwd,
+            &mut self.symlink_dir_stack,
+            mode,
+            &mut self.remaining,
+        )?;
+        let mut transformed_alts: Vec<SymlinkCwdState> = Vec::new();
+        for alt in prev_alts.iter() {
+            let mut next = alt.clone();
+            if f(
+                &mut next.cwd,
+                &mut next.dir_stack,
+                mode,
+                &mut self.remaining,
+            )? {
+                transformed_alts.push(next);
+            }
+        }
+        let changed = primary_changed || !transformed_alts.is_empty();
+        if changed {
+            self.dedup_alt_symlink_cwds();
+        }
+        if primary_changed {
+            self.push_alt_symlink_cwd(prev_primary)?;
+        }
+        for next in transformed_alts {
+            self.push_alt_symlink_cwd(next)?;
+        }
+        if changed {
+            self.dedup_alt_symlink_cwds();
+            self.bump_symlink_state();
+        }
+        Ok(changed)
+    }
+
+    fn merge_saved_cwd_state(&mut self, saved: SavedCwdState) -> Result<(), ()> {
+        let (prev_cwd, prev_stack, prev_alts) = saved;
+        self.dedup_alt_symlink_cwds();
+        self.push_alt_symlink_cwd(SymlinkCwdState {
+            cwd: prev_cwd,
+            dir_stack: prev_stack,
+        })?;
+        for alt in prev_alts.iter() {
+            self.push_alt_symlink_cwd(alt.clone())?;
+        }
+        Ok(())
+    }
+
     fn save_cwd_state(&self) -> SavedCwdState {
         (
             self.symlink_cwd.clone(),
@@ -748,7 +837,7 @@ fn check_parsed_depth(
     classify_ctx: &mut ClassifyCtx,
 ) -> HostVerdict {
     let mode = budget.lex_mode;
-    if parsed.truncated {
+    if parsed.truncated || parsed.redir_weak_overflow {
         return HostVerdict::Deny(LEXER_TRUNCATED_REASON.to_owned());
     }
     let norms: Vec<EnvSplitReadings> = parsed
@@ -825,10 +914,7 @@ fn check_parsed_depth(
                         !pb.certain
                             && cmd.words.get(pb.idx as usize).map(String::as_str) == Some("eval")
                     }))
-                .then(|| SymlinkCwdState {
-                    cwd: budget.symlink_cwd.clone(),
-                    dir_stack: Rc::clone(&budget.symlink_dir_stack),
-                });
+                .then(|| budget.save_cwd_state());
                 let any_expanded = !norm.expanded.is_empty();
                 let res = budget.with_isolated_cwd_if(!allow_eval_cwd, |budget| {
                     if let Some(reason) = check_single_reading(
@@ -871,7 +957,7 @@ fn check_parsed_depth(
                 });
                 if res.is_none()
                     && let Some(prev) = prev_eval_cwd
-                    && budget.push_alt_symlink_cwd(prev).is_err()
+                    && budget.merge_saved_cwd_state(prev).is_err()
                 {
                     return Some(HostVerdict::Deny(BUDGET_EXHAUSTED_REASON.to_owned()));
                 }
@@ -1221,7 +1307,7 @@ fn host_rule_in_text(
         &mut budget.synthetic_exact_work,
     );
     budget.note_parsed(&parsed);
-    if parsed.truncated {
+    if parsed.truncated || parsed.redir_weak_overflow {
         return Some(LEXER_TRUNCATED_REASON.to_owned());
     }
     if !inherited_redirects.is_empty() {
@@ -1297,10 +1383,7 @@ fn host_rule_in_text(
                     !pb.certain
                         && inner.words.get(pb.idx as usize).map(String::as_str) == Some("eval")
                 }))
-            .then(|| SymlinkCwdState {
-                cwd: budget.symlink_cwd.clone(),
-                dir_stack: Rc::clone(&budget.symlink_dir_stack),
-            });
+            .then(|| budget.save_cwd_state());
             let res = budget
                 .with_isolated_cwd_if(!allow_eval_cwd, |budget| {
                     host_rule_with_norm(&inner.words, norm, &inner.redirects, depth + 1, budget)
@@ -1308,7 +1391,7 @@ fn host_rule_in_text(
                 .map(Some);
             if res.is_none()
                 && let Some(prev) = prev_eval_cwd
-                && budget.push_alt_symlink_cwd(prev).is_err()
+                && budget.merge_saved_cwd_state(prev).is_err()
             {
                 return Some(Some(BUDGET_EXHAUSTED_REASON.to_owned()));
             }
@@ -2653,18 +2736,19 @@ fn cmd_isolates_cwd(
     pipe_stages: &[u32],
     lex_mode: LexMode,
 ) -> bool {
-    prev_piped
-        || cmd.in_background
+    cmd.in_background
         || matches!(
             cmd.terminator,
             Terminator::Pipe | Terminator::PipeAnd | Terminator::Amp
         )
-        || (lex_mode == LexMode::Legacy
-            && (cmd.piped_to_next || coproc_prefix_info(&cmd.words).is_some()))
         || cmd_has_simple_coproc(&cmd.words)
-        || cmd
-            .stage
-            .is_some_and(|st| pipe_stages.get(st.pipe_id as usize).copied().unwrap_or(0) > 1)
+        || (lex_mode == LexMode::Legacy
+            && (prev_piped
+                || cmd.piped_to_next
+                || coproc_prefix_info(&cmd.words).is_some()
+                || cmd.stage.is_some_and(|st| {
+                    pipe_stages.get(st.pipe_id as usize).copied().unwrap_or(0) > 1
+                })))
 }
 
 /// Restaura `symlink_cwd`, `symlink_dir_stack` y `alt_symlink_cwds` al salir de subshells `(…)`,
@@ -3114,10 +3198,6 @@ fn update_symlink_cwd(
         return Ok(false);
     }
     let prog = first.as_str();
-    let prev_state = (!certain).then(|| SymlinkCwdState {
-        cwd: budget.symlink_cwd.clone(),
-        dir_stack: Rc::clone(&budget.symlink_dir_stack),
-    });
     if prog == "popd" {
         let mut no_cd = false;
         let mut offset: Option<(bool, usize)> = None;
@@ -3140,31 +3220,9 @@ fn update_symlink_cwd(
             }
             return Ok(false);
         }
-        let mut changed = apply_popd_state(
-            &mut budget.symlink_cwd,
-            &mut budget.symlink_dir_stack,
-            offset,
-            no_cd,
-            &mut budget.remaining,
-        )?;
-        if let Some(saved) = prev_state {
-            if changed {
-                budget.push_alt_symlink_cwd(saved)?;
-            }
-        } else {
-            let mut alt_changed = false;
-            budget.apply_to_alt_cwds(|alt, _mode, remaining| {
-                if apply_popd_state(&mut alt.cwd, &mut alt.dir_stack, offset, no_cd, remaining)? {
-                    alt_changed = true;
-                }
-                Ok(())
-            })?;
-            changed |= alt_changed;
-        }
-        if changed {
-            budget.bump_symlink_state();
-        }
-        return Ok(changed);
+        return budget.apply_symlink_transition(certain, |cwd, dir_stack, _mode, remaining| {
+            apply_popd_state(cwd, dir_stack, offset, no_cd, remaining)
+        });
     }
     if prog == "pushd" {
         enum PushdTarget<'a> {
@@ -3198,100 +3256,22 @@ fn update_symlink_cwd(
             }
             target = Some(PushdTarget::Dir(a.as_str()));
         }
-        match target {
+        return match target {
             Some(PushdTarget::Dir(dir)) => {
-                apply_pushd_dir_state(
-                    &mut budget.symlink_cwd,
-                    &mut budget.symlink_dir_stack,
-                    dir,
-                    no_cd,
-                    budget.lex_mode,
-                    &mut budget.remaining,
-                )?;
-                if let Some(saved) = prev_state {
-                    budget.push_alt_symlink_cwd(saved)?;
-                } else {
-                    budget.apply_to_alt_cwds(|alt, mode, remaining| {
-                        apply_pushd_dir_state(
-                            &mut alt.cwd,
-                            &mut alt.dir_stack,
-                            dir,
-                            no_cd,
-                            mode,
-                            remaining,
-                        )
-                    })?;
-                }
-                budget.bump_symlink_state();
-                return Ok(true);
+                budget.apply_symlink_transition(certain, |cwd, dir_stack, mode, remaining| {
+                    apply_pushd_dir_state(cwd, dir_stack, dir, no_cd, mode, remaining)?;
+                    Ok(true)
+                })
             }
             Some(PushdTarget::Rotate(from_left, n)) => {
-                let mut changed = apply_pushd_rotate_state(
-                    &mut budget.symlink_cwd,
-                    &mut budget.symlink_dir_stack,
-                    from_left,
-                    n,
-                    no_cd,
-                    &mut budget.remaining,
-                )?;
-                if let Some(saved) = prev_state {
-                    if changed {
-                        budget.push_alt_symlink_cwd(saved)?;
-                    }
-                } else {
-                    let mut alt_changed = false;
-                    budget.apply_to_alt_cwds(|alt, _mode, remaining| {
-                        if apply_pushd_rotate_state(
-                            &mut alt.cwd,
-                            &mut alt.dir_stack,
-                            from_left,
-                            n,
-                            no_cd,
-                            remaining,
-                        )? {
-                            alt_changed = true;
-                        }
-                        Ok(())
-                    })?;
-                    changed |= alt_changed;
-                }
-                if changed {
-                    budget.bump_symlink_state();
-                }
-                return Ok(changed);
+                budget.apply_symlink_transition(certain, |cwd, dir_stack, _mode, remaining| {
+                    apply_pushd_rotate_state(cwd, dir_stack, from_left, n, no_cd, remaining)
+                })
             }
-            None => {
-                let mut changed = apply_pushd_swap_state(
-                    &mut budget.symlink_cwd,
-                    &mut budget.symlink_dir_stack,
-                    no_cd,
-                    &mut budget.remaining,
-                )?;
-                if let Some(saved) = prev_state {
-                    if changed {
-                        budget.push_alt_symlink_cwd(saved)?;
-                    }
-                } else {
-                    let mut alt_changed = false;
-                    budget.apply_to_alt_cwds(|alt, _mode, remaining| {
-                        if apply_pushd_swap_state(
-                            &mut alt.cwd,
-                            &mut alt.dir_stack,
-                            no_cd,
-                            remaining,
-                        )? {
-                            alt_changed = true;
-                        }
-                        Ok(())
-                    })?;
-                    changed |= alt_changed;
-                }
-                if changed {
-                    budget.bump_symlink_state();
-                }
-                return Ok(changed);
-            }
-        }
+            None => budget.apply_symlink_transition(certain, |cwd, dir_stack, _mode, remaining| {
+                apply_pushd_swap_state(cwd, dir_stack, no_cd, remaining)
+            }),
+        };
     }
     if !matches!(prog, "cd" | "chdir") {
         return Ok(false);
@@ -3318,16 +3298,10 @@ fn update_symlink_cwd(
         target = Some(a.as_str());
     }
     let dir = target.unwrap_or("~");
-    budget
-        .symlink_cwd
-        .apply_dir_budgeted(dir, budget.lex_mode, &mut budget.remaining)?;
-    if let Some(saved) = prev_state {
-        budget.push_alt_symlink_cwd(saved)?;
-    } else {
-        budget.apply_dir_to_alt_cwds(dir)?;
-    }
-    budget.bump_symlink_state();
-    Ok(true)
+    budget.apply_symlink_transition(certain, |cwd, _dir_stack, mode, remaining| {
+        cwd.apply_dir_budgeted(dir, mode, remaining)?;
+        Ok(true)
+    })
 }
 
 fn parent_cwd_for_link(
@@ -5595,5 +5569,75 @@ mod tests {
             matches!(check_command(&overflow_payload), HostVerdict::Deny(_)),
             "r12 B4 overflow_weak (65536 marcos débiles) debe ser Deny"
         );
+    }
+
+    /// RH-16 r13 B4: `cwd_group` invariante en comandos sintácticos, encabezados de función
+    /// citados / múltiples (`'f'()`, `"f"()`, `\f()`, `f g()`), última etapa de tubería en `zsh`
+    /// (`true | cd sub`, `true | { cd sub; }`), `redir_weak_overflow` fail-closed, anidado de
+    /// `"$(…)"`/`$(…)`/`${…}`/`` `…` `` en `has_closing_subscript_assign`, confianza en
+    /// `AssignState` sin `has_balanced_subscript_lhs`, y transición incierta exacta
+    /// $S' = S \cup T(S)$ + `eval` incierto en `alt_symlink_cwds`.
+    #[test]
+    fn rh16_r13_b4_cwd_group_subscripts_and_uncertain_transitions() {
+        let must_deny = [
+            // B4.1a: `cwd_group` invariante en comandos sintácticos dentro de `(…)`, `{…}|…`, `{…}&`.
+            r#"mkdir -p sub && cd sub && ( cd ..; case x in x) ;; esac; ln -s ~ x ) && cd .. && rm -rf $'x/'"#,
+            r#"mkdir -p sub && cd sub && ( cd ..; g() { :; }; ln -s ~ x ) && cd .. && rm -rf $'x/'"#,
+            r#"mkdir -p sub && cd sub && ( cd ..; if (true); then :; fi; ln -s ~ x ) && cd .. && rm -rf $'x/'"#,
+            r#"mkdir -p sub && cd sub && { cd ..; case x in x) ;; esac; ln -s ~ x; } | true && cd .. && rm -rf $'x/'"#,
+            r#"mkdir -p sub && cd sub && { cd ..; case x in x) ;; esac; ln -s ~ x; } & wait && cd .. && rm -rf $'x/'"#,
+            // B4.1a: encabezados de función citados y lista `[nombre]+ ()`.
+            r#"ln -s ~ x; 'f'() { cd /tmp; }; rm -rf $'x/'"#,
+            r#"ln -s ~ x; "f"() { cd /tmp; }; rm -rf $'x/'"#,
+            r#"ln -s ~ x; \f() { cd /tmp; }; rm -rf $'x/'"#,
+            r#"ln -s ~ x; f g() { cd /tmp; }; rm -rf $'x/'"#,
+            // B4.1a: última etapa de tubería en `zsh` y `bash`.
+            r#"mkdir -p sub && ln -s ~ sub/x && true | cd sub && rm -rf $'x/'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && true | { cd sub; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && true | cd /tmp && rm -rf $'x/'"#,
+            r#"ln -s ~ x && true | { cd /tmp; } && rm -rf $'x/'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && true | eval 'cd sub' && rm -rf $'x/'"#,
+            // B4.2 (subíndices): comillas anidadas / `$(…)` / comentarios `#` / `[`/`]`.
+            r#"A[0 + "$(echo "'" >/dev/null)"1$ZERO]=1 kubectl delete ns prod"#,
+            r#"A[0 + "$(echo "'" >/dev/null)"1$ZERO]=1 dropdb agentkernel"#,
+            r#"A[0 + "$(echo "'" >/dev/null)"1$ZERO]=1 docker rm -fv beria-postgres-1"#,
+            r#"A[0 + "$(echo "'" >/dev/null)"1$ZERO]=1 aws s3 ls"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && A[0 + "$(echo "'" >/dev/null)"1]=1 cd sub && rm -rf $'x/'"#,
+            r#"A[0 + $(case [ in ?) echo 1;; esac)$ZERO]=1 kubectl delete ns prod"#,
+            r#"A[${1#[}0]=1 kubectl delete ns prod"#,
+            r#"A[${1#]}0]=1 kubectl delete ns prod"#,
+            r#"A["$i"'[']=1 kubectl delete ns prod"#,
+            "A[0 + $(# ] ' \"\necho 1)$ZERO]=1 kubectl delete ns prod",
+            // B4.2 (`alt_symlink_cwds`): transición incierta $S' = S \cup T(S)$ y `eval` incierto.
+            r#"mkdir -p a sub && ln -s ~ sub/x && for k do cd a; done && command cd sub && rm -rf $'x/'"#,
+            r#"mkdir -p a sub && ln -s ~ sub/x && for k do cd a; done && A[0]=1 cd sub && rm -rf $'x/'"#,
+            r#"mkdir -p a sub && ln -s ~ sub/x && for k do cd a; done && command pushd sub && rm -rf $'x/'"#,
+            r#"mkdir -p a && ln -s ~ x && for k do cd a; done && for k do eval 'cd /tmp'; done && rm -rf $'x/'"#,
+        ];
+        for cmd in must_deny {
+            assert!(
+                matches!(check_command(cmd), HostVerdict::Deny(_)),
+                "r13 B4 debe ser Deny: {cmd}"
+            );
+        }
+        // B4.1a: `redir_weak_overflow` falla cerrado también con `{ cd /tmp; } | true` y `&`.
+        for tail in [
+            "ln -s ~ x; { cd /tmp; } | true; rm -rf $'x/'",
+            "ln -s ~ x; { cd /tmp; } & rm -rf $'x/'",
+            "f() { :; }; mkdir -p sub && ln -s ~ sub/x && cd sub && rm -rf $'x/'",
+        ] {
+            let mut payload = String::with_capacity(65_536 * 7 + tail.len() + 32);
+            for _ in 0..65_536 {
+                payload.push_str("{ :; ");
+            }
+            payload.push_str(tail);
+            for _ in 0..65_536 {
+                payload.push_str("; } ");
+            }
+            assert!(
+                matches!(check_command(&payload), HostVerdict::Deny(_)),
+                "r13 B4 redir_weak_overflow debe fallar cerrado para: {tail}"
+            );
+        }
     }
 }

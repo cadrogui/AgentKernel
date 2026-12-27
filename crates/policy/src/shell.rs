@@ -127,6 +127,9 @@ pub(crate) struct Parsed {
     /// `coproc <compuesto>`, tuberías sobre compuestos o listas `&`), rastreado desde
     /// `redir_frames` (`LexMode::New`; vacío en `Legacy`) (RH-16 r12 B4.1a).
     pub(crate) cwd_groups: Vec<CwdGroupInfo>,
+    /// Verdadero si `redir_frames` superó `MAX_ACTIVE_WEAK_FRAMES` en `LexMode::New`; `host_guard`
+    /// falla cerrado (`Deny`) sin alterar el clasificador (RH-16 r13 B4.1a).
+    pub(crate) redir_weak_overflow: bool,
     /// Cantidad de etapas (`>= 1`) de cada tubería identificada en el análisis (`LexMode::New`;
     /// vacío en `Legacy`).
     pub(crate) pipe_stages: Vec<u32>,
@@ -2041,6 +2044,7 @@ fn parse_new(src: &str) -> Parsed {
         ambiguous,
         groups: arena.groups,
         cwd_groups: arena.cwd_groups,
+        redir_weak_overflow: arena.redir_weak_overflow,
         pipe_stages: arena.pipe_stages,
         deferred_scopes: arena.deferred_scopes,
     }
@@ -2062,6 +2066,7 @@ fn parse_legacy(src: &str) -> Parsed {
         ambiguous: false,
         groups: Vec::new(),
         cwd_groups: Vec::new(),
+        redir_weak_overflow: false,
         pipe_stages: Vec::new(),
         deferred_scopes: Vec::new(),
     }
@@ -2434,49 +2439,24 @@ enum AssignState {
     Invalid,
 }
 
-pub(crate) fn has_balanced_subscript_lhs(lhs: &str) -> bool {
-    let Some((_ident, rest)) = lhs.split_once('[') else {
-        return false;
-    };
-    let Some(inner) = rest.strip_suffix(']') else {
-        return false;
-    };
-    let mut depth = 1u32;
-    for b in inner.bytes() {
-        if b == b'[' {
-            depth = depth.saturating_add(1);
-        } else if b == b']' {
-            depth -= 1;
-            if depth == 0 {
-                return false;
-            }
-        }
-    }
-    depth == 1
-}
-
 impl AssignState {
     fn reset(&mut self) {
         *self = Self::Start;
     }
 
-    fn classify(self, word: &str) -> AssignKind {
-        let Self::Done {
-            lhs_len,
-            has_subscript,
-        } = self
-        else {
-            return AssignKind::None;
-        };
-        if !has_subscript {
-            return AssignKind::Plain;
-        }
-        let lhs = word.get(..lhs_len).unwrap_or("");
-        let lhs = lhs.strip_suffix('+').unwrap_or(lhs);
-        if has_balanced_subscript_lhs(lhs) {
-            AssignKind::Subscript
-        } else {
-            AssignKind::None
+    /// Confía en el balance de `[`/`]` no citados ya validado por `AssignState` sin reescanear
+    /// el texto desencapsulado (RH-16 r13 B4.2).
+    fn classify(self) -> AssignKind {
+        match self {
+            Self::Done {
+                has_subscript: false,
+                ..
+            } => AssignKind::Plain,
+            Self::Done {
+                has_subscript: true,
+                ..
+            } => AssignKind::Subscript,
+            _ => AssignKind::None,
         }
     }
 
@@ -2590,9 +2570,9 @@ struct RedirFrame {
     start_cmd_idx: usize,
     weak_counts: [u32; 3],
     overflow_weak: [u32; 3],
-    overflow_isolated_weak: [u32; 3],
     cwd_group: Option<u32>,
     in_pipe_rhs: bool,
+    in_enclosing_pipe_rhs: bool,
     stage_has_item: bool,
     in_and_or_cont: bool,
     and_or_start_cmd: usize,
@@ -2611,7 +2591,6 @@ struct ScopeCmdMeta {
     redir_flow_stack: Vec<usize>,
     redir_root_weak_counts: [u32; 3],
     redir_root_overflow_weak: [u32; 3],
-    redir_root_overflow_isolated_weak: [u32; 3],
     redir_in_array_lit: usize,
     redir_pending_func_def: bool,
     redir_pending_func_rparen: bool,
@@ -2675,18 +2654,12 @@ impl ScopeCmdMeta {
         self.redir_frames.last().and_then(|f| f.cwd_group)
     }
 
-    fn current_in_pipe_rhs(&self) -> bool {
+    fn is_in_pipe_rhs(&self) -> bool {
         self.redir_frames
             .last()
-            .map_or(self.redir_root_in_pipe_rhs, |f| f.in_pipe_rhs)
-    }
-
-    fn has_overflow_isolated(&self) -> bool {
-        let counts = match self.redir_flow_stack.last() {
-            Some(&flow_idx) => self.redir_frames[flow_idx].overflow_isolated_weak,
-            None => self.redir_root_overflow_isolated_weak,
-        };
-        counts.iter().any(|&c| c > 0)
+            .map_or(self.redir_root_in_pipe_rhs, |f| {
+                f.in_pipe_rhs || f.in_enclosing_pipe_rhs
+            })
     }
 
     fn mark_redir_stage_item(&mut self) {
@@ -2705,11 +2678,11 @@ impl ScopeCmdMeta {
         arena: &mut PipeArena,
     ) {
         let parent_cwd = self.current_cwd_group();
+        let in_enclosing_pipe_rhs = self.is_in_pipe_rhs();
         let cwd_group = if kind == RedirFrameKind::ArrayLit {
             parent_cwd
         } else {
-            let isolated = isolated_cwd || self.current_in_pipe_rhs();
-            Some(arena.push_cwd_group(parent_cwd, isolated))
+            Some(arena.push_cwd_group(parent_cwd, isolated_cwd))
         };
         let idx = self.redir_frames.len();
         self.redir_frames.push(RedirFrame {
@@ -2717,9 +2690,9 @@ impl ScopeCmdMeta {
             start_cmd_idx,
             weak_counts: [0; 3],
             overflow_weak: [0; 3],
-            overflow_isolated_weak: [0; 3],
             cwd_group,
             in_pipe_rhs: false,
+            in_enclosing_pipe_rhs,
             stage_has_item: false,
             in_and_or_cont: false,
             and_or_start_cmd: start_cmd_idx,
@@ -2741,40 +2714,33 @@ impl ScopeCmdMeta {
         let Some(slot) = redir_weak_slot(kind) else {
             return;
         };
-        let isolated = isolated_cwd || self.current_in_pipe_rhs();
         if self
             .redir_frames
             .len()
             .saturating_sub(self.redir_flow_stack.len())
             >= MAX_ACTIVE_WEAK_FRAMES
         {
+            arena.redir_weak_overflow = true;
             if let Some(&flow_idx) = self.redir_flow_stack.last() {
                 self.redir_frames[flow_idx].overflow_weak[slot] =
                     self.redir_frames[flow_idx].overflow_weak[slot].saturating_add(1);
-                if isolated {
-                    self.redir_frames[flow_idx].overflow_isolated_weak[slot] =
-                        self.redir_frames[flow_idx].overflow_isolated_weak[slot].saturating_add(1);
-                }
             } else {
                 self.redir_root_overflow_weak[slot] =
                     self.redir_root_overflow_weak[slot].saturating_add(1);
-                if isolated {
-                    self.redir_root_overflow_isolated_weak[slot] =
-                        self.redir_root_overflow_isolated_weak[slot].saturating_add(1);
-                }
             }
             return;
         }
         let parent_cwd = self.current_cwd_group();
-        let cwd_group = Some(arena.push_cwd_group(parent_cwd, isolated));
+        let in_enclosing_pipe_rhs = self.is_in_pipe_rhs();
+        let cwd_group = Some(arena.push_cwd_group(parent_cwd, isolated_cwd));
         self.redir_frames.push(RedirFrame {
             kind,
             start_cmd_idx,
             weak_counts: [0; 3],
             overflow_weak: [0; 3],
-            overflow_isolated_weak: [0; 3],
             cwd_group,
             in_pipe_rhs: false,
+            in_enclosing_pipe_rhs,
             stage_has_item: false,
             in_and_or_cont: false,
             and_or_start_cmd: start_cmd_idx,
@@ -2797,19 +2763,10 @@ impl ScopeCmdMeta {
         if let Some(&flow_idx) = self.redir_flow_stack.last() {
             if self.redir_frames[flow_idx].overflow_weak[slot] > 0 {
                 self.redir_frames[flow_idx].overflow_weak[slot] -= 1;
-                if self.redir_frames[flow_idx].overflow_weak[slot]
-                    < self.redir_frames[flow_idx].overflow_isolated_weak[slot]
-                {
-                    self.redir_frames[flow_idx].overflow_isolated_weak[slot] =
-                        self.redir_frames[flow_idx].overflow_weak[slot];
-                }
                 return None;
             }
         } else if self.redir_root_overflow_weak[slot] > 0 {
             self.redir_root_overflow_weak[slot] -= 1;
-            if self.redir_root_overflow_weak[slot] < self.redir_root_overflow_isolated_weak[slot] {
-                self.redir_root_overflow_isolated_weak[slot] = self.redir_root_overflow_weak[slot];
-            }
             return None;
         }
         let (base_len, has_target) = match self.redir_flow_stack.last().copied() {
@@ -2861,7 +2818,6 @@ impl ScopeCmdMeta {
         let f = &mut self.redir_frames[flow_idx];
         f.weak_counts = [0; 3];
         f.overflow_weak = [0; 3];
-        f.overflow_isolated_weak = [0; 3];
         f.in_pipe_rhs = false;
         f.stage_has_item = false;
         f.in_and_or_cont = false;
@@ -2898,6 +2854,7 @@ struct PipeArena {
     closed_gids: Vec<u32>,
     cwd_groups: Vec<CwdGroupInfo>,
     closed_cwd_gids: Vec<u32>,
+    redir_weak_overflow: bool,
     pipe_stages: Vec<u32>,
     deferred_scopes: Vec<DeferredScopeInfo>,
 }
@@ -3352,9 +3309,24 @@ impl<'a> Lexer<'a> {
     }
 
     /// Escanea hacia adelante desde `self.pos` (estando en `AssignState::Subscript(depth)`) para
-    /// comprobar si existe un cierre balanceado `]` seguido inmediatamente de `=` o `+=`. Acotado
-    /// linealmente mediante `self.charge` y `subscript_scan_failed_from` (RH-16 r11 B4.2).
+    /// comprobar si existe un cierre balanceado `]` seguido inmediatamente de `=` o `+=`, anidando
+    /// `"…"`, `'…'`, `$'…'`, `$(…)` (incl. comentarios `#` y comillas propias), `${…}` y `` `…` ``
+    /// con pila explícita acotada y cobrada en `budget` (RH-16 r11/r13 B4.2).
     fn has_closing_subscript_assign(&mut self, initial_depth: u32) -> bool {
+        const MAX_SUBSCRIPT_SCAN_DEPTH: usize = MAX_DEPTH * 4;
+        #[derive(Clone, Copy)]
+        enum SubScanCtx {
+            SingleQuote,
+            AnsiQuote,
+            DoubleQuote,
+            CmdSub {
+                paren_depth: u32,
+                at_word_start: bool,
+            },
+            ParamExp,
+            Backtick,
+        }
+
         let scan_start = self.pos;
         if scan_start >= self.subscript_scan_failed_from {
             return false;
@@ -3362,101 +3334,308 @@ impl<'a> Lexer<'a> {
         let mut p = scan_start;
         let mut d = initial_depth;
         let mut saw_any_close_assign = false;
+        let mut stack: Vec<SubScanCtx> = Vec::new();
         while p < self.bytes.len() {
             if !self.charge(1) {
                 return false;
             }
-            match self.bytes[p] {
-                b'\\' => {
+            let b = self.bytes[p];
+            match stack.last_mut() {
+                Some(SubScanCtx::SingleQuote) => {
                     p += 1;
-                    if p < self.bytes.len() {
-                        p += 1;
+                    if b == b'\'' {
+                        stack.pop();
                     }
                 }
-                b'$' => {
-                    let next = self.skip_continuations_at(p + 1);
-                    if self.bytes.get(next) == Some(&b'\'') {
-                        p = next + 1;
+                Some(SubScanCtx::AnsiQuote) => match b {
+                    b'\\' => {
+                        p += 1;
+                        if p < self.bytes.len() {
+                            p += 1;
+                        }
+                    }
+                    b'\'' => {
+                        p += 1;
+                        stack.pop();
+                    }
+                    _ => p += 1,
+                },
+                Some(SubScanCtx::Backtick) => match b {
+                    b'\\' => {
+                        p += 1;
+                        if p < self.bytes.len() {
+                            p += 1;
+                        }
+                    }
+                    b'`' => {
+                        p += 1;
+                        stack.pop();
+                    }
+                    _ => p += 1,
+                },
+                Some(SubScanCtx::DoubleQuote) => match b {
+                    b'\\' => {
+                        p += 1;
+                        if p < self.bytes.len() {
+                            p += 1;
+                        }
+                    }
+                    b'"' => {
+                        p += 1;
+                        stack.pop();
+                    }
+                    b'$' => {
+                        let next = self.skip_continuations_at(p + 1);
+                        let push_ctx = match self.bytes.get(next) {
+                            Some(&b'(') => Some(SubScanCtx::CmdSub {
+                                paren_depth: 1,
+                                at_word_start: true,
+                            }),
+                            Some(&b'{') => Some(SubScanCtx::ParamExp),
+                            _ => None,
+                        };
+                        if let Some(ctx) = push_ctx {
+                            if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
+                                *self.truncated = true;
+                                return false;
+                            }
+                            stack.push(ctx);
+                            p = next + 1;
+                        } else {
+                            p += 1;
+                        }
+                    }
+                    b'`' => {
+                        if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
+                            *self.truncated = true;
+                            return false;
+                        }
+                        stack.push(SubScanCtx::Backtick);
+                        p += 1;
+                    }
+                    _ => p += 1,
+                },
+                Some(SubScanCtx::ParamExp) => match b {
+                    b'\\' => {
+                        p += 1;
+                        if p < self.bytes.len() {
+                            p += 1;
+                        }
+                    }
+                    b'}' => {
+                        p += 1;
+                        stack.pop();
+                    }
+                    b'\'' => {
+                        if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
+                            *self.truncated = true;
+                            return false;
+                        }
+                        stack.push(SubScanCtx::SingleQuote);
+                        p += 1;
+                    }
+                    b'"' => {
+                        if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
+                            *self.truncated = true;
+                            return false;
+                        }
+                        stack.push(SubScanCtx::DoubleQuote);
+                        p += 1;
+                    }
+                    b'$' => {
+                        let next = self.skip_continuations_at(p + 1);
+                        let push_ctx = match self.bytes.get(next) {
+                            Some(&b'\'') => Some(SubScanCtx::AnsiQuote),
+                            Some(&b'(') => Some(SubScanCtx::CmdSub {
+                                paren_depth: 1,
+                                at_word_start: true,
+                            }),
+                            Some(&b'{') => Some(SubScanCtx::ParamExp),
+                            _ => None,
+                        };
+                        if let Some(ctx) = push_ctx {
+                            if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
+                                *self.truncated = true;
+                                return false;
+                            }
+                            stack.push(ctx);
+                            p = next + 1;
+                        } else {
+                            p += 1;
+                        }
+                    }
+                    b'`' => {
+                        if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
+                            *self.truncated = true;
+                            return false;
+                        }
+                        stack.push(SubScanCtx::Backtick);
+                        p += 1;
+                    }
+                    _ => p += 1,
+                },
+                Some(SubScanCtx::CmdSub {
+                    paren_depth,
+                    at_word_start,
+                }) => match b {
+                    b'#' if *at_word_start => {
+                        p += 1;
                         while p < self.bytes.len() {
                             if !self.charge(1) {
                                 return false;
                             }
-                            match self.bytes[p] {
-                                b'\\' => {
-                                    p += 1;
-                                    if p < self.bytes.len() {
-                                        p += 1;
-                                    }
-                                }
-                                b'\'' => {
-                                    p += 1;
-                                    break;
-                                }
-                                _ => p += 1,
-                            }
-                        }
-                    } else {
-                        p += 1;
-                    }
-                }
-                b'\'' => {
-                    p += 1;
-                    while p < self.bytes.len() {
-                        if !self.charge(1) {
-                            return false;
-                        }
-                        if self.bytes[p] == b'\'' {
-                            p += 1;
-                            break;
-                        }
-                        p += 1;
-                    }
-                }
-                b'"' => {
-                    p += 1;
-                    while p < self.bytes.len() {
-                        if !self.charge(1) {
-                            return false;
-                        }
-                        match self.bytes[p] {
-                            b'\\' => {
-                                p += 1;
-                                if p < self.bytes.len() {
-                                    p += 1;
-                                }
-                            }
-                            b'"' => {
+                            if self.bytes[p] == b'\n' {
                                 p += 1;
                                 break;
                             }
-                            _ => p += 1,
+                            p += 1;
+                        }
+                        *at_word_start = true;
+                    }
+                    b'\\' => {
+                        p += 1;
+                        if p < self.bytes.len() {
+                            if self.bytes[p] != b'\n' {
+                                *at_word_start = false;
+                            }
+                            p += 1;
                         }
                     }
-                }
-                b'[' => {
-                    d = d.saturating_add(1);
-                    p += 1;
-                }
-                b']' => {
-                    d -= 1;
-                    p += 1;
-                    let after = self.skip_continuations_at(p);
-                    let followed_by_assign = match self.bytes.get(after) {
-                        Some(b'=') => true,
-                        Some(b'+') => {
-                            let after_plus = self.skip_continuations_at(after + 1);
-                            self.bytes.get(after_plus) == Some(&b'=')
+                    b'(' => {
+                        *paren_depth = paren_depth.saturating_add(1);
+                        *at_word_start = true;
+                        p += 1;
+                    }
+                    b')' => {
+                        p += 1;
+                        if *paren_depth == 1 {
+                            stack.pop();
+                        } else {
+                            *paren_depth -= 1;
+                            *at_word_start = true;
                         }
-                        _ => false,
-                    };
-                    if followed_by_assign {
-                        saw_any_close_assign = true;
                     }
-                    if d == 0 {
-                        return followed_by_assign;
+                    b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'<' | b'>' => {
+                        *at_word_start = true;
+                        p += 1;
                     }
-                }
-                _ => p += 1,
+                    b'\'' => {
+                        *at_word_start = false;
+                        if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
+                            *self.truncated = true;
+                            return false;
+                        }
+                        stack.push(SubScanCtx::SingleQuote);
+                        p += 1;
+                    }
+                    b'"' => {
+                        *at_word_start = false;
+                        if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
+                            *self.truncated = true;
+                            return false;
+                        }
+                        stack.push(SubScanCtx::DoubleQuote);
+                        p += 1;
+                    }
+                    b'$' => {
+                        *at_word_start = false;
+                        let next = self.skip_continuations_at(p + 1);
+                        let push_ctx = match self.bytes.get(next) {
+                            Some(&b'\'') => Some(SubScanCtx::AnsiQuote),
+                            Some(&b'(') => Some(SubScanCtx::CmdSub {
+                                paren_depth: 1,
+                                at_word_start: true,
+                            }),
+                            Some(&b'{') => Some(SubScanCtx::ParamExp),
+                            _ => None,
+                        };
+                        if let Some(ctx) = push_ctx {
+                            if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
+                                *self.truncated = true;
+                                return false;
+                            }
+                            stack.push(ctx);
+                            p = next + 1;
+                        } else {
+                            p += 1;
+                        }
+                    }
+                    b'`' => {
+                        *at_word_start = false;
+                        if stack.len() >= MAX_SUBSCRIPT_SCAN_DEPTH {
+                            *self.truncated = true;
+                            return false;
+                        }
+                        stack.push(SubScanCtx::Backtick);
+                        p += 1;
+                    }
+                    _ => {
+                        *at_word_start = false;
+                        p += 1;
+                    }
+                },
+                None => match b {
+                    b'\\' => {
+                        p += 1;
+                        if p < self.bytes.len() {
+                            p += 1;
+                        }
+                    }
+                    b'\'' => {
+                        stack.push(SubScanCtx::SingleQuote);
+                        p += 1;
+                    }
+                    b'"' => {
+                        stack.push(SubScanCtx::DoubleQuote);
+                        p += 1;
+                    }
+                    b'$' => {
+                        let next = self.skip_continuations_at(p + 1);
+                        let push_ctx = match self.bytes.get(next) {
+                            Some(&b'\'') => Some(SubScanCtx::AnsiQuote),
+                            Some(&b'(') => Some(SubScanCtx::CmdSub {
+                                paren_depth: 1,
+                                at_word_start: true,
+                            }),
+                            Some(&b'{') => Some(SubScanCtx::ParamExp),
+                            _ => None,
+                        };
+                        if let Some(ctx) = push_ctx {
+                            stack.push(ctx);
+                            p = next + 1;
+                        } else {
+                            p += 1;
+                        }
+                    }
+                    b'`' => {
+                        stack.push(SubScanCtx::Backtick);
+                        p += 1;
+                    }
+                    b'[' => {
+                        d = d.saturating_add(1);
+                        p += 1;
+                    }
+                    b']' => {
+                        d -= 1;
+                        p += 1;
+                        let after = self.skip_continuations_at(p);
+                        let followed_by_assign = match self.bytes.get(after) {
+                            Some(b'=') => true,
+                            Some(b'+') => {
+                                let after_plus = self.skip_continuations_at(after + 1);
+                                self.bytes.get(after_plus) == Some(&b'=')
+                            }
+                            _ => false,
+                        };
+                        if followed_by_assign {
+                            saw_any_close_assign = true;
+                        }
+                        if d == 0 {
+                            return followed_by_assign;
+                        }
+                    }
+                    _ => p += 1,
+                },
             }
         }
         if !saw_any_close_assign {
@@ -3529,7 +3708,7 @@ impl<'a> Lexer<'a> {
             if *in_word {
                 let w = std::mem::take(word);
                 let quoted = *word_quoted;
-                let assign_kind = compound_redir_start.word_assign_state.classify(&w);
+                let assign_kind = compound_redir_start.word_assign_state.classify();
                 *in_word = false;
                 *word_quoted = false;
                 compound_redir_start.word_assign_state.reset();
@@ -4090,7 +4269,7 @@ impl<'a> Lexer<'a> {
                     )
                 };
                 let idx = scope_cmds.len();
-                let parent_builtin = if force_syntax_only || redir_in_case_non_body {
+                let mut parent_builtin = if force_syntax_only || redir_in_case_non_body {
                     None
                 } else {
                     parent_shell_builtin(
@@ -4100,13 +4279,15 @@ impl<'a> Lexer<'a> {
                         compound_redir_start.first_redir_word_idx,
                     )
                 };
-                let cwd_group = if force_syntax_only || redir_in_case_non_body {
-                    None
-                } else {
+                if let Some(ref mut pb) = parent_builtin
+                    && compound_redir_start.is_in_pipe_rhs()
+                {
+                    pb.certain = false;
+                }
+                if !(force_syntax_only || redir_in_case_non_body) {
                     compound_redir_start.mark_redir_stage_item();
-                    compound_redir_start.current_cwd_group()
-                };
-                let overflow_isolated = compound_redir_start.has_overflow_isolated();
+                }
+                let cwd_group = compound_redir_start.current_cwd_group();
                 words_quoted.clear();
                 compound_redir_start.words_assign_kind.clear();
                 compound_redir_start.first_redir_word_idx = None;
@@ -4128,7 +4309,7 @@ impl<'a> Lexer<'a> {
                     terminator: term,
                     piped_to_next: is_pipe,
                     piped_base: is_pipe,
-                    in_background: overflow_isolated,
+                    in_background: false,
                     group,
                     cwd_group,
                     stage,
@@ -4786,27 +4967,41 @@ impl<'a> Lexer<'a> {
                     let in_case_non_body = flow_frames
                         .last()
                         .is_some_and(|&idx| frames[idx].in_case_non_body());
-                    // Encabezado de función `<nombre>()` o `function <nombre>()`: no apila una
-                    // subshell vacía y marca el cuerpo siguiente como `GroupKind::Function`.
+                    // Encabezado de función `[nombre]+ ()` (incl. nombres citados `'f'()`,
+                    // `"f"()`, `\f()` y listas `f g()` de `zsh`) o `function [nombre]+ ()`:
+                    // no apila una subshell vacía y marca el cuerpo siguiente como función
+                    // (RH-16 r13 B4.1a).
                     let func_parens_shape = !is_extglob
                         && redirects.is_empty()
                         && self.peek_empty_parens()
                         && !words.is_empty()
-                        && ((has_function_header_tail(&words, &words_quoted)
-                            && group_cmd_pos.is_at_cmd_pos_for_group(
-                                &words,
-                                &words_quoted,
-                                &redirects,
-                                false,
-                            ))
-                            || (!words_quoted[words.len() - 1]
-                                && is_valid_func_name(&words[words.len() - 1])
+                        && {
+                            let mut name_start = words.len();
+                            while name_start > 0
+                                && is_valid_func_name_word(
+                                    &words[name_start - 1],
+                                    words_quoted[name_start - 1],
+                                )
+                            {
+                                name_start -= 1;
+                            }
+                            let prefix_end = if name_start < words.len()
+                                && name_start > 0
+                                && !words_quoted[name_start - 1]
+                                && words[name_start - 1] == "function"
+                            {
+                                name_start - 1
+                            } else {
+                                name_start
+                            };
+                            name_start < words.len()
                                 && is_at_cmd_pos_for_group(
-                                    &words[..words.len() - 1],
-                                    &words_quoted[..words.len() - 1],
+                                    &words[..prefix_end],
+                                    &words_quoted[..prefix_end],
                                     &redirects,
                                     false,
-                                )));
+                                )
+                        };
                     let redir_is_func_parens = func_parens_shape
                         && !compound_redir_start.in_non_compound_ctx()
                         && !compound_redir_start.in_redir_case_non_body();
@@ -6632,6 +6827,14 @@ pub(crate) fn is_shell_ident(word: &str) -> bool {
         && bytes[1..]
             .iter()
             .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_valid_func_name_word(word: &str, quoted: bool) -> bool {
+    if quoted {
+        !word.is_empty() && !word.contains('=')
+    } else {
+        is_valid_func_name(word)
+    }
 }
 
 fn is_valid_func_name(word: &str) -> bool {
