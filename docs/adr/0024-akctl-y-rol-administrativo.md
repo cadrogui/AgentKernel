@@ -23,3 +23,21 @@ QA de E9-S1 (L-077): `create_api_key` y `revoke_api_key` estaban concedidas a `a
 - `akctl status` deja de ver todos los tenants: ve el de su key. `just demo` arranca un server propio en un puerto libre y crea (y revoca al salir) una key de la demo.
 - La app ya no puede reabrir en nombre de nadie sin el secreto de su key: solo `reopen_issue_with_key`. El costo es que el secreto de la key pasa de la API a Postgres como parámetro de la consulta (en la misma conexión que ya autentica); `log_statement`/`log_min_duration_statement` con parámetros no deben activarse en producción.
 - Coordinación pendiente: otra rama (E5-S2/E5-S3) creó `agentkernel_operator` (NOLOGIN, `AK_OPERATOR_DATABASE_URL`) para presupuestos y breakers. El coordinador pidió usar ese rol para las keys en lugar de `agentkernel_admin`; el cambio de nombre no se pudo aplicar en esta rama (lo bloqueó el control de permisos) y queda para el merge: o unificar en un rol, o mantener dos roles humanos separados.
+
+## Nota de decisión: reparto de roles humanos en Postgres (H7, 2026-12-27)
+
+Decisión tomada el 2026-12-17 en `docs/status/revision-humana.md:377-382` (H7, documentada en RH-30): **`agentkernel_admin` y `agentkernel_operator` se mantienen separados.** Quien administra identidad, canales, hooks y catálogo de credenciales ("configuración humana") no puede modificar presupuestos, breakers ni pausas operativas ("operación humana"), y viceversa. Ninguno de los dos comparte contraseña con el otro ni con `agentkernel_app` (`scripts/db-app-user.sh:31-37`).
+
+Reparto vigente verificado en `migrations/` y `scripts/db-app-user.sh`:
+
+- **`agentkernel_admin` (configuración humana):** rol `LOGIN` directo con `NOINHERIT`, conectado vía `AK_ADMIN_DATABASE_URL` (`scripts/db-app-user.sh:4,32,54-58`).
+  - API keys: `create_api_key`, `revoke_api_key` (`migrations/20261007150000_admin_role_and_reopen_key.sql:15,21,26-28`).
+  - Lista blanca de canales: `SELECT, INSERT, DELETE` sobre `channel_allowlist` (`migrations/20261007180100_channel_allowlist_and_bind.sql:22`).
+  - Suscripciones de hooks salientes: `create_hook_subscription`, `disable_hook_subscription` (`migrations/20261007220000_outbound_hooks.sql:154-156`).
+  - Catálogo de credenciales: `SELECT` sobre `credential_catalog` y `EXECUTE` sobre `set_credential_spec`, `remove_credential_spec` (`migrations/20261016110000_credentials_issued.sql:186,268-271`).
+- **`agentkernel_operator` (operación humana):** rol grupo `NOLOGIN`, con el usuario `LOGIN` `agentkernel_op` como miembro (`GRANT agentkernel_operator TO agentkernel_op`), conectado vía `AK_OPERATOR_DATABASE_URL` (`scripts/db-app-user.sh:5,33,44,59-64`; ADR-0075 §9).
+  - Presupuestos: `set_budget`, `SELECT` sobre `budgets` (`migrations/20261007130000_budgets_and_breaker.sql:24,158-163`) y `budget_report` (`migrations/20261007132000_budget_report_operator.sql:54`).
+  - Circuit breaker: `reset_issue_breaker`, `reset_role_breaker` (`migrations/20261007131000_breaker_reset_operator_only.sql:18-19`).
+  - Objetivos y key results: `create_objective`, `add_key_result`, `close_objective` (`migrations/20261007170000_objectives_key_results.sql:365-371`).
+  - Pausas manuales: `pause_role`, `resume_role`, `pause_issue`, `resume_issue` (`migrations/20261019080100_manual_pause_functions.sql:177-180`).
+  - Parada de emergencia: `SELECT` sobre `platform_halts`, `platform_is_halted`, `halt_platform_with_key`, `resume_platform_with_key`, `halt_platform`, `resume_platform` (`migrations/20261220100000_platform_halts.sql:55,69,343-346`).

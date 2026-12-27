@@ -49,3 +49,12 @@ Con cualquier otro, incluido un `ak-run-*` de otro dueño, el worker no arranca,
 - `ak-sandbox:dev` hay que reconstruirla (`just sandbox-build`). Si no, el worker en docker no arranca, con un mensaje que lo dice.
 - `just sandbox-test-image` toma la base de `AK_SANDBOX_BASE_IMAGE` (por defecto `ak-sandbox:dev`), para que un agente que toca `infra/sandbox` no pise la imagen de otro.
 - En modo `host` no hay guarda. Sigue igual que con RTK (H5).
+
+## Nota de aclaración: la guarda de `Read` no es una barrera de seguridad (H15, 2026-12-27)
+
+De acuerdo con `docs/status/revision-humana.md:412-418` (H15, documentado en RH-30), `ak-sandbox-hook read-guard` es únicamente una **guarda de ahorro de tokens y presupuesto de contexto**, **no** una barrera de seguridad:
+
+- Solo intercepta la herramienta `Read`. Un agente con acceso a `Bash` puede leer los mismos archivos o más líneas con `cat`, `sed`, `head` o un script (como además se observó en la primera auditoría real, H48 en `docs/status/revision-humana.md:125`).
+- No impide ni pretende impedir el acceso a secretos, variables de entorno ni `/proc/<pid>/*`.
+
+La barrera real que protege el token de la suscripción dentro del sandbox está definida en **ADR-0078** (`docs/adr/0078-token-de-la-suscripcion-fuera-del-alcance-de-las-herramientas.md`): entrega del token por `socketpair` en el descriptor de archivo 3 (`CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR=3`, fuera del entorno de la CLI y sus herramientas) combinada con el binario `/usr/local/bin/claude` no legible por `agent` (`0711 root:root` y `--ulimit core=0` con `fs.suid_dumpable = 0`, que cierra `/proc/<pid>/{mem,environ,fd,maps}` a nivel del kernel).

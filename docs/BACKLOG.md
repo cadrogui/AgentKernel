@@ -71,7 +71,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Alcance: tipos `Issue`, `Job`, `Run`, `Approval`, `Procedure`, `CanonicalEvent`, `Usage`, `RiskClass`; transiciones según `docs/ARCHITECTURE.md §6`; serialización serde estable.
 - Criterios de aceptación:
   - Dado un `Issue` en `done`, cuando se intenta `lease()`, entonces devuelve `Err(InvalidTransition)` y el estado no cambia.
-  - Dado cualquier secuencia aleatoria de transiciones válidas (proptest), cuando se aplica, entonces el estado final es alcanzable según el diagrama y ninguna transición sale de un estado terminal (terminales por entidad en `docs/ARCHITECTURE.md §6`; reformulado por el riesgo R8).
+  - Dado cualquier secuencia aleatoria de transiciones válidas (proptest), cuando se aplica, entonces el estado final es alcanzable según el diagrama y ninguna transición sale de un estado terminal (terminales por entidad en `docs/ARCHITECTURE.md §6`; reformulado por el riesgo R8; **ratificado el 2026-12-17, H4** en `docs/status/revision-humana.md:355-360`).
   - Dado un `Approval` cuyo `artifact_hash` cambia, cuando se evalúa, entonces pasa a `superseded`.
 - Fuera de alcance: persistencia (va en `store`).
 
@@ -137,8 +137,8 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado un payload con firma inválida, cuando llega, entonces responde 401 y no se escribe ningún evento.
   - Dado cada fixture, cuando se normaliza, entonces produce el `CanonicalEvent` esperado (snapshot test) con `subject.repo` y `subject.pr` correctos.
   - Dado un `check_suite.completed` con conclusión `failure`, cuando se normaliza, entonces el payload incluye solo los checks fallidos y sus URLs, nunca el log completo.
-  - Dado un webhook causado por el propio actor de la plataforma (comentario, push o review hechos con la identidad del agente), cuando se normaliza, entonces el evento queda marcado como propio (`subject.self_actor = true`, escrito solo después de verificar la identidad del emisor) para que no se asocie al issue ni dispare `PendingEvents` (eco del agente, ADR-0003 y ADR-0020).
-  - Dado un webhook de un tercero, con firma válida y `"actor": "self"` (o `self_actor`) en el cuerpo, cuando se normaliza, entonces `subject.self_actor` queda ausente o en `false`: la marca sale solo de la identidad verificada del emisor (`sender.login` o app id configurados), nunca de un campo del payload (ADR-0023).
+  - Dado un webhook causado por el propio actor de la plataforma (comentario, push o review hechos con la identidad del agente), cuando se normaliza, entonces el evento queda marcado como propio (`subject.self_actor = true`, escrito solo después de verificar la identidad del emisor) para que no se asocie al issue ni dispare `PendingEvents` (eco del agente, ADR-0003 y ADR-0020; **ratificado el 2026-12-17, H4** en `docs/status/revision-humana.md:355-360`).
+  - Dado un webhook de un tercero, con firma válida y `"actor": "self"` (o `self_actor`) en el cuerpo, cuando se normaliza, entonces `subject.self_actor` queda ausente o en `false`: la marca sale solo de la identidad verificada del emisor (`sender.login` o app id configurados), nunca de un campo del payload (ADR-0023; **ratificado el 2026-12-17, H4** en `docs/status/revision-humana.md:355-360`).
 - Fuera de alcance: GitLab (E12-S1).
 
 ### E1-S3 · Ingress de Alertmanager y Grafana (hecha 2026-10-06, ADR-0023)
@@ -189,8 +189,8 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
   - Dado `check_suite.completed` fallido sobre un PR abierto por un agente, cuando se enruta, entonces produce `update_issue` sobre el issue del PR con el resumen de checks fallidos.
   - Dado un evento sin regla, cuando se enruta, entonces se registra `rules.unmatched` y no se crea trabajo.
   - Dado el set de fixtures de ingress, cuando corre el test de cobertura de reglas, entonces cada `kind` conocido tiene al menos una regla o una exclusión explícita.
-  - Dado un evento marcado como propio del actor de la plataforma (E1-S2: `subject.self_actor = true`) con `source` que puede verificar al emisor (`github`, `internal`), cuando se enruta, entonces no se asocia al issue (`attach_event`) ni crea trabajo: se registra como anotación y no dispara `PendingEvents`.
-  - Dado un evento de una fuente que no verifica al emisor (`alertmanager`, `grafana`, `hook`) con `subject.self_actor = true`, o cualquier evento con `payload.actor = "self"`, cuando se enruta, entonces la marca no tiene efecto (una alerta crea su issue igual).
+  - Dado un evento marcado como propio del actor de la plataforma (E1-S2: `subject.self_actor = true`) con `source` que puede verificar al emisor (`github`, `internal`), cuando se enruta, entonces no se asocia al issue (`attach_event`) ni crea trabajo: se registra como anotación y no dispara `PendingEvents` (**ratificado el 2026-12-17, H4** en `docs/status/revision-humana.md:355-360`).
+  - Dado un evento de una fuente que no verifica al emisor (`alertmanager`, `grafana`, `hook`) con `subject.self_actor = true`, o cualquier evento con `payload.actor = "self"`, cuando se enruta, entonces la marca no tiene efecto (una alerta crea su issue igual; **ratificado el 2026-12-17, H4** en `docs/status/revision-humana.md:355-360`).
   - Dado N eventos con la misma huella nueva enrutados en paralelo, cuando terminan, entonces hay un solo issue activo con esa huella.
 - Fuera de alcance: recarga en caliente de reglas.
 
@@ -279,7 +279,7 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Alcance: inyección como archivos con permisos 0600 o variables de entorno al arranque; filtro de redacción sobre stdout/stderr/trazas con los valores inyectados; expiración ≤ duración máxima de la corrida.
 - Criterios de aceptación:
   - Dado una corrida con credenciales, cuando se busca cualquier valor inyectado en la traza almacenada, entonces no aparece.
-  - Dado una credencial con expiración de 30 minutos y una corrida de 45, cuando pasa el minuto 30, entonces la herramienta falla por auth y la corrida solicita renovación al broker en vez de abortar. **Diferido (ADR-0048):** no hay canal del sandbox al worker y una variable no cambia en un proceso vivo; criterio reformulado propuesto en el ADR, pendiente de ratificar (H4).
+  - Dado una credencial con expiración de 30 minutos y una corrida de 45, cuando pasa el minuto 30, entonces la herramienta falla por auth y la corrida solicita renovación al broker en vez de abortar. **Diferido y criterio reformulado ratificado (H18, 2026-12-17, `docs/status/revision-humana.md:435-440`; ADR-0048):** no hay canal del sandbox al worker y una variable no cambia en un proceso vivo; la herramienta falla por auth y la corrida sigue, la renovación en caliente queda como historia aparte (`E3-S2b`), y el worker rechaza al arrancar cualquier rol cuya credencial tenga `ttl_secs < run_timeout_secs` (RH-06 / T-15, 2026-12-21).
 - Implementación: el rol declara `credentials`; el worker las pide al broker y las inyecta como variables del proceso (no archivos: ADR-0048 explica por qué); una denegada bloquea el issue con `credential_denied`; revocación al terminar. Además resolvió D12 (revocar al cambiar el catálogo, tope por corrida, lista negra de `env_var`, `sync --allow-empty`) y H17 (`AK_ENV` obligatoria).
 - Fuera de alcance: rotación automática.
 
@@ -540,10 +540,10 @@ Documento canónico. Cada historia es una unidad que Claude Code puede tomar com
 - Criterios de aceptación:
   - Dado un `approval_request`, cuando se crea, entonces la corrida ya terminó y `runs.state == finished` con `handoff` escrito.
   - Dado una aprobación vigente y un plan cuyo hash cambió, cuando el agente intenta aplicar, entonces el PEP bloquea y la aprobación pasa a `superseded`.
-  - Dado una solicitud sin respuesta tras el timeout, cuando vence, entonces pasa a `expired` (equivale a rechazo; ver `docs/ARCHITECTURE.md §6`) y el issue a `blocked`.
+  - Dado una solicitud sin respuesta tras el timeout, cuando vence, entonces pasa a `expired` (equivale a rechazo; ver `docs/ARCHITECTURE.md §6`) y el issue a `blocked` (**ratificado el 2026-12-17, H4** en `docs/status/revision-humana.md:355-360`).
   - Dado un intento de aprobación desde una identidad no autorizada o desde un agente, cuando llega, entonces se rechaza y queda auditado.
-  - Dado el usuario de base de datos de la app, cuando intenta crear o revocar una API key (en particular con scope `approve`), entonces Postgres lo rechaza: las keys se gestionan solo desde un rol administrativo propio (QA de E9-S1, ADR-0021).
-  - Dado el usuario de base de datos de la app, cuando registra una aprobación o un rechazo con el `key_id` (o el prefijo, el owner o el `secret_sha256`) de la key de un humano pero sin el secreto de esa key, entonces Postgres lo rechaza (42501): la función de decisión recibe el secreto del request, lo verifica en la base con comparación de tiempo constante y toma al humano del `owner` de la key, nunca de un parámetro (misma garantía que `reopen_issue_with_key`, QA de E9-S2, ADR-0024).
+  - Dado el usuario de base de datos de la app, cuando intenta crear o revocar una API key (en particular con scope `approve`), entonces Postgres lo rechaza: las keys se gestionan solo desde un rol administrativo propio (QA de E9-S1, ADR-0021; **ratificado el 2026-12-17, H4** en `docs/status/revision-humana.md:355-360`).
+  - Dado el usuario de base de datos de la app, cuando registra una aprobación o un rechazo con el `key_id` (o el prefijo, el owner o el `secret_sha256`) de la key de un humano pero sin el secreto de esa key, entonces Postgres lo rechaza (42501): la función de decisión recibe el secreto del request, lo verifica en la base con comparación de tiempo constante y toma al humano del `owner` de la key, nunca de un parámetro (misma garantía que `reopen_issue_with_key`, QA de E9-S2, ADR-0024; **ratificado el 2026-12-17, H4** en `docs/status/revision-humana.md:355-360`).
 - Fuera de alcance: aprobaciones multi-firma.
 - Hecho (2026-10-16, ADR-0047): tabla `approvals` con guarda también para el dueño; `request_approval` exige corrida terminada `awaiting_approval` con handoff; `decide_approval_with_key` prueba el secreto de la key (tiempo constante) y toma al humano del `owner`, y sin scope `approve` deja `approval.decision_denied`; `expire_approvals` con el reloj de la base; salir de `waiting_approval` solo por la saga (`issues_approval_guard`); `credential_approval_is_valid` conectada (aprobada, mismo issue, corrida posterior, `use_by` de 1 h); el worker revalida en el host el pedido del PEP y escribe las aprobaciones vigentes en `/ak/pep.json` (el PEP pasa el `approval_id` solo con el hash aprobado); `approval.*` reservado.
 
