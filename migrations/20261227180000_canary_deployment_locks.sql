@@ -63,6 +63,10 @@ CREATE TABLE canary_deployments (
     server                   text        NOT NULL CHECK (
                                              server <> ''
                                              AND length(server) <= 512
+                                             AND left(server, 8) = 'https://'
+                                             AND length(server) > 8
+                                             AND strpos(server, '?') = 0
+                                             AND strpos(server, '#') = 0
                                              AND server = public.canonicalize_canary_server(server)
                                          ),
     namespace                text        NOT NULL CHECK (namespace <> '' AND length(namespace) <= 253),
@@ -100,7 +104,8 @@ CREATE INDEX canary_deployments_open_idx
     WHERE state IN ('active', 'rollback_pending');
 
 CREATE INDEX canary_deployments_latest_idx
-    ON canary_deployments (tenant_id, platform, server, namespace, deployment, created_at DESC, id DESC);
+    ON canary_deployments (tenant_id, platform, server, namespace, deployment, created_at DESC, id DESC)
+    WHERE state <> 'released';
 
 CREATE FUNCTION canary_deployments_guard() RETURNS trigger
 LANGUAGE plpgsql
@@ -109,10 +114,12 @@ AS $$
 DECLARE
     v_run_issue uuid;
     v_run_tenant uuid;
+    v_run_started timestamptz;
     v_run_ended timestamptz;
     v_issue_state public.issue_state;
     v_last_state text;
     v_last_pinned_hash text;
+    v_last_closed_at timestamptz;
 BEGIN
     IF TG_OP = 'INSERT' THEN
         NEW.server := public.canonicalize_canary_server(NEW.server);
@@ -125,7 +132,8 @@ BEGIN
             RAISE EXCEPTION 'canary_deployments: nace solo en estado active y sin cierre'
                 USING ERRCODE = 'check_violation';
         END IF;
-        SELECT r.issue_id, r.tenant_id, r.ended_at INTO v_run_issue, v_run_tenant, v_run_ended
+        SELECT r.issue_id, r.tenant_id, r.started_at, r.ended_at
+        INTO v_run_issue, v_run_tenant, v_run_started, v_run_ended
         FROM public.runs r WHERE r.id = NEW.run_id;
         IF NOT FOUND OR v_run_issue <> NEW.issue_id OR v_run_ended IS NULL THEN
             RAISE EXCEPTION 'canary_deployments: la corrida % no es una corrida terminada del issue %',
@@ -142,18 +150,25 @@ BEGIN
                 NEW.issue_id, v_issue_state
                 USING ERRCODE = 'check_violation';
         END IF;
-        SELECT c.state, c.pinned_hash INTO v_last_state, v_last_pinned_hash
+        SELECT c.state, c.pinned_hash, c.closed_at
+        INTO v_last_state, v_last_pinned_hash, v_last_closed_at
         FROM public.canary_deployments c
         WHERE c.tenant_id = v_run_tenant
           AND c.platform = NEW.platform
           AND c.server = NEW.server
           AND c.namespace = NEW.namespace
           AND c.deployment = NEW.deployment
+          AND c.state <> 'released'
         ORDER BY c.created_at DESC, c.id DESC
         LIMIT 1;
-        IF v_last_state = 'rollback_failed' AND NEW.pinned_hash <> v_last_pinned_hash THEN
-            RAISE EXCEPTION 'canary_deployments: el deployment %/% quedó en rollback_failed (pinned_hash %); no se puede abrir otro canary con base %',
-                NEW.namespace, NEW.deployment, v_last_pinned_hash, NEW.pinned_hash
+        IF v_last_state = 'rollback_failed'
+            AND (
+                NEW.pinned_hash <> v_last_pinned_hash
+                OR v_last_closed_at IS NULL
+                OR v_run_started < v_last_closed_at
+            ) THEN
+            RAISE EXCEPTION 'canary_deployments: el deployment %/% quedó en rollback_failed (pinned_hash %); solo una corrida posterior al cierre con esa base puede abrir otro canary',
+                NEW.namespace, NEW.deployment, v_last_pinned_hash
                 USING ERRCODE = 'check_violation';
         END IF;
         PERFORM 1 FROM public.verification_leases l WHERE l.run_id = NEW.run_id FOR UPDATE;
@@ -271,3 +286,59 @@ GRANT UPDATE (
     updated_at,
     closed_at
 ) ON canary_deployments TO agentkernel_app;
+
+-- Orden global ADR-0014 (RH-26 B5): pre-bloquea `credentials_issued` vigentes de verificación/
+-- publicación de `p_run_id` en orden `(issued_at, id)` antes de emitir eventos (`event_seq`),
+-- evitando deadlocks `40P01` cuando `DELETE FROM verification_leases` corre al final de la
+-- transacción tras `issues`/`jobs`/`runs`.
+CREATE FUNCTION lock_run_verification_credentials(p_run_id uuid) RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+BEGIN
+    PERFORM 1
+    FROM public.credentials_issued c
+    WHERE c.run_id = p_run_id
+      AND (c.verification OR c.publish)
+      AND c.revoked_at IS NULL
+    ORDER BY c.issued_at, c.id
+    FOR UPDATE;
+END
+$$;
+
+REVOKE ALL ON FUNCTION lock_run_verification_credentials(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION lock_run_verification_credentials(uuid) TO agentkernel_app;
+
+-- Endurece `verification_leases_revoke_credentials` (definida en `20261222120000`) para
+-- pre-bloquear todas las credenciales vigentes antes de emitir el primer `credential.revoked`
+-- (ADR-0014: `credentials_issued` → `event_seq`).
+CREATE OR REPLACE FUNCTION verification_leases_revoke_credentials() RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+DECLARE
+    v_ids uuid[];
+    v_id uuid;
+BEGIN
+    SELECT array_agg(c.id ORDER BY c.issued_at, c.id) INTO v_ids
+    FROM (
+        SELECT c.id, c.issued_at
+        FROM public.credentials_issued c
+        WHERE c.run_id = OLD.run_id
+          AND (c.verification OR c.publish)
+          AND c.revoked_at IS NULL
+        ORDER BY c.issued_at, c.id
+        FOR UPDATE
+    ) c;
+    IF v_ids IS NOT NULL THEN
+        FOREACH v_id IN ARRAY v_ids LOOP
+            PERFORM public.revoke_credential(v_id, 'verification_done');
+        END LOOP;
+    END IF;
+    RETURN NULL;
+END
+$$;
+
+REVOKE ALL ON FUNCTION verification_leases_revoke_credentials() FROM PUBLIC;

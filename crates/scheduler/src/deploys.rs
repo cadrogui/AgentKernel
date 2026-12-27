@@ -13,7 +13,7 @@ use ak_store::verifications::{
 use ak_store::{issues, runs};
 use uuid::Uuid;
 
-use crate::{Heartbeat, Scheduler, SchedulerError, WorkerId, emit_internal};
+use crate::{Heartbeat, LeaseRelease, Scheduler, SchedulerError, WorkerId, emit_internal};
 
 /// Tope de intentos de recuperación de un canary huérfano antes de cerrarlo en `rollback_failed`
 /// sin seguir emitiendo credenciales ni agotar `MAX_ISSUES_PER_VERIFICATION` (RH-26 B3).
@@ -177,8 +177,12 @@ impl Scheduler {
         };
         if stale.recovery_attempts >= MAX_CANARY_RECOVERY_ATTEMPTS {
             // Tope alcanzado: cierra fail-closed en `rollback_failed` siguiendo el orden global
-            // `issues` → `canary_deployments` → `verifications` → `verification_leases` → `event_seq`.
+            // `issues` → `canary_deployments` → `verification_leases` (FOR UPDATE) →
+            // `credentials_issued` → `verifications` → mutaciones de cierre → `DELETE
+            // verification_leases` (`event_seq`) al final.
             verifications::force_close_canary_rollback_failed(&mut tx, stale.id).await?;
+            verifications::lock_lease(&mut tx, stale.run_id, None).await?;
+            verifications::lock_verification_credentials(&mut tx, stale.run_id).await?;
             let verdict = serde_json::json!({
                 "passed": false,
                 "checks": [{
@@ -200,8 +204,17 @@ impl Scheduler {
                 }],
             });
             verifications::insert(&mut tx, stale.run_id, stale.issue_id, false, &verdict).await?;
-            verifications::take_lease(&mut tx, stale.run_id).await?;
-            let state = self.failed_in(tx, stale.issue_id).await?;
+            let state = self
+                .failed_in_releasing(
+                    tx,
+                    stale.issue_id,
+                    LeaseRelease::Take {
+                        run_id: stale.run_id,
+                        worker_id: None,
+                        require_deleted: false,
+                    },
+                )
+                .await?;
             self.metrics.verifications_lost_total.inc();
             tracing::error!(
                 issue_id = %stale.issue_id,
@@ -215,7 +228,9 @@ impl Scheduler {
         }
         let lease_until = now + self.delta(self.config.lease.ttl)?;
         // Orden global ADR-0014: `issues` (ya bloqueado) → `canary_deployments` →
-        // `verification_leases` (cuyo DELETE dispara `event_seq` al final).
+        // `verification_leases` (FOR UPDATE) → `runs` (FOR KEY SHARE) → `credentials_issued` →
+        // `DELETE verification_leases` (revoca credenciales del worker muerto y toma `event_seq` al
+        // final) → `INSERT verification_leases` (sin candados nuevos sobre `runs` ni `issues`).
         verifications::mark_canary_rollback_pending(
             &mut tx,
             stale.id,
@@ -223,6 +238,9 @@ impl Scheduler {
             lease_until,
         )
         .await?;
+        verifications::lock_lease(&mut tx, stale.run_id, None).await?;
+        verifications::lock_run_for_key_share(&mut tx, stale.run_id).await?;
+        verifications::lock_verification_credentials(&mut tx, stale.run_id).await?;
         verifications::take_lease_for_recovery_claim(&mut tx, stale.run_id).await?;
         verifications::insert_lease(
             &mut tx,
@@ -320,12 +338,19 @@ impl Scheduler {
             tx.rollback().await?;
             return Err(SchedulerError::VerificationLost { run_id });
         }
+        verifications::lock_verification_credentials(&mut tx, run_id).await?;
         verifications::insert(&mut tx, run_id, issue_id, false, verdict).await?;
-        if !verifications::take_lease_for_worker(&mut tx, run_id, worker_id.as_str()).await? {
-            tx.rollback().await?;
-            return Err(SchedulerError::VerificationLost { run_id });
-        }
-        let state = self.failed_in(tx, issue_id).await?;
+        let state = self
+            .failed_in_releasing(
+                tx,
+                issue_id,
+                LeaseRelease::Take {
+                    run_id,
+                    worker_id: Some(worker_id.as_str()),
+                    require_deleted: true,
+                },
+            )
+            .await?;
         self.metrics.verifications_lost_total.inc();
         Ok(state)
     }

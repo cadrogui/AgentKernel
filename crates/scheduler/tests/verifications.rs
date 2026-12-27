@@ -1362,7 +1362,8 @@ async fn canonical_server_shares_lock_and_rollback_failed_blocks_poisoned_pin(po
         .unwrap()
     );
 
-    // B4: `check_canary_pin` y `acquire_canary_lock` rechazan fijar el hash roto `bad4hash`.
+    // B4 (a): `run_b` empezó antes del cierre `rollback_failed`, así que es rechazada incluso con
+    // su `BasePin` previo (`good3hash`) y también con el hash roto `bad4hash`.
     assert_eq!(
         s.check_canary_pin(
             run_b.run_id,
@@ -1386,8 +1387,6 @@ async fn canonical_server_shares_lock_and_rollback_failed_blocks_poisoned_pin(po
             pinned_hash: "good3hash".to_owned()
         }
     );
-
-    // Si el clúster vuelve al `good3hash` bueno, se permite abrir de nuevo.
     assert_eq!(
         s.check_canary_pin(
             run_b.run_id,
@@ -1399,10 +1398,95 @@ async fn canonical_server_shares_lock_and_rollback_failed_blocks_poisoned_pin(po
         )
         .await
         .unwrap(),
-        ak_scheduler::deploys::CanaryPinCheck::Allowed
+        ak_scheduler::deploys::CanaryPinCheck::RollbackFailed {
+            pinned_hash: "good3hash".to_owned()
+        }
     );
     assert_eq!(
         s.acquire_canary_lock(&lock_b).await.unwrap(),
+        ak_scheduler::deploys::CanaryLockAcquire::RollbackFailed {
+            pinned_hash: "good3hash".to_owned()
+        }
+    );
+
+    // B4 (c): una corrida nueva (`run_c`, iniciada después del cierre `rollback_failed`) sigue
+    // rechazada con `bad4hash`, pero tras restaurar manualmente `good3hash` sí puede abrir canary.
+    let run_c = verifying(&s, &app, t).await;
+    assert_eq!(
+        s.check_canary_pin(
+            run_c.run_id,
+            "kubernetes",
+            "https://k8s.example.com",
+            "prod",
+            "api",
+            "bad4hash",
+        )
+        .await
+        .unwrap(),
+        ak_scheduler::deploys::CanaryPinCheck::RollbackFailed {
+            pinned_hash: "good3hash".to_owned()
+        }
+    );
+    assert_eq!(
+        s.check_canary_pin(
+            run_c.run_id,
+            "kubernetes",
+            "https://k8s.example.com",
+            "prod",
+            "api",
+            "good3hash",
+        )
+        .await
+        .unwrap(),
+        ak_scheduler::deploys::CanaryPinCheck::Allowed
+    );
+    let mut lock_c = canary_lock_params(run_c.run_id, "prod", "api", 3, "good3hash");
+    lock_c.server = "https://k8s.example.com".to_owned();
+    assert_eq!(
+        s.acquire_canary_lock(&lock_c).await.unwrap(),
+        ak_scheduler::deploys::CanaryLockAcquire::Acquired
+    );
+
+    // B4 (b): si `run_c` cierra en `released` (p. ej. fallo de credenciales o `not_deployed`),
+    // esa fila NO borra el `rollback_failed` previo: una corrida posterior con `bad4hash` sigue
+    // bloqueada, mientras que con `good3hash` sí puede abrir canary.
+    assert!(
+        s.release_canary_lock(
+            run_c.run_id,
+            "canary",
+            ak_scheduler::deploys::CanaryLockOutcome::Released,
+        )
+        .await
+        .unwrap()
+    );
+    let run_d = verifying(&s, &app, t).await;
+    assert_eq!(
+        s.check_canary_pin(
+            run_d.run_id,
+            "kubernetes",
+            "https://k8s.example.com",
+            "prod",
+            "api",
+            "bad4hash",
+        )
+        .await
+        .unwrap(),
+        ak_scheduler::deploys::CanaryPinCheck::RollbackFailed {
+            pinned_hash: "good3hash".to_owned()
+        }
+    );
+    let mut lock_d_broken = canary_lock_params(run_d.run_id, "prod", "api", 4, "bad4hash");
+    lock_d_broken.server = "https://k8s.example.com".to_owned();
+    assert_eq!(
+        s.acquire_canary_lock(&lock_d_broken).await.unwrap(),
+        ak_scheduler::deploys::CanaryLockAcquire::RollbackFailed {
+            pinned_hash: "good3hash".to_owned()
+        }
+    );
+    let mut lock_d_good = canary_lock_params(run_d.run_id, "prod", "api", 3, "good3hash");
+    lock_d_good.server = "https://k8s.example.com".to_owned();
+    assert_eq!(
+        s.acquire_canary_lock(&lock_d_good).await.unwrap(),
         ak_scheduler::deploys::CanaryLockAcquire::Acquired
     );
 }

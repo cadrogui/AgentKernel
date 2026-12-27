@@ -238,6 +238,50 @@ pub async fn has_open_canary(conn: &mut PgConnection, run_id: RunId) -> Result<b
     .await?)
 }
 
+/// `true` si el issue todavía tiene algún canary abierto (`active` o `rollback_pending`), en
+/// correspondencia exacta con `issues_open_canary_guard` (RH-26 B2).
+pub async fn has_open_canary_for_issue(
+    conn: &mut PgConnection,
+    issue_id: IssueId,
+) -> Result<bool, StoreError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM canary_deployments
+             WHERE issue_id = $1 AND state IN ('active', 'rollback_pending')
+         )",
+    )
+    .bind(issue_id.as_uuid())
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Pre-bloquea `FOR UPDATE` las credenciales vigentes de verificación/publicación de `run_id`
+/// antes de emitir eventos (`event_seq`), respetando el orden global ADR-0014 (RH-26 B5).
+pub async fn lock_verification_credentials(
+    conn: &mut PgConnection,
+    run_id: RunId,
+) -> Result<(), StoreError> {
+    sqlx::query("SELECT lock_run_verification_credentials($1)")
+        .bind(run_id.as_uuid())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Pre-bloquea `runs` en modo `FOR KEY SHARE` antes de borrar `verification_leases` (que puede
+/// tomar `event_seq` al revocar credenciales), para que un `insert_lease` posterior no tome
+/// candados nuevos sobre `runs` después de `event_seq` (ADR-0014, RH-26 B5).
+pub async fn lock_run_for_key_share(
+    conn: &mut PgConnection,
+    run_id: RunId,
+) -> Result<(), StoreError> {
+    sqlx::query("SELECT 1 FROM runs WHERE id = $1 FOR KEY SHARE")
+        .bind(run_id.as_uuid())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Borra el lease de verificación de `run_id` solo si no hay un canary abierto; `false` si no
 /// había lease o si el canary sigue abierto (`active`/`rollback_pending`, RH-26 B2).
 pub async fn take_lease(conn: &mut PgConnection, run_id: RunId) -> Result<bool, StoreError> {
@@ -451,7 +495,7 @@ pub async fn lock_stale(
            AND r.ended_at IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM verifications v WHERE v.run_id = r.id)
            AND NOT EXISTS (SELECT 1 FROM canary_deployments c
-                           WHERE c.run_id = r.id AND c.state IN ('active', 'rollback_pending'))
+                           WHERE c.issue_id = i.id AND c.state IN ('active', 'rollback_pending'))
            AND COALESCE(l.lease_until, r.ended_at) < $1
          ORDER BY COALESCE(l.lease_until, r.ended_at), i.id
          LIMIT $2
@@ -595,6 +639,8 @@ pub struct StaleCanaryRollback {
 
 /// Comprueba antes de `pin_base` si el deployment tiene un canary abierto o quedó en
 /// `rollback_failed` sin haber vuelto al `pinned_hash` bueno (RH-26 B4).
+type CanaryLatestRow = (String, String, Option<DateTime<Utc>>, DateTime<Utc>);
+
 pub async fn check_canary_pin(
     conn: &mut PgConnection,
     run_id: RunId,
@@ -605,8 +651,8 @@ pub async fn check_canary_pin(
     observed_hash: &str,
 ) -> Result<CanaryPinStatus, StoreError> {
     let canonical = canonicalize_canary_server(server);
-    let latest: Option<(String, String)> = sqlx::query_as(
-        "SELECT c.state, c.pinned_hash
+    let latest: Option<CanaryLatestRow> = sqlx::query_as(
+        "SELECT c.state, c.pinned_hash, c.closed_at, r.started_at
          FROM canary_deployments c
          JOIN runs r ON r.id = $1
          WHERE c.tenant_id = r.tenant_id
@@ -614,6 +660,7 @@ pub async fn check_canary_pin(
            AND c.server = $3
            AND c.namespace = $4
            AND c.deployment = $5
+           AND c.state <> 'released'
          ORDER BY c.created_at DESC, c.id DESC
          LIMIT 1",
     )
@@ -624,9 +671,15 @@ pub async fn check_canary_pin(
     .bind(deployment)
     .fetch_optional(conn)
     .await?;
-    match latest.as_ref().map(|(s, h)| (s.as_str(), h.as_str())) {
-        Some(("active" | "rollback_pending", _)) => Ok(CanaryPinStatus::ActiveCanary),
-        Some(("rollback_failed", pinned_hash)) if pinned_hash != observed_hash => {
+    match latest
+        .as_ref()
+        .map(|(s, h, closed_at, started_at)| (s.as_str(), h.as_str(), *closed_at, *started_at))
+    {
+        Some(("active" | "rollback_pending", _, _, _)) => Ok(CanaryPinStatus::ActiveCanary),
+        Some(("rollback_failed", pinned_hash, closed_at, started_at))
+            if pinned_hash != observed_hash
+                || closed_at.is_none_or(|closed| started_at < closed) =>
+        {
             Ok(CanaryPinStatus::RollbackFailed {
                 pinned_hash: pinned_hash.to_owned(),
             })
@@ -637,14 +690,15 @@ pub async fn check_canary_pin(
 
 /// Toma el candado del deployment para `run_id` + `verifier_name`.
 /// Devuelve `Acquired`, `Busy` (otro canary abierto) o `RollbackFailed` si el último canary del
-/// deployment falló el rollback y la base propuesta no coincide con el `pinned_hash` bueno.
+/// deployment falló el rollback y la corrida empezó antes del cierre o la base propuesta no
+/// coincide con el `pinned_hash` bueno.
 pub async fn acquire_canary_lock(
     conn: &mut PgConnection,
     spec: &CanaryLockSpec<'_>,
 ) -> Result<CanaryLockAcquireResult, StoreError> {
     let canonical_server = canonicalize_canary_server(spec.server);
-    let latest: Option<(String, String)> = sqlx::query_as(
-        "SELECT c.state, c.pinned_hash
+    let latest: Option<CanaryLatestRow> = sqlx::query_as(
+        "SELECT c.state, c.pinned_hash, c.closed_at, r.started_at
          FROM canary_deployments c
          JOIN runs r ON r.id = $1
          WHERE c.tenant_id = r.tenant_id
@@ -652,6 +706,7 @@ pub async fn acquire_canary_lock(
            AND c.server = $3
            AND c.namespace = $4
            AND c.deployment = $5
+           AND c.state <> 'released'
          ORDER BY c.created_at DESC, c.id DESC
          LIMIT 1",
     )
@@ -662,9 +717,9 @@ pub async fn acquire_canary_lock(
     .bind(spec.deployment)
     .fetch_optional(&mut *conn)
     .await?;
-    if let Some((ref state, ref pinned_hash)) = latest
+    if let Some((ref state, ref pinned_hash, closed_at, started_at)) = latest
         && state == "rollback_failed"
-        && pinned_hash != spec.pinned_hash
+        && (pinned_hash != spec.pinned_hash || closed_at.is_none_or(|closed| started_at < closed))
     {
         return Ok(CanaryLockAcquireResult::RollbackFailed {
             pinned_hash: pinned_hash.clone(),

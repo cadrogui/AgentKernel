@@ -63,6 +63,18 @@ pub use planning::{
     PLANNER_CONSUMER, PlanVerdict, PlannerConsumer, PlanningConfig, PlanningRecorded,
 };
 
+/// Liberación diferida de `verification_leases` al final de la transacción de cierre de
+/// verificación (ADR-0014, RH-26 B5): evita tomar `event_seq` antes de mutar `issues`, `jobs`,
+/// `runs`, `notification_fatigue` e `issue_active_fingerprints`.
+pub(crate) enum LeaseRelease<'a> {
+    None,
+    Take {
+        run_id: RunId,
+        worker_id: Option<&'a str>,
+        require_deleted: bool,
+    },
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SchedulerError {
     #[error(transparent)]
@@ -727,7 +739,8 @@ impl Scheduler {
         let mut tx = self.pool.begin().await?;
         issues::get_for_update(&mut tx, issue_id).await?;
         // Orden global ADR-0014: `issues` → `canary_deployments` → `verification_leases` →
-        // `verifications` → `event_seq` al final (RH-26 B2/B5).
+        // `credentials_issued` → `verifications` → mutaciones de cierre → `DELETE
+        // verification_leases` (`event_seq`) al final (RH-26 B2/B5).
         if verifications::has_open_canary(&mut tx, run_id).await? {
             tx.rollback().await?;
             return Err(SchedulerError::VerificationLost { run_id });
@@ -738,21 +751,17 @@ impl Scheduler {
             tx.rollback().await?;
             return Err(SchedulerError::VerificationLost { run_id });
         }
+        verifications::lock_verification_credentials(&mut tx, run_id).await?;
         verifications::insert(&mut tx, run_id, issue_id, passed, verdict).await?;
-        let taken = match worker_id {
-            Some(worker_id) => {
-                verifications::take_lease_for_worker(&mut tx, run_id, worker_id).await?
-            }
-            None => verifications::take_lease(&mut tx, run_id).await?,
+        let release = LeaseRelease::Take {
+            run_id,
+            worker_id,
+            require_deleted: true,
         };
-        if !taken {
-            tx.rollback().await?;
-            return Err(SchedulerError::VerificationLost { run_id });
-        }
         if passed {
-            self.passed_in(tx, issue_id).await
+            self.passed_in_releasing(tx, issue_id, release).await
         } else {
-            self.failed_in(tx, issue_id).await
+            self.failed_in_releasing(tx, issue_id, release).await
         }
     }
 
@@ -1027,8 +1036,18 @@ impl Scheduler {
 
     async fn passed_in(
         &self,
+        tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        issue_id: IssueId,
+    ) -> Result<IssueState, SchedulerError> {
+        self.passed_in_releasing(tx, issue_id, LeaseRelease::None)
+            .await
+    }
+
+    pub(crate) async fn passed_in_releasing(
+        &self,
         mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
         issue_id: IssueId,
+        lease_release: LeaseRelease<'_>,
     ) -> Result<IssueState, SchedulerError> {
         issues::get_for_update(&mut tx, issue_id).await?;
         let event = if issues::has_pending_work(&mut tx, issue_id).await? {
@@ -1038,7 +1057,9 @@ impl Scheduler {
         };
         let state = issues::apply(&mut tx, issue_id, event).await?;
         let reentry = event == IssueEvent::PendingEvents && state == IssueState::Queued;
-        let state = self.after_verification(tx, issue_id, state).await?;
+        let state = self
+            .after_verification_releasing(tx, issue_id, state, lease_release)
+            .await?;
         if reentry {
             self.metrics.pending_events_reentries_total.inc();
         }
@@ -1058,23 +1079,47 @@ impl Scheduler {
 
     async fn failed_in(
         &self,
+        tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        issue_id: IssueId,
+    ) -> Result<IssueState, SchedulerError> {
+        self.failed_in_releasing(tx, issue_id, LeaseRelease::None)
+            .await
+    }
+
+    pub(crate) async fn failed_in_releasing(
+        &self,
         mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
         issue_id: IssueId,
+        lease_release: LeaseRelease<'_>,
     ) -> Result<IssueState, SchedulerError> {
         let state = issues::apply(&mut tx, issue_id, IssueEvent::RecoverableFailure).await?;
         if state == IssueState::Failed {
             jobs::supersede_queued(&mut tx, issue_id, None).await?;
         }
-        self.after_verification(tx, issue_id, state).await
+        self.after_verification_releasing(tx, issue_id, state, lease_release)
+            .await
     }
 
     /// Cierra el ciclo de la corrida verificada: fija su progreso con el estado en que quedó el
     /// issue y, si volvió a `queued`, evalúa el breaker del issue. Confirma `tx`.
     async fn after_verification(
         &self,
+        tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        issue_id: IssueId,
+        state: IssueState,
+    ) -> Result<IssueState, SchedulerError> {
+        self.after_verification_releasing(tx, issue_id, state, LeaseRelease::None)
+            .await
+    }
+
+    /// Como [`Self::after_verification`], consumiendo `verification_leases` al final de la
+    /// transacción (orden global ADR-0014, RH-26 B5) antes de confirmar `tx`.
+    async fn after_verification_releasing(
+        &self,
         mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
         issue_id: IssueId,
         state: IssueState,
+        lease_release: LeaseRelease<'_>,
     ) -> Result<IssueState, SchedulerError> {
         let settled = runs::settle_progress(&mut tx, issue_id, state).await?;
         let mut trip = None;
@@ -1085,6 +1130,23 @@ impl Scheduler {
                 .await?;
             if trip.is_some() {
                 final_state = IssueState::Paused;
+            }
+        }
+        if let LeaseRelease::Take {
+            run_id,
+            worker_id,
+            require_deleted,
+        } = lease_release
+        {
+            let taken = match worker_id {
+                Some(worker_id) => {
+                    verifications::take_lease_for_worker(&mut tx, run_id, worker_id).await?
+                }
+                None => verifications::take_lease(&mut tx, run_id).await?,
+            };
+            if require_deleted && !taken {
+                tx.rollback().await?;
+                return Err(SchedulerError::VerificationLost { run_id });
             }
         }
         tx.commit().await?;
@@ -1508,6 +1570,18 @@ impl Scheduler {
                 tx.rollback().await?;
                 break;
             };
+            // RH-26 B2: revalida en sentencia separada bajo `issues FOR UPDATE` que no se haya
+            // abierto un canary entre el snapshot de `lock_stale` y `ExecLockRows` (TM_Ok sin EPQ).
+            if verifications::has_open_canary_for_issue(&mut tx, stale.issue_id).await? {
+                tx.rollback().await?;
+                continue;
+            }
+            let had_lease = stale.worker_id.is_some();
+            if had_lease && !verifications::lock_lease(&mut tx, stale.run_id, None).await? {
+                tx.rollback().await?;
+                continue;
+            }
+            verifications::lock_verification_credentials(&mut tx, stale.run_id).await?;
             let verdict = serde_json::json!({
                 "passed": false,
                 "checks": [{
@@ -1522,8 +1596,22 @@ impl Scheduler {
                 }],
             });
             verifications::insert(&mut tx, stale.run_id, stale.issue_id, false, &verdict).await?;
-            verifications::take_lease(&mut tx, stale.run_id).await?;
-            let state = self.failed_in(tx, stale.issue_id).await?;
+            let state = match self
+                .failed_in_releasing(
+                    tx,
+                    stale.issue_id,
+                    LeaseRelease::Take {
+                        run_id: stale.run_id,
+                        worker_id: None,
+                        require_deleted: had_lease,
+                    },
+                )
+                .await
+            {
+                Ok(state) => state,
+                Err(SchedulerError::VerificationLost { .. }) => continue,
+                Err(err) => return Err(err),
+            };
             self.metrics.verifications_lost_total.inc();
             tracing::warn!(
                 issue_id = %stale.issue_id,
