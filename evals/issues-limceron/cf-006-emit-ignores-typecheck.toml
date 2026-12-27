@@ -1,5 +1,6 @@
 id = "cf-006-emit-ignores-typecheck"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "La emisión de C ignora el resultado de typecheck_program"
 body = """
 En `src/main.c`, el comando de emisión de C (`cmd_emit`) llama a `typecheck_program(program, &reporter, &ast_arena)` pero descarta por completo el valor booleano devuelto. Aunque el programa viole chequeos exigibles de seguridad o tipos (taint, capabilities, secretos o políticas de acceso), `limceron-stage0 emit` genera y escribe el archivo C igualmente y termina con código 0, a diferencia de `cmd_build` que sí aborta cuando `typecheck_program` devuelve `false`.

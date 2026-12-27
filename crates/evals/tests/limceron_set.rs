@@ -20,6 +20,12 @@ fn the_limceron_audit_set_loads_all_thirty_dev_cases() {
 
     for case in &set.cases {
         assert_eq!(case.role, "dev", "caso {} debe ser role = dev", case.id);
+        assert_eq!(
+            case.repo.as_deref(),
+            Some("limceron-lang/limceron"),
+            "caso {} debe declarar repo = limceron-lang/limceron",
+            case.id
+        );
         assert!(
             !case.verify_cmd.trim().is_empty(),
             "caso {} debe tener verify_cmd no vacío",

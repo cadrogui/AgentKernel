@@ -1,5 +1,6 @@
 id = "sg-019-predictable-tmp-files"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "cmd_run y doctor usan archivos temporales predecibles en /tmp sin creación exclusiva"
 body = """
 En `src/main.c`, tanto `cmd_run` (`/tmp/lcn_run_<pid>`) como el autodiagnóstico `doctor` (`/tmp/lcn_doctor_<pid>.c` y `/tmp/lcn_doctor_<pid>`) construyen rutas predecibles directamente en `/tmp` basadas únicamente en el PID y abren o sobrescriben esos archivos sin `O_EXCL` ni un directorio temporal privado. Si existe previamente un enlace simbólico en `/tmp/lcn_doctor_<pid>.c` o `/tmp/lcn_run_<pid>`, `doctor` y `run` siguen el enlace y escriben sobre el archivo destino antes de compilarlo o ejecutarlo.

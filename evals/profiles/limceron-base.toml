@@ -1,0 +1,21 @@
+# Perfil base de evals sobre Limceron (T-30, Etapa 5 / C-12, ADR-0063).
+# Corre la CLI real dentro del sandbox Docker (`AK_SANDBOX=docker`) con la red del proxy
+# de egress (`AK_SANDBOX_NETWORK=ak-sandbox`) y `roles/dev.toml` sin palancas de ahorro
+# encendidas. Exige `AK_EVALS_ALLOW_REAL_MODEL=1` y `AK_EVALS_CLAUDE_BIN` absoluto.
+#
+# Regla de no publicar: `repos_file` apunta a `evals/repos/limceron.toml` (sin
+# `publish_credential`), por lo que el worker nunca ejecuta `git push` ni abre PR.
+name = "limceron-base"
+description = "CLI real en Docker sobre evals/issues-limceron sin palancas de Etapa 5 (línea base de comparación)"
+claude = "cli"
+seed = 20261220
+repeat = 1
+roles_dir = "roles"
+set = "evals/issues-limceron"
+repos_file = "evals/repos/limceron.toml"
+
+[flags]
+AK_SANDBOX = "docker"
+AK_SANDBOX_IMAGE = "ak-sandbox:dev"
+AK_SANDBOX_NETWORK = "ak-sandbox"
+AK_SANDBOX_PROXY = "http://ak-egress:3128"

@@ -1,5 +1,6 @@
 id = "tb-002-test-stage0-dep"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "test-stage0 falla en un árbol limpio porque no construye build/limceron-stage0"
 body = """
 Al ejecutar `make test-stage0` (o `make test`) sobre un árbol limpio, dos pruebas de `test/test_runner.c` fallan porque invocan `./build/limceron-stage0` y el target `test-stage0` del `Makefile` no declara ese binario como prerrequisito.

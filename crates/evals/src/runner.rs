@@ -62,7 +62,7 @@ impl HarnessEnv {
             .map(|list| {
                 list.split(',')
                     .map(str::trim)
-                    .filter(|n| !n.is_empty())
+                    .filter(|n| !n.is_empty() && !is_forbidden_real_agent_env_key(n))
                     .filter_map(|n| var(n).map(|v| (n.to_owned(), v)))
                     .collect()
             })
@@ -209,12 +209,22 @@ pub fn claude_bin(profile: &Profile, env: &HarnessEnv) -> Result<PathBuf, EvalEr
     }
 }
 
+/// Claves prohibidas en `real_agent_env` (`AK_AGENT_ENV`): ninguna variable de configuración
+/// del worker (`AK_*`) ni `PATH` puede inyectarse desde el entorno del agente para pisar
+/// `AK_REPOS_FILE`, `AK_REPOS_DIR`, `AK_CREDENTIALS_DIR` o el resto de `RESERVED_FLAGS`.
+pub fn is_forbidden_real_agent_env_key(name: &str) -> bool {
+    name.is_empty()
+        || name.starts_with("AK_")
+        || name == "PATH"
+        || crate::profile::RESERVED_FLAGS.contains(&name)
+}
+
 /// Copia los roles del perfil al scratch con `[role_profile]` aplicado.
 fn render_roles(
     profile: &Profile,
     env: &HarnessEnv,
 ) -> Result<(PathBuf, BTreeSet<String>), EvalError> {
-    let src = env.repo_root.join(&profile.roles_dir);
+    let src = profile.roles_dir_path(&env.repo_root)?;
     let dst = env.scratch.join("roles");
     std::fs::create_dir_all(&dst).map_err(|e| EvalError::io(&dst, &e))?;
     let mut names = BTreeSet::new();
@@ -240,16 +250,114 @@ fn render_roles(
     Ok((dst, names))
 }
 
-/// Corre el set completo `profile.repeat` veces sobre la base de `pool` (la aplicación). La
-/// base debería ser propia de los evals: el binario crea una por invocación.
-pub async fn execute(
-    pool: &PgPool,
+/// Prepara el archivo `AK_REPOS_FILE` para el worker de evals dentro de `env.scratch`.
+///
+/// - Si el perfil declara `repos_file`, verifica contención dentro de `repo_root`
+///   (`canonicalize()`), valida con `load_eval_repos_file_with_text` (falla cerrado si cualquier
+///   entrada declara `publish_credential` o un `origin` local inexistente), exige que **todos**
+///   los casos del set declaren `repo` y existan en ese registro, y escribe una copia inmutable
+///   del texto validado en `env.scratch/repos.toml` (eliminando la ventana TOCTOU entre casos).
+/// - Si el perfil no declara `repos_file`, falla cerrado si algún caso declara `repo`, y escribe
+///   un registro vacío en `env.scratch/empty-repos.toml` para que el worker nunca herede un
+///   `policies/repos.toml` local con `publish_credential`.
+pub fn prepare_repos_file(
+    profile: &Profile,
+    set: &CaseSet,
+    env: &HarnessEnv,
+) -> Result<PathBuf, EvalError> {
+    std::fs::create_dir_all(&env.scratch).map_err(|e| EvalError::io(&env.scratch, &e))?;
+    if let Some(rel) = &profile.repos_file {
+        let src = profile
+            .repos_file_path(&env.repo_root)?
+            .expect("verificado arriba");
+        let (registry, text) = crate::profile::load_eval_repos_file_with_text(&src)?;
+        if let Some(case) = set.cases.iter().find(|c| c.repo.is_none()) {
+            return Err(EvalError::Invalid(format!(
+                "caso {}: el perfil declara repos_file ({}) pero el caso no declara `repo`",
+                case.id,
+                rel.display()
+            )));
+        }
+        if let Some(case) = set
+            .cases
+            .iter()
+            .find(|c| c.repo.as_deref().is_some_and(|r| registry.get(r).is_none()))
+        {
+            return Err(EvalError::Invalid(format!(
+                "caso {}: el repo {:?} no está en {}",
+                case.id,
+                case.repo.as_deref().unwrap_or_default(),
+                rel.display()
+            )));
+        }
+        let dst = env.scratch.join("repos.toml");
+        write_scratch_file(&dst, text.as_bytes())?;
+        return Ok(dst);
+    }
+    if let Some(case) = set.cases.iter().find(|c| c.repo.is_some()) {
+        return Err(EvalError::Invalid(format!(
+            "caso {}: declara repo {:?} pero el perfil no declara `repos_file`",
+            case.id,
+            case.repo.as_deref().unwrap_or_default()
+        )));
+    }
+    let empty = env.scratch.join("empty-repos.toml");
+    write_scratch_file(
+        &empty,
+        b"# evals: sin repositorios configurados (sin publish_credential)\n",
+    )?;
+    Ok(empty)
+}
+
+fn write_scratch_file(path: &Path, bytes: &[u8]) -> Result<(), EvalError> {
+    std::fs::write(path, bytes).map_err(|e| EvalError::io(path, &e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| EvalError::io(path, &e))?;
+    }
+    Ok(())
+}
+
+/// Construye el `IssueRequest` que el harness pasa a `ak_store::issues::request` para un caso,
+/// propagando `case.repo` a `IssueRequest.repo` (`subject.repo` en el evento `issue.requested`).
+pub fn issue_request_for_case(case: &Case) -> issues::IssueRequest {
+    issues::IssueRequest {
+        tenant_id: TenantId::INTERNAL,
+        role: case.role.clone(),
+        title: case.title.clone(),
+        body: case.body.clone(),
+        verify_cmd: Some(case.verify_cmd.clone()),
+        max_attempts: case.max_attempts,
+        max_pending_reentries: 3,
+        priority: 0,
+        objective_id: None,
+        repo: case.repo.clone(),
+        channel: "evals",
+        requested_by: format!("ak-evals:{}", case.id),
+        event_id: EventId::from_uuid(uuid::Uuid::now_v7()),
+        correlation_id: CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+    }
+}
+
+/// Construye y valida el mapa de entorno base que se entrega a `WorkerConfig::from_lookup`.
+///
+/// 1. Valida `claude_bin`, `prepare_repos_file` (copia inmutable en `scratch` sin
+///    `publish_credential`) y `render_roles` (con contención por `canonicalize()`).
+/// 2. Rechaza cualquier clave prohibida (`AK_*`, `PATH`, `RESERVED_FLAGS`) en `real_agent_env`.
+/// 3. Resuelve y verifica contención en `repo_root` para los flags de archivo del perfil (como
+///    `AK_MODEL_ROUTING_FILE`) y valida `AK_MODEL_ROUTING_FILE` con `ModelRouter::load`.
+/// 4. Fija al final todas las variables reservadas del harness (`AK_REPOS_FILE`, `AK_REPOS_DIR`,
+///    `AK_CLAUDE_BIN`, `AK_AGENT_ENV`, etc.) para que nada pueda pisarlas.
+pub fn build_worker_vars(
     profile: &Profile,
     set: &CaseSet,
     env: &HarnessEnv,
     prices: &FrozenPrices,
-) -> Result<Execution, EvalError> {
+) -> Result<BTreeMap<String, String>, EvalError> {
     let claude = claude_bin(profile, env)?;
+    let repos_file = prepare_repos_file(profile, set, env)?;
     let (roles_dir, roles) = render_roles(profile, env)?;
     if let Some(case) = set.cases.iter().find(|c| !roles.contains(&c.role)) {
         return Err(EvalError::Invalid(format!(
@@ -261,10 +369,45 @@ pub async fn execute(
     }
     let workspaces = env.scratch.join("workspaces");
     let traces = env.scratch.join("traces");
-    for dir in [&workspaces, &traces] {
+    let repos_dir = env.scratch.join("repos");
+    for dir in [&workspaces, &traces, &repos_dir] {
         std::fs::create_dir_all(dir).map_err(|e| EvalError::io(dir, &e))?;
     }
+
     let mut base = BTreeMap::new();
+
+    // 1. Entorno passthrough del agente real (validado y aplicado ANTES de los flags del harness).
+    let mut cli_agent_env_names: Vec<String> = Vec::new();
+    if profile.claude == ClaudeKind::Cli {
+        for (k, v) in &env.real_agent_env {
+            if is_forbidden_real_agent_env_key(k) {
+                return Err(EvalError::Invalid(format!(
+                    "real_agent_env: variable {k:?} no permitida (no puede tocar AK_* ni PATH del harness)"
+                )));
+            }
+            base.insert(k.clone(), v.clone());
+            cli_agent_env_names.push(k.clone());
+        }
+    }
+
+    // 2. Flags del perfil: los de archivo/directorio se resuelven contenidos en `repo_root`.
+    for (k, v) in &profile.flags {
+        if crate::profile::is_path_flag(k) {
+            let resolved = crate::profile::resolve_contained_path(&env.repo_root, Path::new(v), k)?;
+            if k == "AK_MODEL_ROUTING_FILE" {
+                ak_worker::model_router::ModelRouter::load(
+                    &resolved,
+                    &BTreeMap::new(),
+                    &prices.table,
+                )?;
+            }
+            base.insert(k.clone(), resolved.display().to_string());
+        } else {
+            base.insert(k.clone(), v.clone());
+        }
+    }
+
+    // 3. Variables reservadas del harness: siempre al final para que nunca puedan pisarse.
     let mut put = |k: &str, v: String| {
         base.insert(k.to_owned(), v);
     };
@@ -286,14 +429,13 @@ pub async fn execute(
         "AK_POLICIES_DIR",
         env.repo_root.join("policies").display().to_string(),
     );
+    put("AK_REPOS_FILE", repos_file.display().to_string());
+    put("AK_REPOS_DIR", repos_dir.display().to_string());
     put("AK_ENV", "dev".to_owned());
     // Obligatoria con AK_SANDBOX=docker (H25); propia de este proceso para que dos evals en
     // paralelo no reconozcan como suyos los contenedores del otro.
     put("AK_WORKER_ID", format!("ak-evals-{}", std::process::id()));
     put("PATH", env.agent_path.clone());
-    for (k, v) in &profile.flags {
-        put(k, v.clone());
-    }
     match profile.claude {
         ClaudeKind::Fake => {
             put("AK_AGENT_ENV", FAKE_AGENT_ENV.to_owned());
@@ -308,13 +450,23 @@ pub async fn execute(
             }
         }
         ClaudeKind::Cli => {
-            let names: Vec<&str> = env.real_agent_env.iter().map(|(k, _)| k.as_str()).collect();
-            put("AK_AGENT_ENV", names.join(","));
-            for (k, v) in &env.real_agent_env {
-                put(k, v.clone());
-            }
+            put("AK_AGENT_ENV", cli_agent_env_names.join(","));
         }
     }
+
+    Ok(base)
+}
+
+/// Corre el set completo `profile.repeat` veces sobre la base de `pool` (la aplicación). La
+/// base debería ser propia de los evals: el binario crea una por invocación.
+pub async fn execute(
+    pool: &PgPool,
+    profile: &Profile,
+    set: &CaseSet,
+    env: &HarnessEnv,
+    prices: &FrozenPrices,
+) -> Result<Execution, EvalError> {
+    let base = build_worker_vars(profile, set, env, prices)?;
 
     let started_at = Utc::now();
     let mut results = Vec::new();
@@ -383,22 +535,7 @@ async fn run_case(
     vars: &BTreeMap<String, String>,
     prices: &FrozenPrices,
 ) -> Result<CaseResult, EvalError> {
-    let request = issues::IssueRequest {
-        tenant_id: TenantId::INTERNAL,
-        role: case.role.clone(),
-        title: case.title.clone(),
-        body: case.body.clone(),
-        verify_cmd: Some(case.verify_cmd.clone()),
-        max_attempts: case.max_attempts,
-        max_pending_reentries: 3,
-        priority: 0,
-        objective_id: None,
-        repo: None,
-        channel: "evals",
-        requested_by: format!("ak-evals:{}", case.id),
-        event_id: EventId::from_uuid(uuid::Uuid::now_v7()),
-        correlation_id: CorrelationId::from_uuid(uuid::Uuid::now_v7()),
-    };
+    let request = issue_request_for_case(case);
     let issue_id = {
         let mut tx = pool.begin().await?;
         let issue = issues::request(&mut tx, &request).await?;
@@ -571,5 +708,33 @@ mod tests {
         let fake = profile("fake");
         let bin = claude_bin(&fake, &env(true, Some("/usr/local/bin/claude"))).unwrap();
         assert_eq!(bin, PathBuf::from("/repo").join(FAKE_CLAUDE_HOST));
+    }
+
+    #[test]
+    fn issue_request_propagates_case_repo() {
+        let text = r#"
+id = "caso-repo"
+role = "dev"
+repo = "limceron-lang/limceron"
+title = "Corregir bug"
+body = "Detalle"
+verify_cmd = "make test"
+
+[provenance]
+source = "test"
+author = "test"
+license = "CC0-1.0"
+"#;
+        let case = crate::case::parse_case(Path::new("caso-repo.toml"), text).unwrap();
+        let req = issue_request_for_case(&case);
+        assert_eq!(req.repo.as_deref(), Some("limceron-lang/limceron"));
+        assert_eq!(req.role, "dev");
+        assert_eq!(req.channel, "evals");
+        assert_eq!(req.requested_by, "ak-evals:caso-repo");
+
+        let without = text.replace("repo = \"limceron-lang/limceron\"\n", "");
+        let case_no_repo = crate::case::parse_case(Path::new("caso-repo.toml"), &without).unwrap();
+        let req_no_repo = issue_request_for_case(&case_no_repo);
+        assert_eq!(req_no_repo.repo, None);
     }
 }

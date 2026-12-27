@@ -1,5 +1,6 @@
 id = "cb-008-arm64-alloca-sentinel"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "alloca_offset_for en ir_emit_arm64 usa -128 como centinela de no encontrado, que es un offset válido"
 body = """
 En `src/ir_emit_arm64.c`, `alloca_offset_for` devuelve `-128` cuando un identificador de valor no figura en `alloca_map`, y los manejadores de `IR_LOAD` e `IR_STORE` comprueban `if (offset != -128)` para decidir si emiten un acceso directo al slot de pila (`[x29, #<offset>]`) o una indirección por registro. Sin embargo, `emit_prescan_function` asigna offsets de 8 en 8 partiendo desde `-16`: con `max_spill == 0`, la decimocuarta `alloca` recibe exactamente el offset `-128` (`-16 - 14 * 8`), colisiona con el centinela y se emite como indirección de registro en lugar de acceso al slot de pila.

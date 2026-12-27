@@ -1,0 +1,23 @@
+# Perfil de experimento C-12 (palanca 4): modelo del mundo (E12-S5, ADR-0067, RH-24).
+# Compara contra `limceron-base` sobre el mismo set `evals/issues-limceron` (misma semilla).
+#
+# Estado de flags en `Profile` / `ak-worker` (T-30):
+#   El modelo del mundo se habilita hoy en el rol (`[context] world = true` en `roles/dev.toml`),
+#   no mediante una variable `AK_*` del worker ni un override en `[role_profile]`. Mientras
+#   `Profile` no agregue un override de `[context]` (o un `roles_dir` variante aprobado en
+#   RH-24 / C-12), este perfil mantiene la configuración válida y parseable de base apuntando
+#   a `roles/` y `evals/repos/limceron.toml` (sin `publish_credential`).
+name = "limceron-world"
+description = "Experimento C-12 palanca 4: modelo del mundo sobre evals/issues-limceron (requiere activar [context] world = true en el rol, RH-24)"
+claude = "cli"
+seed = 20261220
+repeat = 1
+roles_dir = "roles"
+set = "evals/issues-limceron"
+repos_file = "evals/repos/limceron.toml"
+
+[flags]
+AK_SANDBOX = "docker"
+AK_SANDBOX_IMAGE = "ak-sandbox:dev"
+AK_SANDBOX_NETWORK = "ak-sandbox"
+AK_SANDBOX_PROXY = "http://ak-egress:3128"

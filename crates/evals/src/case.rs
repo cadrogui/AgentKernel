@@ -42,6 +42,11 @@ pub struct FakeAnswer {
 pub struct Case {
     pub id: String,
     pub role: String,
+    /// Repositorio gestionado (`dueño/repo`, ADR-0074 §1), propagado a `IssueRequest.repo`
+    /// (`subject.repo` en el evento `issue.requested`). Opcional para compatibilidad con sets
+    /// sintéticos sin repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     pub title: String,
     pub body: String,
     /// Verificador del caso: decide si el issue se entrega (nunca un LLM).
@@ -187,6 +192,13 @@ pub fn parse_case(path: &Path, text: &str) -> Result<Case, EvalError> {
     if !is_slug(&case.role) {
         return Err(bad("`role` inválido"));
     }
+    if let Some(repo) = &case.repo
+        && !is_valid_repo(repo)
+    {
+        return Err(bad(
+            "`repo` inválido (debe ser `dueño/repo` seguro, sin espacios ni traversal)",
+        ));
+    }
     if case.title.trim().is_empty() || case.body.trim().is_empty() {
         return Err(bad("`title` y `body` no pueden estar vacíos"));
     }
@@ -246,6 +258,11 @@ fn check_fake(path: &Path, fake: &FakeAnswer) -> Result<(), EvalError> {
         }
     }
     Ok(())
+}
+
+/// Valida un nombre de repositorio `dueño/repo` reutilizando la regla única de `ak_policy::repos`.
+pub fn is_valid_repo(name: &str) -> bool {
+    ak_policy::repos::is_valid_repo_name(name)
 }
 
 fn is_slug(s: &str) -> bool {
@@ -343,5 +360,39 @@ text = "hola"
         assert!(set.cases.len() >= 3);
         assert_eq!(set.sha256.len(), 64);
         assert!(!set.meta.provenance.license.is_empty());
+    }
+
+    #[test]
+    fn a_case_with_valid_repo_loads_and_invalid_repo_is_rejected() {
+        let with_repo = VALID.replace(
+            "role = \"dev\"",
+            "role = \"dev\"\nrepo = \"limceron-lang/limceron\"",
+        );
+        let case = parse(&with_repo).unwrap();
+        assert_eq!(case.repo.as_deref(), Some("limceron-lang/limceron"));
+
+        let without_repo = parse(VALID).unwrap();
+        assert_eq!(without_repo.repo, None);
+
+        let too_long = format!("org/{}", "a".repeat(ak_policy::repos::MAX_NAME_BYTES));
+        for bad in [
+            "",
+            "   ",
+            "solo-repo",
+            "org/repo con espacio",
+            "../evil",
+            "org/..",
+            "./repo",
+            "/etc/passwd",
+            "org/sub/repo",
+            "-org/repo",
+            "org/.hidden",
+            "org/repo\n# inyeccion",
+            too_long.as_str(),
+        ] {
+            let text = VALID.replace("role = \"dev\"", &format!("role = \"dev\"\nrepo = {bad:?}"));
+            let err = parse(&text).unwrap_err().to_string();
+            assert!(err.contains("`repo`"), "{bad:?}: {err}");
+        }
     }
 }

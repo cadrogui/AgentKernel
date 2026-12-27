@@ -1,5 +1,6 @@
 id = "cb-001-codegen-vsnprintf-overread"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "cg_fmt y cg_line copian n bytes desde un buffer de 4096 cuando vsnprintf trunca"
 body = """
 En `src/codegen.c`, las funciones `cg_fmt` y `cg_line` formatean en un buffer local `tmp[4096]` con `vsnprintf(tmp, sizeof(tmp), fmt, ap)` y luego pasan el valor de retorno `n` directamente a `cg_raw(g, tmp, (size_t)n)`. Como `vsnprintf` devuelve la cantidad de bytes que habría escrito sin truncamiento, cuando `n >= 4096` `cg_raw` lee fuera de los límites del arreglo de pila `tmp` (sobrelectura de pila) y emite basura en el C generado.

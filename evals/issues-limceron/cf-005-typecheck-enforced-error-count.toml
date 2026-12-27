@@ -1,5 +1,6 @@
 id = "cf-005-typecheck-enforced-error-count"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "typecheck_program calcula errores exigibles restando contadores de reporter"
 body = """
 En `src/typecheck.c`, `typecheck_program` determina si hubo errores exigibles restando los diagnósticos de los pases advisory (`guard_warnings + enum_warnings + own_warnings`) del total `reporter->count`. Este enfoque tiene dos fallos:

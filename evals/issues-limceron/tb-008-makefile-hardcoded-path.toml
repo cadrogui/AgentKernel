@@ -1,5 +1,6 @@
 id = "tb-008-makefile-hardcoded-path"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "El Makefile contiene una ruta absoluta de la máquina de un desarrollador"
 body = """
 El `Makefile` define una ruta absoluta ligada al directorio personal de un desarrollador para el target `poc-wasm`, lo que hace que el target falle o intente crear directorios fuera del repositorio en cualquier otra máquina.

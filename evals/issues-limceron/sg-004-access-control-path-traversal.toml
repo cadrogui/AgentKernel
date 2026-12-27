@@ -1,5 +1,6 @@
 id = "sg-004-access-control-path-traversal"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "Las reglas de ruta en access_control.c se evalúan sin normalizar: .. y enlaces simbólicos saltan la política"
 body = """
 En `runtime/access_control.c`, `acl_check_path` (invocada por `lcn_read_file_checked` y `lcn_write_file_checked`) aplica `acl_glob_match` directamente sobre la cadena de ruta recibida, sin normalizar segmentos `.` ni `..` y sin resolver enlaces simbólicos. Con una regla que solo permite `/tmp/v_sg004/allowed/**` y `default_deny = true`, una ruta con `..` (`/tmp/v_sg004/allowed/../secret.txt`) o un enlace simbólico dentro del directorio permitido que apunta hacia afuera coincide con el patrón `**` y atraviesa la política.

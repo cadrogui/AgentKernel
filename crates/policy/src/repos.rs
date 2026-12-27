@@ -82,7 +82,7 @@ impl RepoRegistry {
         }
         let mut repos = BTreeMap::new();
         for (name, raw) in file.repos {
-            if !valid_repo_name(&name) {
+            if !is_valid_repo_name(&name) {
                 return Err(ReposError::Invalid(format!(
                     "entrada {name:?}: nombre inválido (debe ser dueño/repo, ≤ {MAX_NAME_BYTES} bytes)"
                 )));
@@ -160,7 +160,9 @@ impl RepoRegistry {
     }
 }
 
-fn valid_repo_name(name: &str) -> bool {
+/// Valida un nombre de repositorio `dueño/repo` (regla única compartida entre `repos.toml` y
+/// los casos de evals).
+pub fn is_valid_repo_name(name: &str) -> bool {
     if name.len() > MAX_NAME_BYTES || !ak_domain::is_safe_project_field(name) {
         return false;
     }

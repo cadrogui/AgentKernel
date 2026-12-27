@@ -34,7 +34,10 @@ pub use import::{
     PAPERCLIP_TIMER_WAKE_REASON, import_captures_dir, import_stream_file, import_stream_json,
     load_sidecar, load_task_map, merge_runs_into_jsonl, resolve_finished_at,
 };
-pub use profile::{ClaudeKind, Profile};
+pub use profile::{
+    ClaudeKind, DEFAULT_SET, Profile, load_eval_repos_file, parse_eval_repos_toml,
+    resolve_contained_path,
+};
 pub use raw::{
     CaseOutcomeRecord, HeaderRecord, LocatedRecord, ModelTokenUsage, RAW_SCHEMA_VERSION, RawRecord,
     RawRunOutcome, RunRecord, SourceLoc, ValidatedRawDataset, load_raw_records, parse_jsonl_str,

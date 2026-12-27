@@ -1,5 +1,6 @@
 id = "cb-012-irgen-scope-loop-pop-unbalanced"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "irgen_scope_push e irgen_loop_push ignoran el exceso de profundidad mientras sus pop siempre desapilan"
 body = """
 En `src/ir_gen.c`, `irgen_scope_push` no hace nada cuando `scope_depth >= IR_GEN_MAX_SCOPE` (32), pero `irgen_scope_pop` decrementa `scope_depth` y restaura `var_count` siempre que `scope_depth > 0`. Ante más de 32 bloques anidados, los `pop` sobrantes deshacen los ámbitos exteriores y borran las variables declaradas antes del anidamiento, haciendo que su uso posterior falle la búsqueda y genere silenciosamente una constante `0`. El mismo desbalance ocurre entre `irgen_loop_push` (tope 16) e `irgen_loop_pop`.

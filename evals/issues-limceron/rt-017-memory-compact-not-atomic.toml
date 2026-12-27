@@ -1,5 +1,6 @@
 id = "rt-017-memory-compact-not-atomic"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "lcn_memory_compact borra entradas antes de insertar el resumen y sin transacción"
 body = """
 En `runtime/memory.c`, `lcn_memory_compact` selecciona las `n` entradas más antiguas de un agente/sesión, las borra una por una con `lcn_memory_delete` (ignorando su valor de retorno) y recién después intenta insertar la entrada de resumen con `lcn_memory_insert` (también ignorando su resultado), todo fuera de una transacción SQLite. Si la inserción del resumen falla (por ejemplo por disco lleno, restricción o base bloqueada), las `n` entradas originales ya fueron eliminadas permanentemente sin dejar ningún resumen y la función devuelve `count` como si la compactación hubiera tenido éxito.

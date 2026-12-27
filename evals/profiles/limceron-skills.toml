@@ -1,0 +1,24 @@
+# Perfil de experimento C-12 (palanca 1): skills de ingeniería (E10-S2, ADR-0065).
+# Compara contra `limceron-base` sobre el mismo set `evals/issues-limceron` (misma semilla).
+#
+# Estado de flags en `Profile` / `ak-worker` (T-30):
+#   Las skills por divulgación progresiva se declaran hoy en el rol (`[context] skills = [...]`
+#   en `roles/dev.toml` con `roles/skills/<nombre>/SKILL.md`), no mediante una variable `AK_*`
+#   del worker ni un override en `[role_profile]`. Mientras `Profile` no agregue un override
+#   de `[context]` (o un `roles_dir` variante aprobado en C-12), este perfil mantiene la
+#   configuración válida y parseable de base apuntando a `roles/` y `evals/repos/limceron.toml`
+#   (sin `publish_credential`).
+name = "limceron-skills"
+description = "Experimento C-12 palanca 1: skills de ingeniería sobre evals/issues-limceron (requiere activar [context] skills en el rol)"
+claude = "cli"
+seed = 20261220
+repeat = 1
+roles_dir = "roles"
+set = "evals/issues-limceron"
+repos_file = "evals/repos/limceron.toml"
+
+[flags]
+AK_SANDBOX = "docker"
+AK_SANDBOX_IMAGE = "ak-sandbox:dev"
+AK_SANDBOX_NETWORK = "ak-sandbox"
+AK_SANDBOX_PROXY = "http://ak-egress:3128"

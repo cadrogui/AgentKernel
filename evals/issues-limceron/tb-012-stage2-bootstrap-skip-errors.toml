@@ -1,5 +1,6 @@
 id = "tb-012-stage2-bootstrap-skip-errors"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "stage2-build y los scripts de bootstrap degradan fallos a SKIP o || true y devuelven éxito"
 body = """
 El target `stage2-build` del `Makefile` envuelve las ejecuciones de `stage1-parser` y `stage1-codegen` con `|| true`, convierte los fallos de parseo, generación de código o compilación C en mensajes `SKIP` e imprime el resumen final sin devolver código de error cuando `s2_fail > 0`. Así, `make stage2-build` (y `make bootstrap`) puede terminar con código 0 aunque ningún componente se haya construido o varios hayan fallado. De forma similar, `stage1/test_bootstrap.sh` sale con código 0 siempre que `built_count > 0` aunque otros componentes hayan fallado (`FAIL > 0`) o se hayan saltado.

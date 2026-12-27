@@ -1,5 +1,6 @@
 id = "cf-021-glob-match-exponential"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "glob_match tiene backtracking exponencial con varios comodines *"
 body = """
 En `src/typecheck.c`, la función `glob_match` (usada por `check_fetch_call` para evaluar patrones `path` y `host` de las reglas de `capability`) resuelve `*` y `**` mediante recursión sin memoización, probando todos los sufijos posibles. Ante un patrón con varios `*` que no coincide al final (por ejemplo, `/*a*a*a*a*a*a*a*a*b`) y una ruta de unas decenas de caracteres `'a'`, el tiempo de ejecución crece exponencialmente y cuelga el typechecker.

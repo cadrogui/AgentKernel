@@ -1,5 +1,6 @@
 id = "tb-001-build-gcc14"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "El build por defecto falla al compilar con gcc 14"
 body = """
 Al compilar el repositorio desde limpio con `make` usando gcc 14 (por ejemplo en Debian 13 con gcc 14.2), la compilación falla por varios errores y advertencias promovidas a error por las banderas por defecto del `Makefile`.

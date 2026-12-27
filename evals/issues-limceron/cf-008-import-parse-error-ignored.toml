@@ -1,5 +1,6 @@
 id = "cf-008-import-parse-error-ignored"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "Un import con errores de parseo se descarta y la compilación sigue con éxito"
 body = """
 En `src/main.c`, `resolve_imports` imprime un aviso por `stderr` y hace `continue` cuando un archivo importado tiene errores de parseo (`had_error || !imported`), no existe o falla al leerse, sin incrementar `imports->errors`. Además, `cmd_emit` ni siquiera comprueba `import_tracker.errors` tras llamar a `resolve_imports`. Como resultado, compilar o emitir un programa que importa un módulo con errores de sintaxis termina con éxito silenciosamente.

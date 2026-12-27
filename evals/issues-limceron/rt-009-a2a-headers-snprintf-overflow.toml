@@ -1,5 +1,6 @@
 id = "rt-009-a2a-headers-snprintf-overflow"
 role = "dev"
+repo = "limceron-lang/limceron"
 title = "a2a_build_headers acumula el retorno de snprintf sin acotar y desborda el buffer de pila"
 body = """
 En `runtime/a2a.c`, la función `a2a_build_headers` construye las cabeceras HTTP en un buffer local `buf[4096]` acumulando `pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, ...)` sin comprobar si `snprintf` truncó. Cuando el token de autenticación (`auth_token`) o las cabeceras personalizadas superan los 4096 bytes, `pos` excede `sizeof(buf)`, la siguiente llamada calcula `sizeof(buf) - pos` con subdesbordamiento de `size_t` y escribe fuera de los límites del buffer de pila. Además, `lcn_a2a_add_header` y `lcn_a2a_set_auth` aceptan caracteres CR/LF (`\\r`/`\\n`) sin validación, permitiendo inyección de cabeceras HTTP.
