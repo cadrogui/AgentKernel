@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -562,18 +563,35 @@ fn wrapper_preserves_stdout_exit_code_signals_and_survives_capture_failure() {
     assert!(probe.status.success());
     assert!(!probe_dir.exists());
 
-    // 5. Propagación de señal (SIGTERM sobre `hang` termina pronto).
+    // 5. Propagación de señal (SIGTERM sobre `hang` termina pronto y no deja nietos huérfanos).
     let hang_dir = tmp.path().join("hang-cap");
+    let hang_record = tmp.path().join("hang-record");
     let mut child = Command::new(&wrapper)
         .args(["--print", "--output-format", "stream-json", "--verbose"])
         .env("AK_BASELINE_REAL_CLAUDE", &fake_claude)
         .env("AK_BASELINE_CAPTURE_DIR", &hang_dir)
         .env("FAKE_CLAUDE_SCENARIO", "hang")
+        .env("FAKE_CLAUDE_RECORD", &hang_record)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(250));
+    let grandchild_file = hang_record.join("grandchild_pid");
+    let ready_deadline = Instant::now() + Duration::from_secs(3);
+    let grandchild_pid: i32 = loop {
+        if let Ok(raw) = std::fs::read_to_string(&grandchild_file)
+            && let Ok(parsed) = raw.trim().parse::<i32>()
+            && parsed > 0
+        {
+            break parsed;
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "el falso en escenario hang no escribió grandchild_pid a tiempo"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
     let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
     rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -588,6 +606,92 @@ fn wrapper_preserves_stdout_exit_code_signals_and_survives_capture_failure() {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(!status.success());
+    assert_eq!(
+        status.signal(),
+        Some(15),
+        "el envoltorio debe terminar por SIGTERM (status={status:?})"
+    );
+    let gc_pid = rustix::process::Pid::from_raw(grandchild_pid).unwrap();
+    let gc_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if rustix::process::test_kill_process(gc_pid).is_err() {
+            break;
+        }
+        assert!(
+            Instant::now() < gc_deadline,
+            "quedó el proceso nieto huérfano vivo (pid={grandchild_pid}) tras SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // 6. Salida normal con nieto reteniendo stdout (`background`) no bloquea ni trunca stdout.
+    let bg_dir = tmp.path().join("bg-cap");
+    let bg_record = tmp.path().join("bg-record");
+    let mut bg_child = Command::new(&wrapper)
+        .args(["--print", "--output-format", "stream-json", "--verbose"])
+        .env("AK_BASELINE_REAL_CLAUDE", &fake_claude)
+        .env("AK_BASELINE_CAPTURE_DIR", &bg_dir)
+        .env("FAKE_CLAUDE_SCENARIO", "background")
+        .env("FAKE_CLAUDE_RECORD", &bg_record)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let bg_deadline = Instant::now() + Duration::from_secs(5);
+    let bg_status = loop {
+        if let Some(st) = bg_child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            Instant::now() < bg_deadline,
+            "el envoltorio quedó colgado esperando a un nieto tras salida normal"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(bg_status.success());
+    // Limpiar el nieto del escenario `background` antes de leer stdout (el nieto solo heredó el pipe del hijo, no el del envoltorio).
+    if let Ok(raw) = std::fs::read_to_string(bg_record.join("grandchild_pid"))
+        && let Ok(parsed) = raw.trim().parse::<i32>()
+        && let Some(p) = rustix::process::Pid::from_raw(parsed)
+    {
+        let _ = rustix::process::kill_process(p, rustix::process::Signal::TERM);
+    }
+    let mut bg_stdout = Vec::new();
+    std::io::Read::read_to_end(bg_child.stdout.as_mut().unwrap(), &mut bg_stdout).unwrap();
+    assert_eq!(bg_stdout, direct.stdout);
+
+    // 7. Salida normal mayor que el buffer del pipe (~160 KiB) llega íntegra sin truncarse.
+    let big_script = tmp.path().join("big-stdout.sh");
+    std::fs::write(
+        &big_script,
+        "#!/bin/sh\nawk 'BEGIN { for (i = 0; i < 4096; i++) printf \"{\\\"i\\\":%04d,\\\"pad\\\":\\\"0123456789abcdef0123456789\\\"}\\n\", i }'\n",
+    )
+    .unwrap();
+    let mut bp = std::fs::metadata(&big_script).unwrap().permissions();
+    bp.set_mode(0o755);
+    std::fs::set_permissions(&big_script, bp).unwrap();
+    let big_direct = Command::new(&big_script)
+        .args(["--output-format", "stream-json"])
+        .output()
+        .unwrap();
+    assert!(big_direct.status.success());
+    assert!(big_direct.stdout.len() > 131_072);
+    let big_dir = tmp.path().join("big-cap");
+    let big_wrapped = Command::new(&wrapper)
+        .args(["--output-format", "stream-json"])
+        .env("AK_BASELINE_REAL_CLAUDE", &big_script)
+        .env("AK_BASELINE_CAPTURE_DIR", &big_dir)
+        .output()
+        .unwrap();
+    assert!(big_wrapped.status.success());
+    assert_eq!(big_wrapped.stdout, big_direct.stdout);
+    let big_jsonl = std::fs::read_dir(&big_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .expect("falta .jsonl de salida grande");
+    assert_eq!(std::fs::read(big_jsonl).unwrap(), big_direct.stdout);
 }
 
 #[test]

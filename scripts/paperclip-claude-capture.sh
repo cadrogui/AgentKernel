@@ -64,9 +64,9 @@ chmod 0700 "$capture_dir" 2>/dev/null || true
 exec perl -e '
 use strict;
 use warnings;
-use Fcntl qw(O_WRONLY O_CREAT O_TRUNC);
+use Fcntl qw(F_GETFL F_SETFL O_NONBLOCK O_WRONLY O_CREAT O_TRUNC);
 use POSIX qw(strftime :sys_wait_h);
-use Errno qw(EINTR);
+use Errno qw(EINTR EAGAIN EWOULDBLOCK);
 
 my ($capture_dir, $real_claude, @cmd_args) = @ARGV;
 
@@ -143,23 +143,84 @@ if (!sysopen($cap_fh, $stream_path, O_WRONLY | O_CREAT | O_TRUNC, 0600)) {
   write_meta($meta_path, $started_at, undef, undef);
 }
 
+sub set_nonblock {
+  my ($fh) = @_;
+  my $flags = fcntl($fh, F_GETFL, 0);
+  return unless defined $flags;
+  fcntl($fh, F_SETFL, $flags | O_NONBLOCK);
+}
+
+sub descendants_of {
+  my ($root_pid) = @_;
+  my $ps_bin = -x "/bin/ps" ? "/bin/ps" : "ps";
+  open(my $ps, "-|", $ps_bin, "-eo", "pid=,ppid=") or return ();
+  my %children;
+  while (my $line = <$ps>) {
+    if ($line =~ /^\s*(\d+)\s+(\d+)\s*$/) {
+      push @{ $children{$2} }, $1;
+    }
+  }
+  close($ps);
+  my @queue = ($root_pid);
+  my @desc;
+  my %seen = ($root_pid => 1);
+  while (@queue) {
+    my $cur = shift @queue;
+    for my $c (@{ $children{$cur} // [] }) {
+      next if $seen{$c}++;
+      push @desc, $c;
+      push @queue, $c;
+    }
+  }
+  return @desc;
+}
+
 pipe(my $rd, my $wr) or do {
   print STDERR "paperclip-claude-capture: aviso: pipe falló ($!); ejecutando directo\n";
   close($cap_fh) if $cap_ok;
   exec($real_claude, @cmd_args) or exit 127;
 };
 
-my $pid = fork();
-if (!defined $pid) {
-  print STDERR "paperclip-claude-capture: aviso: fork falló ($!); ejecutando directo\n";
+pipe(my $sig_rd, my $sig_wr) or do {
+  print STDERR "paperclip-claude-capture: aviso: pipe de señales falló ($!); ejecutando directo\n";
   close($rd);
   close($wr);
+  close($cap_fh) if $cap_ok;
+  exec($real_claude, @cmd_args) or exit 127;
+};
+set_nonblock($sig_rd);
+set_nonblock($sig_wr);
+
+my @pending_sigs;
+my $pid;
+
+$SIG{CHLD} = sub {
+  syswrite($sig_wr, "C", 1);
+};
+for my $sig (qw(INT TERM HUP)) {
+  $SIG{$sig} = sub {
+    push @pending_sigs, $sig;
+    syswrite($sig_wr, "S", 1);
+  };
+}
+
+$pid = fork();
+if (!defined $pid) {
+  print STDERR "paperclip-claude-capture: aviso: fork falló ($!); ejecutando directo\n";
+  $SIG{$_} = "DEFAULT" for qw(INT TERM HUP CHLD);
+  close($rd);
+  close($wr);
+  close($sig_rd);
+  close($sig_wr);
   close($cap_fh) if $cap_ok;
   exec($real_claude, @cmd_args) or exit 127;
 }
 
 if ($pid == 0) {
+  $SIG{$_} = "DEFAULT" for qw(INT TERM HUP CHLD);
   close($rd);
+  close($sig_rd);
+  close($sig_wr);
   close($cap_fh) if $cap_ok;
   open(STDOUT, ">&", $wr) or exit 127;
   close($wr);
@@ -170,25 +231,13 @@ if ($pid == 0) {
 
 close($wr);
 binmode(STDOUT);
+set_nonblock($rd);
 
-for my $sig (qw(INT TERM HUP)) {
-  $SIG{$sig} = sub {
-    kill($sig, $pid);
-  };
-}
-
-my $buf = "";
-while (1) {
-  my $n = sysread($rd, $buf, 8192);
-  if (!defined $n) {
-    next if $!{EINTR};
-    last;
-  }
-  last if $n == 0;
-
+sub forward_chunk {
+  my ($buf_ref, $n) = @_;
   my $off = 0;
   while ($off < $n) {
-    my $w = syswrite(STDOUT, $buf, $n - $off, $off);
+    my $w = syswrite(STDOUT, $$buf_ref, $n - $off, $off);
     if (!defined $w) {
       next if $!{EINTR};
       last;
@@ -199,7 +248,7 @@ while (1) {
   if ($cap_ok) {
     my $coff = 0;
     while ($coff < $n) {
-      my $cw = syswrite($cap_fh, $buf, $n - $coff, $coff);
+      my $cw = syswrite($cap_fh, $$buf_ref, $n - $coff, $coff);
       if (!defined $cw) {
         next if $!{EINTR};
         print STDERR "paperclip-claude-capture: aviso: error al escribir captura ($!); la corrida sigue\n";
@@ -211,21 +260,114 @@ while (1) {
     }
   }
 }
+
+sub forward_pending_signals {
+  while (@pending_sigs) {
+    my $sig = shift @pending_sigs;
+    my @desc = descendants_of($pid);
+    kill($sig, @desc, $pid);
+  }
+}
+
+my $buf = "";
+my $child_done = 0;
+my $status = 0;
+my $rd_eof = 0;
+
+while (!$child_done && !$rd_eof) {
+  forward_pending_signals();
+
+  my $w = waitpid($pid, WNOHANG);
+  if ($w == $pid || $w == -1) {
+    $status = ($w == $pid) ? $? : 0;
+    $child_done = 1;
+    last;
+  }
+
+  my $rin = "";
+  vec($rin, fileno($rd), 1) = 1;
+  vec($rin, fileno($sig_rd), 1) = 1;
+  my $nfound = select(my $rout = $rin, undef, undef, undef);
+  if ($nfound < 0) {
+    next if $!{EINTR};
+    last;
+  }
+
+  if (vec($rout, fileno($sig_rd), 1)) {
+    my $junk = "";
+    while (1) {
+      my $sn = sysread($sig_rd, $junk, 64);
+      last if !defined($sn) || $sn == 0;
+    }
+  }
+
+  if (vec($rout, fileno($rd), 1)) {
+    while (1) {
+      my $n = sysread($rd, $buf, 8192);
+      if (!defined $n) {
+        next if $!{EINTR};
+        last if $!{EAGAIN} || $!{EWOULDBLOCK};
+        $rd_eof = 1;
+        last;
+      }
+      if ($n == 0) {
+        $rd_eof = 1;
+        last;
+      }
+      forward_chunk(\$buf, $n);
+    }
+  }
+}
+
+# Drenar cualquier byte ya encolado en el pipe tras la salida del hijo (sin bloquear si un nieto retiene stdout).
+if (!$rd_eof) {
+  while (1) {
+    my $n = sysread($rd, $buf, 8192);
+    if (!defined $n) {
+      next if $!{EINTR};
+      last if $!{EAGAIN} || $!{EWOULDBLOCK};
+      last;
+    }
+    last if $n == 0;
+    forward_chunk(\$buf, $n);
+  }
+}
+
+# Si el hijo cerró stdout antes de terminar, seguimos esperando su salida y propagando señales.
+while (!$child_done) {
+  forward_pending_signals();
+
+  my $w = waitpid($pid, WNOHANG);
+  if ($w == $pid || $w == -1) {
+    $status = ($w == $pid) ? $? : 0;
+    $child_done = 1;
+    last;
+  }
+
+  my $rin = "";
+  vec($rin, fileno($sig_rd), 1) = 1;
+  my $nfound = select(my $rout = $rin, undef, undef, undef);
+  if ($nfound < 0) {
+    next if $!{EINTR};
+    last;
+  }
+
+  if (vec($rout, fileno($sig_rd), 1)) {
+    my $junk = "";
+    while (1) {
+      my $sn = sysread($sig_rd, $junk, 64);
+      last if !defined($sn) || $sn == 0;
+    }
+  }
+}
+
 close($rd);
+close($sig_rd);
+close($sig_wr);
 if ($cap_ok) {
   if (!close($cap_fh)) {
     print STDERR "paperclip-claude-capture: aviso: error al cerrar captura ($!)\n";
   }
-}
-
-my $status;
-while (1) {
-  my $w = waitpid($pid, 0);
-  if ($w == -1 && $!{EINTR}) {
-    next;
-  }
-  $status = $?;
-  last;
 }
 
 my $finished_at = utc_now();
@@ -234,7 +376,7 @@ write_meta($meta_path, $started_at, $finished_at, $exit_code);
 
 if ($status & 127) {
   my $sig = $status & 127;
-  $SIG{$sig} = "DEFAULT";
+  $SIG{$_} = "DEFAULT" for qw(INT TERM HUP CHLD);
   kill($sig, $$);
   exit(128 + $sig);
 }
