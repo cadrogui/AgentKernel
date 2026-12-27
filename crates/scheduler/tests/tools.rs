@@ -804,3 +804,190 @@ async fn window_cap_does_not_reset_on_interleaved_non_tool_run_and_ages_out_afte
         (IssueState::Blocked, None, Some("tool_limit".into()))
     );
 }
+
+/// RH-21 (B1 + N1): carreras paralelas entre `pause_issue` / `cancel_issue` y
+/// `complete_tool_job` / `expire_tool_jobs` sobre el mismo issue nunca producen deadlock (`40P01`)
+/// y siempre dejan estado consistente (`tool_jobs` terminal e `issues` acorde). Además verifica
+/// N1: `issues::pause` directo rechaza `AwaitingTool` con `StoreError::Invalid`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn concurrent_pause_or_cancel_with_complete_or_expire_never_deadlocks(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let s = scheduler(&app);
+    let tenant_id = tenant();
+
+    // N1: `issues::pause` directo rechaza `AwaitingTool` para no dejar `tool_jobs` viva.
+    let guard_issue = issue_from_event(&app, tenant_id).await;
+    let (_, guard_tool) =
+        delegate(&s, &app, Duration::from_secs(600), Duration::from_secs(60)).await;
+    {
+        let mut op_conn = pool.acquire().await.unwrap();
+        let err = issues::pause(&mut op_conn, guard_issue, issues::PauseReason::Manual)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::Invalid(_)),
+            "issues::pause debe rechazar AwaitingTool con StoreError::Invalid: {err:?}"
+        );
+    }
+    assert_eq!(
+        issue_state(&app, guard_issue).await.0,
+        IssueState::AwaitingTool
+    );
+    assert_eq!(tool(&app, guard_tool).await.state, ToolJobState::Queued);
+    // Cancelamos `guard_issue` para sacarlo de la cola antes de las carreras paralelas.
+    {
+        let mut op_conn = pool.acquire().await.unwrap();
+        assert_eq!(
+            issues::cancel_awaiting_tool(
+                &mut op_conn,
+                tenant_id,
+                guard_issue,
+                &HumanId::new("ana"),
+                &json!({}),
+            )
+            .await
+            .unwrap(),
+            IssueState::Blocked
+        );
+    }
+
+    // B1: 24 carreras paralelas cubriendo las 4 combinaciones (pause/cancel × complete/expire).
+    for iter in 0..24 {
+        let issue = issue_from_event(&app, tenant_id).await;
+        let (leased, tool_id) =
+            delegate(&s, &app, Duration::from_secs(600), Duration::from_secs(60)).await;
+        assert_eq!(leased.issue_id, issue);
+        assert!(s.start_tool_job(tool_id, WORKER).await.unwrap());
+
+        let is_cancel = iter % 2 == 1;
+        let is_expire = (iter / 2) % 2 == 1;
+        if is_expire {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("ALTER TABLE tool_jobs DISABLE TRIGGER tool_jobs_guard")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE tool_jobs SET expires_at = now() - interval '1 second' WHERE id = $1",
+            )
+            .bind(tool_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query("ALTER TABLE tool_jobs ENABLE TRIGGER tool_jobs_guard")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let b1 = std::sync::Arc::clone(&barrier);
+        let b2 = std::sync::Arc::clone(&barrier);
+        let op_pool = pool.clone();
+        let sched = s.clone();
+
+        let human_fut = async move {
+            let mut conn = op_pool.acquire().await.unwrap();
+            b1.wait().await;
+            if is_cancel {
+                issues::cancel_awaiting_tool(
+                    &mut conn,
+                    tenant_id,
+                    issue,
+                    &HumanId::new("ana"),
+                    &json!({ "iter": iter }),
+                )
+                .await
+            } else {
+                issues::pause_manual(
+                    &mut conn,
+                    tenant_id,
+                    issue,
+                    &HumanId::new("ana"),
+                    &json!({ "iter": iter }),
+                )
+                .await
+            }
+        };
+
+        let worker_fut = async move {
+            b2.wait().await;
+            if is_expire {
+                sched
+                    .expire_tool_jobs()
+                    .await
+                    .map(|ids| ids.contains(&tool_id))
+            } else {
+                sched
+                    .complete_tool_job(tool_id, WORKER, &completed(0))
+                    .await
+            }
+        };
+
+        let (human_res, worker_res) = tokio::join!(human_fut, worker_fut);
+
+        if let Err(ref err) = human_res {
+            assert_ne!(
+                sqlstate(err).as_deref(),
+                Some("40P01"),
+                "deadlock en operación humana (iter {iter}): {err:?}"
+            );
+        }
+        let worker_won = match worker_res {
+            Ok(won) => won,
+            Err(SchedulerError::Store(ref err)) => {
+                assert_ne!(
+                    sqlstate(err).as_deref(),
+                    Some("40P01"),
+                    "deadlock en worker/expire (iter {iter}): {err:?}"
+                );
+                panic!("error inesperado en worker/expire (iter {iter}): {err:?}");
+            }
+            Err(err) => panic!("error inesperado en worker/expire (iter {iter}): {err:?}"),
+        };
+
+        let t = tool(&app, tool_id).await;
+        assert!(
+            t.state.is_terminal(),
+            "tool_job quedó vivo tras carrera (iter {iter}): {t:?}"
+        );
+        let (st, requeue, block) = issue_state(&app, issue).await;
+        if is_cancel {
+            if worker_won {
+                let err = human_res.unwrap_err();
+                assert_eq!(sqlstate(&err).as_deref(), Some("23514"));
+                assert_eq!(st, IssueState::Queued);
+                assert_eq!(requeue.as_deref(), Some("tool_completed"));
+                assert_eq!(block, None);
+                // Sacamos este issue de la cola para que la siguiente iteración delegue el suyo.
+                let mut op_conn = pool.acquire().await.unwrap();
+                issues::pause_manual(
+                    &mut op_conn,
+                    tenant_id,
+                    issue,
+                    &HumanId::new("ana"),
+                    &json!({ "cleanup": iter }),
+                )
+                .await
+                .unwrap();
+            } else {
+                assert_eq!(human_res.unwrap(), IssueState::Blocked);
+                assert_eq!(st, IssueState::Blocked);
+                assert_eq!(requeue, None);
+                assert_eq!(block.as_deref(), Some("human_cancel"));
+                assert_eq!(t.state, ToolJobState::Lost);
+            }
+        } else {
+            // `pause_issue` acepta tanto `awaiting_tool` (si ganó primero) como `queued` (si
+            // `complete`/`expire` cerró antes y reencoló). En ambos casos queda `paused`.
+            assert_eq!(human_res.unwrap(), IssueState::Paused);
+            assert_eq!(st, IssueState::Paused);
+            assert_eq!(requeue.as_deref(), Some("tool_completed"));
+            assert_eq!(block, None);
+            if !worker_won {
+                assert_eq!(t.state, ToolJobState::Lost);
+            }
+        }
+    }
+}

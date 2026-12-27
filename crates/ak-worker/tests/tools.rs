@@ -1012,3 +1012,101 @@ async fn human_pause_and_cancel_kill_running_tool_and_never_resurrect_issue(pool
         Some(ak_store::issues::BlockReason::HumanCancel)
     );
 }
+
+/// RH-21 (B2): si una herramienta larga sobre un repo clonado deja cambios parciales y un humano
+/// pausa el issue mientras corre, `external_cancel` descarta el resultado sin avanzar
+/// `refs/heads/ak/issue-<id>` en el espejo bare y el wake tras reanudar ve el árbol limpio.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn external_pause_discards_dirty_tree_without_advancing_mirror(pool: PgPool) {
+    let origin = tempfile::tempdir().unwrap();
+    let repos_dir = tempfile::tempdir().unwrap();
+    init_origin_repo(origin.path());
+    let mut s = setup("success", None);
+    s.config.halt_poll_interval = Duration::from_millis(50);
+    let toml = format!(
+        "[repos.\"acme/demo\"]\norigin = \"{}\"\ndefault_branch = \"main\"\n",
+        origin.path().display()
+    );
+    s.config.repos = ak_policy::repos::RepoRegistry::parse(&toml).unwrap();
+    s.config.repos_dir = Some(repos_dir.path().to_path_buf());
+
+    let marker_dir = tempfile::tempdir().unwrap();
+    let dirty_marker = marker_dir.path().join("dirty_written");
+    let cmd = format!(
+        "echo sucio-parcial > sucio.txt && touch '{}' && sleep 30",
+        dirty_marker.display()
+    );
+
+    let id = new_issue_with_repo(&pool, "tool pausada con arbol sucio", Some("acme/demo")).await;
+    let mut w = worker(&pool, s.config.clone()).await;
+    let (_lease, tool_job, tip_before) =
+        delegate_on_cloned_repo(&pool, &mut w, &s, "acme/demo", &cmd).await;
+
+    let tick = w.tick().await.unwrap();
+    assert_eq!(tick.tools_live, 1);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !dirty_marker.exists() {
+        assert!(Instant::now() < deadline, "la herramienta no dejó su hito");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Pausa humana mientras la herramienta ya ensució el workdir y sigue viva.
+    {
+        let mut op = pool.acquire().await.unwrap();
+        let st = ak_store::issues::pause_manual(
+            &mut op,
+            ak_domain::TenantId::INTERNAL,
+            id,
+            &ak_domain::HumanId::new("ana"),
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, IssueState::Paused);
+    }
+
+    let kill_start = Instant::now();
+    let idle_reports = w.run_until_idle().await.unwrap();
+    assert!(
+        kill_start.elapsed() < Duration::from_secs(5),
+        "el worker no cortó la herramienta tras pause_issue ({:?})",
+        kill_start.elapsed()
+    );
+    assert!(idle_reports.is_empty());
+
+    let t = tool(&pool, tool_job).await;
+    assert_eq!(t.state, ToolJobState::Lost);
+    assert_eq!(t.saved_commit, None);
+
+    // El espejo bare NO avanzó la rama del issue con `sucio.txt`.
+    let mirror = repos_dir.path().join("acme").join("demo.git");
+    let branch = format!("refs/heads/{}", ak_worker::repo::issue_branch_name(id));
+    let tip_after = git_ok(&mirror, &["--git-dir=.", "rev-parse", &branch]);
+    assert_eq!(
+        tip_after, tip_before,
+        "el espejo no debe avanzar tras un corte externo"
+    );
+
+    // Al reanudar, el clon fresco del wake no contiene `sucio.txt`.
+    {
+        let mut op = pool.acquire().await.unwrap();
+        let st = ak_store::issues::resume_manual(
+            &mut op,
+            ak_domain::TenantId::INTERNAL,
+            id,
+            &ak_domain::HumanId::new("ana"),
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, IssueState::Queued);
+    }
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1, "un wake tras reanudar: {reports:?}");
+    let wake_workdir = RunPaths::new(s.workspaces.path(), reports[0].run_id).workdir;
+    assert!(
+        !wake_workdir.join("sucio.txt").exists(),
+        "el clon del wake siguiente no debe heredar sucio.txt"
+    );
+}

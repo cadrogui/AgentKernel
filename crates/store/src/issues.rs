@@ -772,6 +772,11 @@ pub async fn pause(
     reason: PauseReason,
 ) -> Result<IssueState, StoreError> {
     let issue = get_for_update(conn, id).await?;
+    if issue.state == IssueState::AwaitingTool {
+        return Err(StoreError::Invalid(
+            "pausar desde awaiting_tool es de pause_issue (issues::pause_manual)",
+        ));
+    }
     let next = issue.state.apply(IssueEvent::Pause)?;
     sqlx::query(
         "UPDATE issues SET state = $2::issue_state, pause_reason = $3::issue_pause_reason,

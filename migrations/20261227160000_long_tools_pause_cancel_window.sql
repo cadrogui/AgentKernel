@@ -49,12 +49,57 @@ DECLARE
     v public.issues%ROWTYPE;
     t public.tool_jobs%ROWTYPE;
     v_closed public.tool_jobs%ROWTYPE;
+    v_closed_jobs public.tool_jobs[] := ARRAY[]::public.tool_jobs[];
+    v_locked_ids uuid[];
+    v_attempt integer;
 BEGIN
     PERFORM public.manual_pause_check_args(p_human, p_via);
-    SELECT * INTO v FROM public.issues WHERE id = p_issue_id FOR UPDATE;
-    IF NOT FOUND OR v.tenant_id <> p_tenant_id THEN
-        RAISE EXCEPTION 'no existe el issue %', p_issue_id USING ERRCODE = 'no_data_found';
-    END IF;
+    -- Orden global de candados: `tool_jobs` (ordenado por `id`) -> `issues` -> `event_seq` al
+    -- final (ADR-0014). Evita deadlock AB-BA con `complete_tool_job`,
+    -- `complete_tool_job_save_failed`, `expire_tool_jobs` y `lose_worker_tool_jobs`.
+    -- Si entra una delegación nueva (`leased -> awaiting_tool`) entre el paso 1 y el paso 2, la
+    -- revalidación `FOR UPDATE NOWAIT` la bloquea sin esperar o aborta la subtransacción
+    -- (soltando también el lock de `issues`) y reintenta de forma acotada.
+    FOR v_attempt IN 1..5 LOOP
+        BEGIN
+            v_locked_ids := ARRAY[]::uuid[];
+            FOR t IN
+                SELECT * FROM public.tool_jobs j
+                WHERE j.issue_id = p_issue_id
+                  AND j.tenant_id = p_tenant_id
+                  AND j.state IN ('queued', 'running')
+                ORDER BY j.id
+                FOR UPDATE
+            LOOP
+                v_locked_ids := array_append(v_locked_ids, t.id);
+            END LOOP;
+
+            SELECT * INTO v FROM public.issues WHERE id = p_issue_id FOR UPDATE;
+            IF NOT FOUND OR v.tenant_id <> p_tenant_id THEN
+                RAISE EXCEPTION 'no existe el issue %', p_issue_id USING ERRCODE = 'no_data_found';
+            END IF;
+
+            FOR t IN
+                SELECT * FROM public.tool_jobs j
+                WHERE j.issue_id = p_issue_id
+                  AND j.tenant_id = p_tenant_id
+                  AND j.state IN ('queued', 'running')
+                  AND NOT (j.id = ANY (v_locked_ids))
+                ORDER BY j.id
+                FOR UPDATE NOWAIT
+            LOOP
+                v_locked_ids := array_append(v_locked_ids, t.id);
+            END LOOP;
+
+            EXIT;
+        EXCEPTION WHEN lock_not_available THEN
+            IF v_attempt = 5 THEN
+                RAISE;
+            END IF;
+            PERFORM pg_catalog.pg_sleep(0.01 * v_attempt);
+        END;
+    END LOOP;
+
     IF v.state NOT IN ('queued', 'awaiting_tool') THEN
         RAISE EXCEPTION 'el issue % no está en cola ni esperando herramienta (estado %)',
             p_issue_id, v.state USING ERRCODE = 'check_violation';
@@ -62,22 +107,15 @@ BEGIN
     IF v.state = 'awaiting_tool' THEN
         FOR t IN
             SELECT * FROM public.tool_jobs j
-            WHERE j.issue_id = p_issue_id AND j.state IN ('queued', 'running')
-            FOR UPDATE
+            WHERE j.id = ANY (v_locked_ids) AND j.state IN ('queued', 'running')
+            ORDER BY j.id
         LOOP
             UPDATE public.tool_jobs
             SET state = 'lost',
                 detail = 'issue pausado por humano'
             WHERE id = t.id
             RETURNING * INTO v_closed;
-            PERFORM public.tool_job_event(v_closed, 'tool.completed', jsonb_build_object(
-                'status', v_closed.state, 'exit_code', v_closed.exit_code,
-                'summary_lines', v_closed.summary_lines, 'log_ref', v_closed.log_ref,
-                'log_bytes', v_closed.log_bytes, 'log_truncated', v_closed.log_truncated,
-                'recall_hash', v_closed.recall_hash, 'detail', v_closed.detail,
-                'saved_commit', v_closed.saved_commit,
-                'duration_secs', CASE WHEN v_closed.started_at IS NULL THEN NULL
-                    ELSE round(extract(epoch FROM v_closed.ended_at - v_closed.started_at))::bigint END));
+            v_closed_jobs := array_append(v_closed_jobs, v_closed);
         END LOOP;
         -- Conservamos `requeue_reason = 'tool_completed'` mientras dura la pausa para que, al
         -- reanudar con `resume_issue`, el issue vuelva a `queued` siendo accionable y el próximo
@@ -90,6 +128,18 @@ BEGIN
         UPDATE public.issues SET state = 'paused', pause_reason = 'manual', updated_at = now()
         WHERE id = p_issue_id;
     END IF;
+
+    -- Eventos al final tras todas las mutaciones (`event_seq` siempre último, ADR-0014).
+    FOREACH v_closed IN ARRAY v_closed_jobs LOOP
+        PERFORM public.tool_job_event(v_closed, 'tool.completed', jsonb_build_object(
+            'status', v_closed.state, 'exit_code', v_closed.exit_code,
+            'summary_lines', v_closed.summary_lines, 'log_ref', v_closed.log_ref,
+            'log_bytes', v_closed.log_bytes, 'log_truncated', v_closed.log_truncated,
+            'recall_hash', v_closed.recall_hash, 'detail', v_closed.detail,
+            'saved_commit', v_closed.saved_commit,
+            'duration_secs', CASE WHEN v_closed.started_at IS NULL THEN NULL
+                ELSE round(extract(epoch FROM v_closed.ended_at - v_closed.started_at))::bigint END));
+    END LOOP;
     PERFORM public.append_event(
         gen_random_uuid(), v.tenant_id, 'internal', 'issue.paused',
         'issue.paused:' || p_issue_id || ':' || gen_random_uuid(), v.correlation_id, now(),
@@ -115,26 +165,75 @@ DECLARE
     v public.issues%ROWTYPE;
     t public.tool_jobs%ROWTYPE;
     v_closed public.tool_jobs%ROWTYPE;
+    v_closed_jobs public.tool_jobs[] := ARRAY[]::public.tool_jobs[];
+    v_locked_ids uuid[];
+    v_attempt integer;
 BEGIN
     PERFORM public.manual_pause_check_args(p_human, p_via);
-    SELECT * INTO v FROM public.issues WHERE id = p_issue_id FOR UPDATE;
-    IF NOT FOUND OR v.tenant_id <> p_tenant_id THEN
-        RAISE EXCEPTION 'no existe el issue %', p_issue_id USING ERRCODE = 'no_data_found';
-    END IF;
+    -- Mismo orden global de candados que `pause_issue`: `tool_jobs` -> `issues` -> `event_seq`.
+    FOR v_attempt IN 1..5 LOOP
+        BEGIN
+            v_locked_ids := ARRAY[]::uuid[];
+            FOR t IN
+                SELECT * FROM public.tool_jobs j
+                WHERE j.issue_id = p_issue_id
+                  AND j.tenant_id = p_tenant_id
+                  AND j.state IN ('queued', 'running')
+                ORDER BY j.id
+                FOR UPDATE
+            LOOP
+                v_locked_ids := array_append(v_locked_ids, t.id);
+            END LOOP;
+
+            SELECT * INTO v FROM public.issues WHERE id = p_issue_id FOR UPDATE;
+            IF NOT FOUND OR v.tenant_id <> p_tenant_id THEN
+                RAISE EXCEPTION 'no existe el issue %', p_issue_id USING ERRCODE = 'no_data_found';
+            END IF;
+
+            FOR t IN
+                SELECT * FROM public.tool_jobs j
+                WHERE j.issue_id = p_issue_id
+                  AND j.tenant_id = p_tenant_id
+                  AND j.state IN ('queued', 'running')
+                  AND NOT (j.id = ANY (v_locked_ids))
+                ORDER BY j.id
+                FOR UPDATE NOWAIT
+            LOOP
+                v_locked_ids := array_append(v_locked_ids, t.id);
+            END LOOP;
+
+            EXIT;
+        EXCEPTION WHEN lock_not_available THEN
+            IF v_attempt = 5 THEN
+                RAISE;
+            END IF;
+            PERFORM pg_catalog.pg_sleep(0.01 * v_attempt);
+        END;
+    END LOOP;
+
     IF v.state <> 'awaiting_tool' THEN
         RAISE EXCEPTION 'el issue % no espera una herramienta (estado %)',
             p_issue_id, v.state USING ERRCODE = 'check_violation';
     END IF;
     FOR t IN
         SELECT * FROM public.tool_jobs j
-        WHERE j.issue_id = p_issue_id AND j.state IN ('queued', 'running')
-        FOR UPDATE
+        WHERE j.id = ANY (v_locked_ids) AND j.state IN ('queued', 'running')
+        ORDER BY j.id
     LOOP
         UPDATE public.tool_jobs
         SET state = 'lost',
             detail = 'issue cancelado por humano'
         WHERE id = t.id
         RETURNING * INTO v_closed;
+        v_closed_jobs := array_append(v_closed_jobs, v_closed);
+    END LOOP;
+    UPDATE public.issues
+    SET state = 'blocked', block_reason = 'human_cancel',
+        requeue_reason = NULL, updated_at = now()
+    WHERE id = p_issue_id;
+
+    -- Eventos al final tras todas las mutaciones (`event_seq` siempre último, ADR-0014).
+    FOREACH v_closed IN ARRAY v_closed_jobs LOOP
         PERFORM public.tool_job_event(v_closed, 'tool.completed', jsonb_build_object(
             'status', v_closed.state, 'exit_code', v_closed.exit_code,
             'summary_lines', v_closed.summary_lines, 'log_ref', v_closed.log_ref,
@@ -144,10 +243,6 @@ BEGIN
             'duration_secs', CASE WHEN v_closed.started_at IS NULL THEN NULL
                 ELSE round(extract(epoch FROM v_closed.ended_at - v_closed.started_at))::bigint END));
     END LOOP;
-    UPDATE public.issues
-    SET state = 'blocked', block_reason = 'human_cancel',
-        requeue_reason = NULL, updated_at = now()
-    WHERE id = p_issue_id;
     PERFORM public.append_event(
         gen_random_uuid(), v.tenant_id, 'internal', 'issue.blocked',
         'issue.blocked:' || p_issue_id || ':' || gen_random_uuid(), v.correlation_id, now(),
