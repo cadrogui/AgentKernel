@@ -40,6 +40,14 @@ pub enum Routed {
     Unresolved(String),
 }
 
+/// Resultado de validar el perfil del plan de reintento (`handoff.retry.profile`) contra
+/// retiros y tabla de precios (RH-28, ADR-0072).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetryProfileCheck {
+    Eligible,
+    Ineligible { model: String, why: Ineligibility },
+}
+
 fn profile_options(role: &Role) -> Vec<ProfileOption> {
     role.profiles
         .iter()
@@ -210,6 +218,47 @@ impl ModelRouter {
             "name": fallback,
             "reason": "model_unavailable",
             "router": {"unresolved": message, "table": self.digest},
+        })
+    }
+
+    /// Comprueba que el perfil pedido por el plan de reintento (`handoff.retry.profile`) no use
+    /// un modelo retirado ni sin precio (RH-28, ADR-0072).
+    pub async fn check_retry_profile(
+        &self,
+        conn: &mut PgConnection,
+        role: &Role,
+        profile: &str,
+        prices: &PriceTable,
+        now: DateTime<Utc>,
+    ) -> Result<RetryProfileCheck, WorkerError> {
+        let model = role
+            .profile(profile)
+            .map(|p| p.spec().model.clone())
+            .unwrap_or_default();
+        let retired = store::retired_models(conn, now.date_naive()).await?;
+        Ok(match ineligibility(&model, prices, &retired) {
+            None => RetryProfileCheck::Eligible,
+            Some(why) => RetryProfileCheck::Ineligible { model, why },
+        })
+    }
+
+    /// `runs.profile` de una corrida cuyo perfil del plan de reintento no es elegible (retirado
+    /// o sin precio, RH-28).
+    pub fn record_retry_unavailable(
+        &self,
+        profile: &str,
+        model: &str,
+        why: Ineligibility,
+    ) -> Value {
+        json!({
+            "name": profile,
+            "model": model,
+            "reason": "model_unavailable",
+            "router": {
+                "retry_profile": profile,
+                "why": why.as_str(),
+                "table": self.digest,
+            },
         })
     }
 

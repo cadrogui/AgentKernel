@@ -7,14 +7,21 @@ mod common;
 mod fake_anthropic;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use ak_domain::{
-    CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource, IssueState, RawRef,
-    RunId, Subject, TenantId,
+    ApprovalState, CanonicalEvent, CorrelationId, DedupeKey, EventId, EventKind, EventSource,
+    IssueId, IssueState, RawRef, RunId, Subject, TenantId,
 };
 use ak_scheduler::JobOutcome;
 use ak_store::PgPool;
-use common::{drivers_fixtures, issue, new_issue, setup, worker, write_role};
+use ak_store::approvals::{self, Decision};
+use ak_store::{api_keys, issues, runs};
+use common::{
+    app_pool, decide_as_human, drivers_fixtures, issue, new_issue, setup, worker, write_role,
+};
 use fake_anthropic::{FakeAnthropic, Reply};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -657,4 +664,281 @@ async fn experiment_arms_are_routed_with_their_own_profiles(pool: PgPool) {
         2,
         "16 issues deberían caer en los dos brazos: {seen:?}"
     );
+}
+
+/// RH-28: el perfil del plan de reintento (`handoff.retry.profile`) se valida contra retiros de
+/// modelos cuando el router enruta el rol: retirado → rechazado (`model_unavailable`, sin lanzar);
+/// activo (o postergado) → aceptado.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn retry_profile_is_validated_against_model_retirements(pool: PgPool) {
+    let policies = policies_with_api_key();
+    load_catalog(&pool, policies.path()).await;
+    let api_hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_api = Arc::clone(&api_hits);
+    let api = FakeAnthropic::start(SECRET, move |_, _| {
+        hits_for_api.fetch_add(1, Ordering::SeqCst);
+        Reply::text("Listo.\nAK-STATUS: done")
+    });
+    let r = routed("api_529", "[roles.dev]\n");
+    write_role(&r.setup.roles, ROLE_WITH_API_FALLBACK);
+    let mut config = r.setup.config.clone();
+    config.policies_dir = policies.path().to_path_buf();
+    config
+        .static_credentials
+        .set("AK_CRED_ANTHROPIC_API", SECRET);
+    config.own_loop = ak_drivers::OwnLoopConfig {
+        enabled: true,
+        api_url: api.url.clone(),
+        tool_timeout_secs: 20,
+        ..ak_drivers::OwnLoopConfig::default()
+    };
+
+    // Caso 1: primera corrida falla con 529 (plan de reintento apunta a `dev-loop`, modelo MEDIUM);
+    // antes del reintento se retira MEDIUM → el reintento se rechaza cerrado sin lanzar.
+    let retired_issue = new_issue(&pool, "Reintento con modelo retirado", None, 3).await;
+    let mut w = worker(&pool, config.clone()).await;
+
+    let first = w.tick().await.unwrap().runs[0].clone();
+    assert!(
+        matches!(
+            first.job_outcome,
+            Some(JobOutcome::ProviderUnavailable { .. })
+        ),
+        "{:?}",
+        first.job_outcome
+    );
+    retire(&pool, MEDIUM, EventSource::Internal).await;
+    sqlx::query("UPDATE jobs SET not_before = now() - interval '1 second' WHERE state = 'queued'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let second = w.tick().await.unwrap().runs[0].clone();
+    assert_eq!(second.job_outcome, Some(JobOutcome::ModelUnavailable));
+    let blocked = issue(&pool, retired_issue).await;
+    assert_eq!(blocked.state, IssueState::Blocked);
+    assert_eq!(
+        blocked.block_reason,
+        Some(ak_store::issues::BlockReason::ModelUnavailable)
+    );
+    let p = profile(&pool, second.run_id).await;
+    assert_eq!(p["name"], "dev-loop");
+    assert_eq!(p["model"], MEDIUM);
+    assert_eq!(p["reason"], "model_unavailable");
+    assert_eq!(p["router"]["retry_profile"], "dev-loop");
+    assert_eq!(p["router"]["why"], "retired");
+    assert_eq!(
+        api_hits.load(Ordering::SeqCst),
+        0,
+        "no debía invocar la API con un modelo retirado"
+    );
+    let zero_entries: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ledger_entries WHERE run_id = $1 AND weighted_tokens = 0",
+    )
+    .bind(second.run_id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(zero_entries, 1);
+
+    // Caso 2: retiro postergado (modelo activo) → el perfil del plan de reintento es aceptado.
+    retire_on(&pool, MEDIUM, EventSource::Internal, "2099-01-01", false).await;
+    let active_issue = new_issue(&pool, "Reintento con modelo activo", None, 3).await;
+
+    let third = w.tick().await.unwrap().runs[0].clone();
+    assert!(
+        matches!(
+            third.job_outcome,
+            Some(JobOutcome::ProviderUnavailable { .. })
+        ),
+        "{:?}",
+        third.job_outcome
+    );
+    sqlx::query("UPDATE jobs SET not_before = now() - interval '1 second' WHERE state = 'queued'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let fourth = w.tick().await.unwrap().runs[0].clone();
+    assert_eq!(fourth.job_outcome, Some(JobOutcome::Completed));
+    assert_eq!(
+        profile(&pool, fourth.run_id).await,
+        json!({"name": "dev-loop"})
+    );
+    assert_eq!(providers(&pool, fourth.run_id).await, ["anthropic_api"]);
+    assert!(api_hits.load(Ordering::SeqCst) >= 1);
+    assert_eq!(issue(&pool, active_issue).await.state, IssueState::Done);
+}
+
+async fn reopen_issue_as_human(pool: &PgPool, id: IssueId, comment: Option<&str>) {
+    let admin = ak_store::connect_with(
+        ak_store::admin_options_for(&pool.connect_options()).unwrap(),
+        1,
+    )
+    .await
+    .unwrap();
+    let prefix: String = sqlx::query_scalar("SELECT substr(md5(random()::text), 1, 16)")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let secret = prefix.repeat(4);
+    let sha: String = sqlx::query_scalar("SELECT encode(sha256(convert_to($1, 'UTF8')), 'hex')")
+        .bind(&secret)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let mut admin_conn = admin.acquire().await.unwrap();
+    api_keys::create(
+        &mut admin_conn,
+        &api_keys::NewApiKey {
+            tenant_id: TenantId::INTERNAL,
+            prefix: prefix.clone(),
+            secret_sha256: sha,
+            owner: "mikel".into(),
+            label: "test-reopen-rh28".into(),
+            scopes: vec!["operate".into()],
+        },
+    )
+    .await
+    .unwrap();
+    let app = app_pool(pool).await;
+    let mut tx = app.begin().await.unwrap();
+    issues::reopen_with_key(&mut tx, id, &prefix, &secret, comment)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// RH-28: una corrida que termina `model_unavailable` sin invocar al modelo NO consume la
+/// aprobación R3 del issue; el reintento posterior con un modelo elegible SÍ la consume y luego no
+/// puede reutilizarse.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn model_unavailable_preserves_r3_approval_until_an_eligible_run_executes(pool: PgPool) {
+    let r = routed("success", "[roles.dev]\n");
+    let issue_id = new_issue(&pool, "Acción R3 sin modelo disponible", None, 3).await;
+
+    // Dejamos una aprobación R3 válida (`approved`) sobre el issue.
+    let hash = "b".repeat(64);
+    let approval_id = {
+        let app = app_pool(&pool).await;
+        let sched = ak_scheduler::Scheduler::new(
+            app.clone(),
+            ak_scheduler::SchedulerConfig::new(ak_scheduler::LeaseConfig {
+                ttl: Duration::from_secs(60),
+                grace: Duration::from_secs(10),
+            }),
+            ak_telemetry::Metrics::new().unwrap(),
+        );
+        sched.schedule_actionable().await.unwrap();
+        let lease = sched
+            .checkout(&ak_scheduler::WorkerId::new("prep-rh28"))
+            .await
+            .unwrap()
+            .expect("job listo");
+        sched.start_run(&lease).await.unwrap();
+        {
+            let mut conn = app.acquire().await.unwrap();
+            runs::set_handoff(
+                &mut conn,
+                lease.run_id,
+                &json!({ "summary": "acción R3 pendiente" }),
+            )
+            .await
+            .unwrap();
+        }
+        let req = ak_scheduler::ApprovalRequest {
+            env: "dev".into(),
+            tool: "Bash".into(),
+            input: json!({ "command": "terraform apply" }),
+            subject: "terraform apply".into(),
+            risk_reason: "terraform_apply".into(),
+            artifact_hash: hash.clone(),
+            confirm_text: None,
+            summary: json!({ "preview": "terraform apply" }),
+            timeout: Duration::from_secs(3600),
+        };
+        let (_, aid) = sched.finish_awaiting_approval(&lease, &req).await.unwrap();
+        decide_as_human(&pool, aid, Decision::Approve, &hash).await;
+        aid
+    };
+    assert_eq!(issue(&pool, issue_id).await.state, IssueState::Queued);
+
+    // Retiramos todos los modelos del router: la corrida termina `model_unavailable` sin lanzarse.
+    for model in [SMALL, MEDIUM, LARGE] {
+        retire(&pool, model, EventSource::Internal).await;
+    }
+    let mut w = worker(&pool, r.setup.config.clone()).await;
+    let _ = std::fs::remove_file(r.setup.record.path().join("argv"));
+
+    let unavailable = w.tick().await.unwrap().runs[0].clone();
+    assert_eq!(unavailable.job_outcome, Some(JobOutcome::ModelUnavailable));
+    assert!(
+        !r.setup.record.path().join("argv").exists(),
+        "la CLI no debía lanzarse en model_unavailable"
+    );
+    let blocked = issue(&pool, issue_id).await;
+    assert_eq!(blocked.state, IssueState::Blocked);
+    assert_eq!(
+        blocked.block_reason,
+        Some(ak_store::issues::BlockReason::ModelUnavailable)
+    );
+
+    // La aprobación R3 sigue `approved`, sin `consumed_run_id` ni evento `approval.consumed`.
+    {
+        let mut conn = pool.acquire().await.unwrap();
+        let appr = approvals::get(&mut conn, TenantId::INTERNAL, approval_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(appr.state, ApprovalState::Approved);
+        assert_eq!(appr.consumed_run_id, None);
+        assert_eq!(appr.consumed_at, None);
+        let usable = approvals::usable_for_issue(&mut conn, issue_id)
+            .await
+            .unwrap();
+        assert_eq!(usable.len(), 1);
+        assert_eq!(usable[0].id, approval_id);
+        let consumed_events: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE kind = 'approval.consumed' AND payload->>'approval_id' = $1",
+        )
+        .bind(approval_id.as_uuid().to_string())
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        assert_eq!(consumed_events, 0);
+    }
+
+    // Se posterga el retiro del modelo grande y un humano reabre el issue: ahora SÍ corre el modelo
+    // y SÍ consume la aprobación R3, dejándola inutilizable para cualquier corrida posterior.
+    retire_on(&pool, LARGE, EventSource::Internal, "2099-01-01", false).await;
+    reopen_issue_as_human(&pool, issue_id, Some("Modelo disponible nuevamente")).await;
+
+    let executed = w.tick().await.unwrap().runs[0].clone();
+    assert_eq!(executed.job_outcome, Some(JobOutcome::Completed));
+    assert_eq!(argv_model(r.setup.record.path()), LARGE);
+    assert_eq!(issue(&pool, issue_id).await.state, IssueState::Done);
+
+    let mut conn = pool.acquire().await.unwrap();
+    let appr = approvals::get(&mut conn, TenantId::INTERNAL, approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(appr.state, ApprovalState::Consumed);
+    assert_eq!(appr.consumed_run_id, Some(executed.run_id));
+    assert!(appr.consumed_at.is_some());
+    assert!(
+        approvals::usable_for_issue(&mut conn, issue_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "una aprobación consumida no puede volver a usarse"
+    );
+    let consumed_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE kind = 'approval.consumed' AND payload->>'approval_id' = $1",
+    )
+    .bind(approval_id.as_uuid().to_string())
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(consumed_events, 1);
 }
