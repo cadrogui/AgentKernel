@@ -2271,16 +2271,6 @@ impl Worker {
         // Experimento A/B del rol (E13-S2, ADR-0073): el brazo sale del hash del issue, queda en la
         // corrida y, si no es `control`, la corrida usa el rol del brazo.
         let role = self.assign_arm(&lease).await?.unwrap_or(role);
-        // Aprobación R3 concedida (E6-S3): se entrega a esta corrida y a ninguna otra (un solo
-        // uso, ADR-0062). Antes de compilar (L2 dice qué se aprobó), de pedir credenciales y de
-        // escribir `pep.json`, que salen de esto y no de `approved`.
-        let claimed = {
-            let mut conn = self.pool.acquire().await?;
-            approvals::claim_for_run(&mut conn, lease.run_id).await?
-        };
-        if let Some(a) = claimed.first() {
-            tracing::info!(run_id = %lease.run_id, issue_id = %lease.issue_id, approval_id = %a.id, "aprobación R3 entregada a la corrida");
-        }
         // Eventos que cubre este job (router y coalescing, E2-S1/E2-S2): van a L2.
         let updates = {
             let mut conn = self.pool.acquire().await?;
@@ -2289,8 +2279,9 @@ impl Worker {
         // Perfil: el del failover a la API si el checkout lo asignó (E4-S7, ya marcado en
         // `runs.profile` con el motivo); si no, el que pidió el plan de reintento de la corrida
         // anterior del issue, si el rol lo declara y no es el perfil API (QA E4-S7: la API solo
-        // por failover); si no, el que elige el router de modelos si la tabla lista el rol
-        // (E11-S2, ADR-0072); si no, el primero (ADR-0030; la fábrica rechaza un primero API).
+        // por failover; validado contra retiros si el router enruta el rol, RH-28); si no, el que
+        // elige el router de modelos si la tabla lista el rol (E11-S2, ADR-0072); si no, el
+        // primero (ADR-0030; la fábrica rechaza un primero API).
         let now = self.scheduler.current_time().await?;
         let (profile_name, failover_mismatch, model_unavailable) = {
             let mut conn = self.pool.acquire().await?;
@@ -2317,6 +2308,46 @@ impl Worker {
                     match (retry, &self.model_router) {
                         // El reintento del proveedor manda: el cambio de perfil (y de
                         // proveedor) tras una falla transitoria es del plan, en este wake nuevo.
+                        // Con el router encendido sobre el rol, el perfil del plan también se
+                        // valida contra retiros y precios (RH-28, ADR-0072).
+                        (Some(name), Some(router)) if router.routes(&role.name) => {
+                            match router
+                                .check_retry_profile(
+                                    &mut conn,
+                                    &role,
+                                    &name,
+                                    &self.writer.prices,
+                                    now,
+                                )
+                                .await?
+                            {
+                                model_router::RetryProfileCheck::Eligible => {
+                                    runs::set_profile(&mut conn, lease.run_id, &name).await?;
+                                    (name, None, None)
+                                }
+                                model_router::RetryProfileCheck::Ineligible { model, why } => {
+                                    let message = format!(
+                                        "el perfil del plan de reintento {name:?} ({model}) no es elegible ({})",
+                                        why.as_str()
+                                    );
+                                    tracing::error!(
+                                        run_id = %lease.run_id,
+                                        issue_id = %lease.issue_id,
+                                        profile = %name,
+                                        model = %model,
+                                        why = why.as_str(),
+                                        "router de modelos: el perfil del plan de reintento no es elegible; la corrida no se lanza"
+                                    );
+                                    ak_store::model_routing::set_routed_profile(
+                                        &mut conn,
+                                        lease.run_id,
+                                        &router.record_retry_unavailable(&name, &model, why),
+                                    )
+                                    .await?;
+                                    (name, None, Some(message))
+                                }
+                            }
+                        }
                         (None, Some(router)) if router.routes(&role.name) => {
                             match router
                                 .route(
@@ -2374,6 +2405,20 @@ impl Worker {
             }
         };
         let routing_failed = model_unavailable.is_some();
+        // Aprobación R3 concedida (E6-S3): se entrega a esta corrida y a ninguna otra (un solo
+        // uso, ADR-0062). Después de elegir el perfil para que una corrida que no llega a
+        // lanzarse por `model_unavailable` (RH-28) no la consuma, y antes de compilar (L2 dice
+        // qué se aprobó), de pedir credenciales y de escribir `pep.json`, que salen de esto y no
+        // de `approved`.
+        let claimed = if routing_failed {
+            Vec::new()
+        } else {
+            let mut conn = self.pool.acquire().await?;
+            approvals::claim_for_run(&mut conn, lease.run_id).await?
+        };
+        if let Some(a) = claimed.first() {
+            tracing::info!(run_id = %lease.run_id, issue_id = %lease.issue_id, approval_id = %a.id, "aprobación R3 entregada a la corrida");
+        }
         // Resume vs handoff (E4-S4, ADR-0051): antes de compilar, porque el handoff entra en L2
         // solo si la sesión es nueva.
         let session = self.plan_session(&lease, &profile_name).await?;
