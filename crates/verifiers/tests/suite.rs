@@ -38,6 +38,7 @@ fn deps(base_url: &str) -> SuiteDeps {
         slo: None,
         credentials: None,
         deploys: None,
+        canary_locks: None,
     }
 }
 
@@ -1854,6 +1855,7 @@ fn deps_with_sources(
         slo: None,
         credentials: None,
         deploys: None,
+        canary_locks: None,
     }
 }
 

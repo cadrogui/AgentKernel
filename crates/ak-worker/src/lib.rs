@@ -846,6 +846,7 @@ impl Worker {
                     as Arc<dyn ak_verifiers::VerifierCredentials>
             }),
             deploys: Some(Arc::new(canary::EventRecorder(scheduler.clone()))),
+            canary_locks: Some(Arc::new(canary::StoreCanaryLocks(scheduler.clone()))),
         };
         let tool_ctx = tools::ToolContext {
             pool: pool.clone(),
@@ -1091,6 +1092,22 @@ impl Worker {
         let lost = self.scheduler.reap_stale_verifications().await?;
         if !lost.is_empty() {
             tracing::warn!(issues = lost.len(), "verificaciones sin worker cerradas");
+        }
+        let recovered_canaries = canary::recover_stale_canaries(
+            &self.scheduler,
+            &self.worker_id,
+            &self.launcher,
+            &self.config.sandbox,
+            &self.config.workspaces_dir,
+            &self.config.agent_env,
+            &self.suite_deps,
+        )
+        .await?;
+        if recovered_canaries > 0 {
+            tracing::warn!(
+                canaries = recovered_canaries,
+                "canarios sin worker revertidos y cerrados"
+            );
         }
         // Herramientas largas (E3-S4): lo que nadie informó a tiempo se da por perdido (y
         // despierta a su issue); lo que espera lugar arranca.

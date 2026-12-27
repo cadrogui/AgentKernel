@@ -1,17 +1,23 @@
 //! Puertos del canary (E8-S2, ADR-0058) del lado del worker: Prometheus (el cliente de los
 //! objetivos, ADR-0026), el broker de credenciales y el registro de cada deploy en el log.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use ak_domain::RunId;
-use ak_scheduler::Scheduler;
-use ak_scheduler::deploys::DeployEvent;
+use ak_drivers::{Launcher, Mount, SandboxEnv};
+use ak_scheduler::deploys::{CanaryLockOutcome, CanaryLockParams, DeployEvent};
 use ak_scheduler::objectives::Prometheus;
+use ak_scheduler::{Scheduler, WorkerId};
 use ak_verifiers::{
-    BoxFuture, CredentialPhase, DeployOutcome, DeployRecorder, DeployReport, SloSource,
-    VerifierCredentials, VerifierSecret,
+    BoxFuture, CanaryBasePin, CanaryCheck, CanaryLock, CanaryLockAcquire, CanaryLockClose,
+    CanaryLockRequest, CanaryPlatform, CheckResult, CredentialPhase, DeployOutcome, DeployRecorder,
+    DeployReport, FailReason, SandboxExec, SloSource, SuiteDeps, VerifierCredentials,
+    VerifierSecret,
 };
+
+use crate::config::SandboxMode;
 
 /// Vida pedida para la credencial que fija la revisión antes de la corrida: se usa una vez, en
 /// segundos, y se revoca enseguida.
@@ -123,4 +129,194 @@ impl DeployRecorder for EventRecorder {
             }
         })
     }
+}
+
+/// Candado por deployment en Postgres (RH-26): dos canarios del mismo deployment no corren a la
+/// vez entre workers, y la base fijada queda persistida para recuperación si el worker muere.
+pub(crate) struct StoreCanaryLocks(pub Scheduler);
+
+impl CanaryLock for StoreCanaryLocks {
+    fn acquire<'a>(
+        &'a self,
+        req: &'a CanaryLockRequest,
+    ) -> BoxFuture<'a, Result<CanaryLockAcquire, String>> {
+        Box::pin(async move {
+            let params = CanaryLockParams {
+                run_id: req.run_id,
+                verifier_name: req.verifier.clone(),
+                platform: req.platform.to_owned(),
+                server: req.server.clone(),
+                namespace: req.namespace.clone(),
+                deployment: req.deployment.clone(),
+                credential: req.credential.clone(),
+                ca_data: req.ca_data.clone(),
+                pinned_revision: req.pinned_revision,
+                pinned_hash: req.pinned_hash.clone(),
+                rollout_timeout_secs: req.rollout_timeout_secs,
+                timeout_secs: req.timeout_secs,
+            };
+            match self.0.acquire_canary_lock(&params).await {
+                Ok(true) => Ok(CanaryLockAcquire::Acquired),
+                Ok(false) => Ok(CanaryLockAcquire::Busy),
+                Err(err) => Err(err.to_string()),
+            }
+        })
+    }
+
+    fn release<'a>(
+        &'a self,
+        run_id: RunId,
+        verifier: &'a str,
+        outcome: CanaryLockClose,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let mapped = match outcome {
+                CanaryLockClose::Healthy => CanaryLockOutcome::Healthy,
+                CanaryLockClose::RolledBack => CanaryLockOutcome::RolledBack,
+                CanaryLockClose::RollbackFailed => CanaryLockOutcome::RollbackFailed,
+                CanaryLockClose::Released => CanaryLockOutcome::Released,
+            };
+            self.0
+                .release_canary_lock(run_id, verifier, mapped)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+/// Recuperación de canarios huérfanos (RH-26): cuando un worker muere en medio de la ventana
+/// canary, el barrido reclama la fila vencida, ejecuta el rollback idempotente verificando el
+/// `pod-template-hash` fijado, registra el evento `deploy.*` y cierra la verificación liberando
+/// el candado del deployment.
+pub(crate) async fn recover_stale_canaries(
+    scheduler: &Scheduler,
+    worker_id: &WorkerId,
+    launcher: &Arc<dyn Launcher>,
+    sandbox_mode: &SandboxMode,
+    workspaces_dir: &Path,
+    agent_env: &SandboxEnv,
+    suite_deps: &SuiteDeps,
+) -> Result<usize, ak_scheduler::SchedulerError> {
+    let mut recovered = 0usize;
+    let max_per_tick = scheduler.config().batch_size.max(1);
+    for _ in 0..max_per_tick {
+        let Some(claimed) = scheduler.claim_stale_canary_rollback(worker_id).await? else {
+            break;
+        };
+        let workdir = workspaces_dir.join(format!("canary-recover-{}", claimed.run_id));
+        let _ = std::fs::create_dir_all(&workdir);
+        let (cwd, mounts, env) = match sandbox_mode {
+            SandboxMode::Host => {
+                let mut env = SandboxEnv::new();
+                if let Some(path) = agent_env.get("PATH") {
+                    env.set("PATH", path);
+                } else if let Ok(path) = std::env::var("PATH") {
+                    env.set("PATH", path);
+                }
+                (workdir.clone(), Vec::new(), env)
+            }
+            SandboxMode::Docker(_) => (
+                PathBuf::from("/workspace"),
+                vec![Mount {
+                    host: workdir.clone(),
+                    target: "/workspace".into(),
+                    read_only: false,
+                }],
+                SandboxEnv::new(),
+            ),
+        };
+        let sandbox = SandboxExec::new(
+            Arc::clone(launcher),
+            claimed.run_id,
+            cwd,
+            mounts,
+            env,
+            SandboxEnv::new(),
+        );
+        let check = CanaryCheck {
+            name: claimed.verifier_name.clone(),
+            platform: CanaryPlatform::Kubernetes,
+            namespace: claimed.namespace.clone(),
+            deployment: claimed.deployment.clone(),
+            server: claimed.server.clone(),
+            ca_data: claimed.ca_data.clone(),
+            credential: claimed.credential.clone(),
+            rollout_timeout: Duration::from_secs(claimed.rollout_timeout_secs),
+            window: Duration::from_secs(0),
+            interval: Duration::from_secs(1),
+            slo: Vec::new(),
+            timeout: Duration::from_secs(claimed.timeout_secs),
+            slo_source: None,
+            credentials: suite_deps.credentials.clone(),
+            recorder: suite_deps.deploys.clone(),
+            locks: None,
+        };
+        let pinned = CanaryBasePin {
+            revision: claimed.pinned_revision,
+            pod_template_hash: claimed.pinned_hash.clone(),
+        };
+        let (ok, detail) = check
+            .recover_rollback_with_credentials(&sandbox, &pinned)
+            .await;
+        let _ = std::fs::remove_dir_all(&workdir);
+        let reason = if ok {
+            FailReason::VerificationLost
+        } else {
+            FailReason::RollbackFailed
+        };
+        let check_result = CheckResult::fail(
+            &claimed.verifier_name,
+            "canary",
+            reason,
+            serde_json::json!({
+                "platform": claimed.platform,
+                "namespace": claimed.namespace,
+                "deployment": claimed.deployment,
+                "pinned_revision": claimed.pinned_revision,
+                "pinned_hash": claimed.pinned_hash,
+                "outcome": if ok { "rolled_back" } else { "rollback_failed" },
+                "rolled_back": ok,
+                "recovered_from_worker": claimed.previous_worker_id,
+                "recovery_worker": worker_id.as_str(),
+                "rollback": detail,
+            }),
+        );
+        let verdict = serde_json::json!({
+            "passed": false,
+            "checks": [check_result],
+        });
+        match scheduler
+            .complete_canary_rollback(
+                claimed.run_id,
+                claimed.issue_id,
+                &claimed.verifier_name,
+                worker_id,
+                ok,
+                &verdict,
+            )
+            .await
+        {
+            Ok(state) => {
+                tracing::warn!(
+                    issue_id = %claimed.issue_id,
+                    run_id = %claimed.run_id,
+                    deployment = %claimed.deployment,
+                    rolled_back = ok,
+                    issue_state = ?state,
+                    "canary huérfano recuperado y cerrado"
+                );
+                recovered += 1;
+            }
+            Err(err) => {
+                tracing::error!(
+                    issue_id = %claimed.issue_id,
+                    run_id = %claimed.run_id,
+                    error = %err,
+                    "no se pudo cerrar el canary recuperado"
+                );
+            }
+        }
+    }
+    Ok(recovered)
 }

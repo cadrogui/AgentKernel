@@ -27,8 +27,9 @@ use ak_drivers::RunOutcome;
 use serde::{Deserialize, Serialize};
 
 pub use canary::{
-    CanaryCheck, CredentialPhase, DeployOutcome, DeployRecorder, DeployReport, SloSource,
-    VerifierCredentials, VerifierSecret,
+    CanaryBasePin, CanaryCheck, CanaryLock, CanaryLockAcquire, CanaryLockClose, CanaryLockRequest,
+    CredentialPhase, DeployOutcome, DeployRecorder, DeployReport, SloSource, VerifierCredentials,
+    VerifierSecret,
 };
 pub use checks::{BasePin, BasePins, CommandCheck, DiffCheck};
 pub use findings::{
@@ -424,6 +425,8 @@ pub struct SuiteDeps {
     pub credentials: Option<Arc<dyn VerifierCredentials>>,
     /// Registro de cada deploy observado por un canary (eventos `deploy.*`).
     pub deploys: Option<Arc<dyn DeployRecorder>>,
+    /// Candado por deployment del canary (RH-26). Sin fuente, un canary falla cerrado.
+    pub canary_locks: Option<Arc<dyn CanaryLock>>,
 }
 
 /// Composite: los verificadores de un rol (y del issue) más las obligaciones de la política.
@@ -529,6 +532,7 @@ impl Suite {
                         slo_source: deps.slo.clone(),
                         credentials: deps.credentials.clone(),
                         recorder: deps.deploys.clone(),
+                        locks: deps.canary_locks.clone(),
                     }),
                     VerifierSpec::Findings {
                         name,

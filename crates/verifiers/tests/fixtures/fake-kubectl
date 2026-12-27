@@ -1,12 +1,16 @@
 #!/bin/sh
-# kubectl FALSO de los tests del canary (E8-S2, ADR-0058). Nunca habla con un clúster: el
+# kubectl FALSO de los tests del canary (E8-S2, ADR-0058, RH-26). Nunca habla con un clúster: el
 # estado del deployment vive en archivos de <dir>/state, al lado de <dir>/bin/kubectl.
 #   token        token esperado en el kubeconfig (si no está, "Unauthorized")
-#   revision     revisión actual del deployment
+#   revision     revisión actual del deployment (o `dep.<name>.revision` para múltiples deployments)
+#   hash.<rev>   `pod-template-hash` de la revisión `<rev>` (por defecto `rev<rev>hash`)
 #   unavailable  réplicas no disponibles (por defecto 0)
 #   status_exit  exit de `rollout status` (por defecto 0)
 #   undo_fail    si existe, `rollout undo` falla
+#   undo_wrong_hash si existe, `rollout undo` deja el deployment con ese `pod-template-hash`
 #   get_fail     si existe, `get` falla
+#   rs_fail      si existe, `get replicasets` falla
+#   rs_empty     si existe, `get replicasets` devuelve lista vacía
 #   leak_token   si existe, `get` falla imprimiendo el token en stderr (prueba la redacción)
 #   json_token   si existe, `get` imprime un JSON con el token donde va un número
 #   bump_after_first_get  si existe, el primer `get` sube la revisión al terminar (el deploy
@@ -40,9 +44,34 @@ if ! grep -q "token: \"$want\"" "${KUBECONFIG:-/nonexistent}" 2>/dev/null; then
 fi
 shift
 echo "$*" >> "$st/calls.log"
-rev=$(cat "$st/revision")
+
+rev_file_for() {
+    if [ -f "$st/dep.$1.revision" ]; then
+        printf '%s' "$st/dep.$1.revision"
+    else
+        printf '%s' "$st/revision"
+    fi
+}
+
+hash_for() {
+    dep="$1"
+    r="$2"
+    if [ -f "$st/dep.$dep.hash.$r" ]; then
+        cat "$st/dep.$dep.hash.$r"
+    elif [ -f "$st/hash.$r" ]; then
+        cat "$st/hash.$r"
+    elif [ -f "$st/hash" ]; then
+        cat "$st/hash"
+    else
+        printf 'rev%shash' "$r"
+    fi
+}
+
 case "$1 $2" in
     "get deployment/"*)
+        dep="${2#deployment/}"
+        rf=$(rev_file_for "$dep")
+        rev=$(cat "$rf")
         if [ -f "$st/leak_token" ]; then
             echo "error: token rechazado: $want" >&2
             exit 1
@@ -58,11 +87,49 @@ case "$1 $2" in
         fi
         un=$(cat "$st/unavailable" 2>/dev/null || echo 0)
         av=$((3 - un))
-        printf '{"metadata":{"name":"api","generation":%s,"annotations":{"deployment.kubernetes.io/revision":"%s"}},"spec":{"replicas":3},"status":{"observedGeneration":%s,"replicas":3,"updatedReplicas":3,"availableReplicas":%s,"unavailableReplicas":%s}}\n' \
-            "$rev" "$rev" "$rev" "$av" "$un"
+        printf '{"metadata":{"name":"%s","generation":%s,"annotations":{"deployment.kubernetes.io/revision":"%s"}},"spec":{"replicas":3},"status":{"observedGeneration":%s,"replicas":3,"updatedReplicas":3,"availableReplicas":%s,"unavailableReplicas":%s}}\n' \
+            "$dep" "$rev" "$rev" "$rev" "$av" "$un"
         if [ -f "$st/bump_after_first_get" ]; then
+            # `bump_after_first_get` se dispara después de que `pin` leyó tanto el deployment como
+            # el ReplicaSet, o al leer por primera vez el deployment (guardamos el hash de `rev`).
+            h=$(hash_for "$dep" "$rev")
+            printf '%s' "$h" > "$st/hash.$rev"
+            touch "$st/.pending_bump"
             rm -f "$st/bump_after_first_get"
-            echo $((rev + 1)) > "$st/revision"
+        fi
+        ;;
+    "get replicasets"|"get rs")
+        if [ -f "$st/rs_fail" ]; then
+            echo "error: cannot list replicasets" >&2
+            exit 1
+        fi
+        if [ -f "$st/rs_empty" ]; then
+            printf '{"apiVersion":"apps/v1","kind":"List","items":[]}\n'
+            exit 0
+        fi
+        deps=$(cat "$st/deployments" 2>/dev/null || echo "api")
+        printf '{"apiVersion":"apps/v1","kind":"List","items":['
+        first=1
+        for dep in $deps; do
+            rf=$(rev_file_for "$dep")
+            rev=$(cat "$rf")
+            h=$(hash_for "$dep" "$rev")
+            if [ "$first" = 0 ]; then
+                printf ','
+            fi
+            first=0
+            printf '{"metadata":{"name":"%s-%s","annotations":{"deployment.kubernetes.io/revision":"%s"},"labels":{"pod-template-hash":"%s"},"ownerReferences":[{"kind":"Deployment","name":"%s"}]}}' \
+                "$dep" "$h" "$rev" "$h" "$dep"
+        done
+        printf ']}\n'
+        if [ -f "$st/.pending_bump" ]; then
+            rm -f "$st/.pending_bump"
+            rev=$(cat "$st/revision")
+            next=$((rev + 1))
+            echo "$next" > "$st/revision"
+            if [ ! -f "$st/hash.$next" ]; then
+                printf 'rev%shash' "$next" > "$st/hash.$next"
+            fi
         fi
         ;;
     "rollout status")
@@ -78,9 +145,28 @@ case "$1 $2" in
             echo "error: undo rechazado" >&2
             exit 1
         fi
-        echo $((rev + 1)) > "$st/revision"
+        dep="${3#deployment/}"
+        rf=$(rev_file_for "$dep")
+        rev=$(cat "$rf")
+        target=""
+        for arg in "$@"; do
+            case "$arg" in
+                --to-revision=*) target="${arg#--to-revision=}" ;;
+            esac
+        done
+        next=$((rev + 1))
+        if [ -f "$st/undo_wrong_hash" ]; then
+            wrong=$(cat "$st/undo_wrong_hash")
+            printf '%s' "$wrong" > "$st/hash.$next"
+            printf '%s' "$wrong" > "$st/dep.$dep.hash.$next"
+        elif [ -n "$target" ]; then
+            th=$(hash_for "$dep" "$target")
+            printf '%s' "$th" > "$st/hash.$next"
+            printf '%s' "$th" > "$st/dep.$dep.hash.$next"
+        fi
+        echo "$next" > "$rf"
         rm -f "$st/unavailable"
-        echo "deployment.apps/api rolled back"
+        echo "deployment.apps/$dep rolled back"
         ;;
     *)
         echo "kubectl falso: comando no soportado: $*" >&2

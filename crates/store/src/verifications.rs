@@ -345,6 +345,8 @@ pub async fn lock_stale(
          WHERE i.state = 'verifying'
            AND r.ended_at IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM verifications v WHERE v.run_id = r.id)
+           AND NOT EXISTS (SELECT 1 FROM canary_deployments c
+                           WHERE c.run_id = r.id AND c.state IN ('active', 'rollback_pending'))
            AND COALESCE(l.lease_until, r.ended_at) < $1
          ORDER BY COALESCE(l.lease_until, r.ended_at), i.id
          LIMIT $2
@@ -383,4 +385,251 @@ pub async fn obligations(
     .bind(correlation_id.as_uuid())
     .fetch_all(conn)
     .await?)
+}
+
+// --- RH-26: candado por deployment y recuperación de canarios huérfanos -------------------------
+
+/// Estado terminal al cerrar un candado canary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanaryLockState {
+    Healthy,
+    RolledBack,
+    RollbackFailed,
+    Released,
+}
+
+impl CanaryLockState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::RolledBack => "rolled_back",
+            Self::RollbackFailed => "rollback_failed",
+            Self::Released => "released",
+        }
+    }
+}
+
+/// Parámetros para tomar el candado de un deployment canary.
+#[derive(Debug, Clone)]
+pub struct CanaryLockSpec<'a> {
+    pub run_id: RunId,
+    pub issue_id: IssueId,
+    pub verifier_name: &'a str,
+    pub platform: &'a str,
+    pub server: &'a str,
+    pub namespace: &'a str,
+    pub deployment: &'a str,
+    pub credential: &'a str,
+    pub ca_data: Option<&'a str>,
+    pub pinned_revision: i64,
+    pub pinned_hash: &'a str,
+    pub rollout_timeout_secs: i64,
+    pub timeout_secs: i64,
+}
+
+/// Canary cuyo worker murió en medio de la ventana y debe revertirse antes de liberar el candado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleCanaryRollback {
+    pub id: Uuid,
+    pub run_id: RunId,
+    pub issue_id: IssueId,
+    pub verifier_name: String,
+    pub platform: String,
+    pub server: String,
+    pub namespace: String,
+    pub deployment: String,
+    pub credential: String,
+    pub ca_data: Option<String>,
+    pub pinned_revision: u64,
+    pub pinned_hash: String,
+    pub rollout_timeout_secs: u64,
+    pub timeout_secs: u64,
+    pub previous_worker_id: Option<String>,
+}
+
+/// Toma el candado del deployment para `run_id` + `verifier_name`. Devuelve `true` si se adquirió
+/// o `false` si otro canary está activo o pendiente de rollback sobre el mismo deployment.
+pub async fn acquire_canary_lock(
+    conn: &mut PgConnection,
+    spec: &CanaryLockSpec<'_>,
+) -> Result<bool, StoreError> {
+    let rows = sqlx::query(
+        "INSERT INTO canary_deployments (
+             tenant_id, run_id, issue_id, verifier_name, platform, server, namespace, deployment,
+             credential, ca_data, pinned_revision, pinned_hash, rollout_timeout_secs, timeout_secs,
+             state
+         )
+         SELECT r.tenant_id, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'active'
+         FROM runs r
+         WHERE r.id = $1
+         ON CONFLICT (tenant_id, platform, server, namespace, deployment)
+             WHERE state IN ('active', 'rollback_pending')
+         DO NOTHING",
+    )
+    .bind(spec.run_id.as_uuid())
+    .bind(spec.issue_id.as_uuid())
+    .bind(spec.verifier_name)
+    .bind(spec.platform)
+    .bind(spec.server)
+    .bind(spec.namespace)
+    .bind(spec.deployment)
+    .bind(spec.credential)
+    .bind(spec.ca_data)
+    .bind(spec.pinned_revision)
+    .bind(spec.pinned_hash)
+    .bind(spec.rollout_timeout_secs)
+    .bind(spec.timeout_secs)
+    .execute(conn)
+    .await?
+    .rows_affected();
+    Ok(rows > 0)
+}
+
+/// Cierra un candado canary que estaba en `active`, liberando el deployment.
+/// Si ya fue reclamado por recuperación (`rollback_pending`) o cerrado, devuelve `false`.
+pub async fn close_active_canary_lock(
+    conn: &mut PgConnection,
+    run_id: RunId,
+    verifier_name: &str,
+    state: CanaryLockState,
+) -> Result<bool, StoreError> {
+    let rows = sqlx::query(
+        "UPDATE canary_deployments
+         SET state = $3
+         WHERE run_id = $1 AND verifier_name = $2 AND state = 'active'",
+    )
+    .bind(run_id.as_uuid())
+    .bind(verifier_name)
+    .bind(state.as_str())
+    .execute(conn)
+    .await?
+    .rows_affected();
+    Ok(rows > 0)
+}
+
+/// Bloquea (`FOR UPDATE OF i SKIP LOCKED`) un canary abierto cuyo lease venció antes de `cutoff`.
+/// Orden de locks: `issues` primero (coherente con `lock_stale` y `record_verification`).
+pub async fn lock_stale_canary(
+    conn: &mut PgConnection,
+    cutoff: DateTime<Utc>,
+) -> Result<Option<StaleCanaryRollback>, StoreError> {
+    type Row = (
+        Uuid,
+        Uuid,
+        Uuid,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        i64,
+        String,
+        i64,
+        i64,
+        Option<String>,
+    );
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT c.id, c.run_id, c.issue_id, c.verifier_name, c.platform, c.server, c.namespace,
+                c.deployment, c.credential, c.ca_data, c.pinned_revision, c.pinned_hash,
+                c.rollout_timeout_secs, c.timeout_secs, l.worker_id
+         FROM canary_deployments c
+         JOIN issues i ON i.id = c.issue_id
+         LEFT JOIN verification_leases l ON l.run_id = c.run_id
+         WHERE c.state IN ('active', 'rollback_pending')
+           AND i.state = 'verifying'
+           AND NOT EXISTS (SELECT 1 FROM verifications v WHERE v.run_id = c.run_id)
+           AND COALESCE(l.lease_until, c.updated_at) < $1
+         ORDER BY COALESCE(l.lease_until, c.updated_at), c.id
+         LIMIT 1
+         FOR UPDATE OF i SKIP LOCKED",
+    )
+    .bind(cutoff)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(
+        |(
+            id,
+            run_id,
+            issue_id,
+            verifier_name,
+            platform,
+            server,
+            namespace,
+            deployment,
+            credential,
+            ca_data,
+            pinned_revision,
+            pinned_hash,
+            rollout_timeout_secs,
+            timeout_secs,
+            previous_worker_id,
+        )| StaleCanaryRollback {
+            id,
+            run_id: RunId::from_uuid(run_id),
+            issue_id: IssueId::from_uuid(issue_id),
+            verifier_name,
+            platform,
+            server,
+            namespace,
+            deployment,
+            credential,
+            ca_data,
+            pinned_revision: u64::try_from(pinned_revision).unwrap_or(0),
+            pinned_hash,
+            rollout_timeout_secs: u64::try_from(rollout_timeout_secs).unwrap_or(300),
+            timeout_secs: u64::try_from(timeout_secs).unwrap_or(60),
+            previous_worker_id,
+        },
+    ))
+}
+
+/// Pasa el canary a `rollback_pending` asignado al worker de recuperación, manteniendo el candado.
+pub async fn mark_canary_rollback_pending(
+    conn: &mut PgConnection,
+    id: Uuid,
+    worker_id: &str,
+    lease_until: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE canary_deployments
+         SET state = 'rollback_pending', recovery_worker_id = $2, recovery_lease_until = $3
+         WHERE id = $1 AND state IN ('active', 'rollback_pending')",
+    )
+    .bind(id)
+    .bind(worker_id)
+    .bind(lease_until)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Cierra un canary en `rollback_pending` tras completar (o fallar) el rollback de recuperación.
+pub async fn close_canary_recovery(
+    conn: &mut PgConnection,
+    run_id: RunId,
+    verifier_name: &str,
+    worker_id: &str,
+    rolled_back: bool,
+) -> Result<bool, StoreError> {
+    let state = if rolled_back {
+        CanaryLockState::RolledBack
+    } else {
+        CanaryLockState::RollbackFailed
+    };
+    let rows = sqlx::query(
+        "UPDATE canary_deployments
+         SET state = $4
+         WHERE run_id = $1 AND verifier_name = $2
+           AND state = 'rollback_pending' AND recovery_worker_id = $3",
+    )
+    .bind(run_id.as_uuid())
+    .bind(verifier_name)
+    .bind(worker_id)
+    .bind(state.as_str())
+    .execute(conn)
+    .await?
+    .rows_affected();
+    Ok(rows > 0)
 }

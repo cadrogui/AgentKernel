@@ -955,3 +955,165 @@ async fn reapers_and_a_late_verdict_decide_exactly_once(pool: PgPool) {
     }
     assert_eq!(by_verdict + by_reaper, 12);
 }
+
+// --- RH-26: candado por deployment y recuperación de canarios huérfanos -------------------------
+
+fn canary_lock_params(
+    run_id: ak_domain::RunId,
+    namespace: &str,
+    deployment: &str,
+    pinned_revision: u64,
+    pinned_hash: &str,
+) -> ak_scheduler::deploys::CanaryLockParams {
+    ak_scheduler::deploys::CanaryLockParams {
+        run_id,
+        verifier_name: "canary".to_owned(),
+        platform: "kubernetes".to_owned(),
+        server: "https://k8s.example.internal:6443".to_owned(),
+        namespace: namespace.to_owned(),
+        deployment: deployment.to_owned(),
+        credential: "k8s-prod".to_owned(),
+        ca_data: None,
+        pinned_revision,
+        pinned_hash: pinned_hash.to_owned(),
+        rollout_timeout_secs: 60,
+        timeout_secs: 30,
+    }
+}
+
+/// RH-26 (2): el índice único parcial en Postgres impide dos canarios activos del mismo
+/// deployment, permite dos deployments distintos en paralelo y libera al cerrar.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn canary_lock_serializes_same_deployment_and_allows_different_in_parallel(pool: PgPool) {
+    let app = app_pool(&pool, 6).await;
+    let s = scheduler(&app);
+    let t = tenant();
+
+    let run_a = verifying(&s, &app, t).await;
+    let run_b = verifying(&s, &app, t).await;
+    let run_c = verifying(&s, &app, t).await;
+
+    let lock_a = canary_lock_params(run_a.run_id, "prod", "api", 3, "abc123456");
+    let lock_b_same = canary_lock_params(run_b.run_id, "prod", "api", 3, "abc123456");
+    let lock_c_diff = canary_lock_params(run_c.run_id, "prod", "billing", 1, "xyz987654");
+
+    assert!(s.acquire_canary_lock(&lock_a).await.unwrap());
+    // Mismo deployment: rechazado mientras `run_a` está activo.
+    assert!(!s.acquire_canary_lock(&lock_b_same).await.unwrap());
+    // Deployment distinto: entra en paralelo.
+    assert!(s.acquire_canary_lock(&lock_c_diff).await.unwrap());
+
+    // Al cerrar `run_a`, el candado se libera y `run_b` puede adquirirlo.
+    assert!(
+        s.release_canary_lock(
+            run_a.run_id,
+            "canary",
+            ak_scheduler::deploys::CanaryLockOutcome::Healthy,
+        )
+        .await
+        .unwrap()
+    );
+    assert!(s.acquire_canary_lock(&lock_b_same).await.unwrap());
+
+    // Guardas L-067: no se puede borrar ni mutar columnas inmutables.
+    let err = sqlx::query("DELETE FROM canary_deployments")
+        .execute(&app)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    let err = sqlx::query("DELETE FROM canary_deployments")
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "23001", "{err}");
+}
+
+/// RH-26 (3): un canary cuyo worker muere (lease vencido) no es cerrado a ciegas por
+/// `reap_stale_verifications`; otro worker lo reclama en `rollback_pending` manteniendo el candado
+/// del deployment y solo lo libera al completar el rollback.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn stale_canary_is_claimed_for_rollback_before_releasing_lock(pool: PgPool) {
+    let app = app_pool(&pool, 6).await;
+    let (s, clock) = manual(&app);
+    let t = tenant();
+
+    let dead = verifying(&s, &app, t).await;
+    assert!(
+        s.acquire_canary_lock(&canary_lock_params(
+            dead.run_id,
+            "prod",
+            "api",
+            3,
+            "rev3hash",
+        ))
+        .await
+        .unwrap()
+    );
+
+    // Vence el lease del worker muerto + gracia.
+    clock.advance(Duration::from_secs(60) + GRACE + Duration::from_secs(1));
+    // El reaper genérico NO cierra un canary abierto sin revertirlo primero.
+    assert!(s.reap_stale_verifications().await.unwrap().is_empty());
+    assert_eq!(issue_state(&app, &dead).await.0, IssueState::Verifying);
+
+    // El worker recuperador reclama el canary.
+    let recovery_worker = WorkerId::new("w-recover");
+    let claimed = s
+        .claim_stale_canary_rollback(&recovery_worker)
+        .await
+        .unwrap()
+        .expect("canary huérfano reclamado");
+    assert_eq!(claimed.run_id, dead.run_id);
+    assert_eq!(claimed.pinned_revision, 3);
+    assert_eq!(claimed.pinned_hash, "rev3hash");
+    // Mientras está en `rollback_pending`, el candado sigue tomado para otro canary.
+    let waiter = verifying(&s, &app, t).await;
+    assert!(
+        !s.acquire_canary_lock(&canary_lock_params(
+            waiter.run_id,
+            "prod",
+            "api",
+            4,
+            "rev4hash",
+        ))
+        .await
+        .unwrap()
+    );
+
+    // Al completar el rollback de recuperación, se cierra la verificación, el issue vuelve a
+    // `queued` y el candado se libera para `waiter`.
+    let recovery_verdict = json!({
+        "passed": false,
+        "checks": [{
+            "name": "canary",
+            "kind": "canary",
+            "passed": false,
+            "reason": "verification_lost",
+            "evidence": { "outcome": "rolled_back", "rolled_back": true },
+        }]
+    });
+    let next = s
+        .complete_canary_rollback(
+            dead.run_id,
+            dead.issue_id,
+            "canary",
+            &recovery_worker,
+            true,
+            &recovery_verdict,
+        )
+        .await
+        .unwrap();
+    assert_eq!(next, IssueState::Queued);
+    assert_eq!(issue_state(&app, &dead).await, (IssueState::Queued, 1));
+    assert!(
+        s.acquire_canary_lock(&canary_lock_params(
+            waiter.run_id,
+            "prod",
+            "api",
+            5,
+            "rev3hash",
+        ))
+        .await
+        .unwrap()
+    );
+}
