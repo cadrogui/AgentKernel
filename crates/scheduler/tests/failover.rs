@@ -472,12 +472,10 @@ async fn failover_records_guard_against_the_app(pool: PgPool) {
     assert_eq!(lease(&off).await, None);
 }
 
-/// QA E4-S7 (defecto de diseño, ADR-0059 §2): la sonda que sigue a un hold vencido y vuelve a
-/// chocar con la cuota crea un hold que nace después del vencimiento del anterior, así que abre
-/// un tramo nuevo y el cupo `max_runs_per_hold` se renueva en cada ciclo de sonda mientras dura
-/// la misma caída. Afirma el comportamiento deseado; hoy falla. Tarda hasta ~2 min (jitter).
+/// RH-25 (QA E4-S7, ADR-0059 §2): la sonda que sigue a un hold vencido y vuelve a chocar con la
+/// cuota crea un hold nuevo sin `release` intermedio, así que sigue en el mismo tramo y no
+/// renueva el cupo `max_runs_per_hold` mientras dura la misma caída. Tarda hasta ~2 min (jitter).
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
-#[ignore = "defecto de diseño E4-S7: el cupo se renueva tras cada sonda rechazada"]
 async fn a_rejected_probe_does_not_reopen_the_cap(pool: PgPool) {
     let app = app_pool(&pool, 4).await;
     let tenant = tenant();
@@ -562,4 +560,115 @@ async fn short_usage_limit(
         .await
         .unwrap();
     assert_eq!(report.holds.len(), 1);
+}
+
+/// RH-25: tras recuperarse la cuota (sonda `allowed` que emite `release`), una caída genuinamente
+/// nueva abre un tramo nuevo y un cupo nuevo de `max_runs_per_hold`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn a_new_outage_after_recovery_opens_a_fresh_cap(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let tenant = tenant();
+    let scheduler = scheduler(&app, policy(Some(API), 1)).await;
+    held(&scheduler, &app, tenant).await;
+    set_budget(&pool, tenant, 1_000_000).await;
+
+    // Primera caída: se consume el cupo (1 de 1).
+    issue(&app, tenant, Severity::Critical).await;
+    issue(&app, tenant, Severity::Critical).await;
+    scheduler.schedule_actionable().await.unwrap();
+    let first_api = lease(&scheduler).await.expect("primera caída: cupo 1");
+    assert_eq!(lease(&scheduler).await, None, "primera caída: tope 1");
+    scheduler.start_run(&first_api).await.unwrap();
+    scheduler
+        .finish(&first_api, JobOutcome::Completed)
+        .await
+        .unwrap();
+
+    // Vence el hold (simulado por el dueño para no esperar jitter) y la sonda vuelve a chocar:
+    // sigue siendo la misma caída y el cupo no se reabre.
+    sqlx::query("UPDATE role_holds SET until = now() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let rejected_probe = lease(&scheduler).await.expect("sonda rechazada");
+    scheduler.start_run(&rejected_probe).await.unwrap();
+    usage_limit(&scheduler, &app, tenant, rejected_probe.run_id).await;
+    scheduler
+        .finish(&rejected_probe, JobOutcome::QuotaDeferred)
+        .await
+        .unwrap();
+    assert_eq!(
+        lease(&scheduler).await,
+        None,
+        "sonda rechazada no reabre el cupo"
+    );
+
+    // Vence el hold y la sonda se recupera con `allowed` -> se inserta `release`.
+    sqlx::query("UPDATE role_holds SET until = now() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ok_probe = lease(&scheduler).await.expect("sonda de recuperación");
+    scheduler.start_run(&ok_probe).await.unwrap();
+    let recovered = scheduler
+        .record_quota(&QuotaRun {
+            tenant_id: tenant,
+            role: ROLE.into(),
+            profile: "subscription".into(),
+            run_id: ok_probe.run_id,
+            correlation_id: None,
+            samples: vec![QuotaSample {
+                limit_type: "five_hour".into(),
+                status: QuotaStatus::Allowed,
+                utilization: ak_domain::Utilization::new(0.2),
+                resets_at: Some(db_now(&app).await + TimeDelta::hours(4)),
+            }],
+            usage_limit: None,
+            roles: vec![ROLE.into()],
+        })
+        .await
+        .unwrap();
+    assert_eq!(recovered.resumed, [ROLE]);
+    scheduler
+        .finish(&ok_probe, JobOutcome::Completed)
+        .await
+        .unwrap();
+
+    // Segunda caída genuina tras la recuperación: abre un tramo nuevo y un cupo nuevo.
+    issue(&app, tenant, Severity::Normal).await;
+    issue(&app, tenant, Severity::Critical).await;
+    issue(&app, tenant, Severity::Critical).await;
+    scheduler.schedule_actionable().await.unwrap();
+    let trigger = lease(&scheduler)
+        .await
+        .expect("corrida que dispara 2da caída");
+    scheduler.start_run(&trigger).await.unwrap();
+    usage_limit(&scheduler, &app, tenant, trigger.run_id).await;
+    scheduler
+        .finish(&trigger, JobOutcome::QuotaDeferred)
+        .await
+        .unwrap();
+
+    let second_api = lease(&scheduler)
+        .await
+        .expect("segunda caída: cupo nuevo tras release");
+    assert_eq!(lease(&scheduler).await, None, "segunda caída: tope 1");
+    scheduler.start_run(&second_api).await.unwrap();
+    scheduler
+        .finish(&second_api, JobOutcome::Completed)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM quota_failovers").await,
+        2
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(DISTINCT stretch_seq) FROM quota_failovers"
+        )
+        .await,
+        2
+    );
 }
