@@ -245,7 +245,7 @@ set_nonblock($rd);
 
 my $OUT_BUF_LIMIT = 65536;
 my $MAX_POST_EXIT_DRAIN = 1048576;
-my $STDOUT_CHUNK = (-p STDOUT) ? 512 : 8192;
+my $STDOUT_CHUNK = (-f STDOUT) ? 8192 : 512;
 my $out_buf = "";
 my $stdout_closed = 0;
 my $child_done = 0;
@@ -319,6 +319,7 @@ sub flush_stdout_once {
 
 sub flush_stdout_until_below {
   my ($target_len) = @_;
+  return 0 if defined $post_term_sig;
   while (!$stdout_closed && length($out_buf) >= $target_len) {
     if (@pending_sigs) {
       $post_term_sig = shift @pending_sigs;
@@ -383,7 +384,7 @@ while (!$child_done) {
     flush_stdout_once();
   }
 
-  if ($want_read && vec($rout, fileno($rd), 1)) {
+  if ($want_read && !$rd_eof && vec($rout, fileno($rd), 1)) {
     while (!$rd_eof && ($stdout_closed || length($out_buf) < $OUT_BUF_LIMIT)) {
       my $n = sysread($rd, $buf, 8192);
       if (!defined $n) {
@@ -414,6 +415,9 @@ my $killed_by_sig = $status & 127;
 if (!$rd_eof) {
   my $drained = 0;
   while (!$rd_eof && $drained < $MAX_POST_EXIT_DRAIN) {
+    if (@pending_sigs && !defined $post_term_sig) {
+      $post_term_sig = shift @pending_sigs;
+    }
     my $n = sysread($rd, $buf, 8192);
     if (!defined $n) {
       next if $!{EINTR};
@@ -427,17 +431,27 @@ if (!$rd_eof) {
     }
     $drained += $n;
     write_capture(\$buf, $n);
-    $out_buf .= substr($buf, 0, $n) unless $stdout_closed;
-
-    if (!$killed_by_sig && !$stdout_closed && length($out_buf) >= $OUT_BUF_LIMIT) {
-      last unless flush_stdout_until_below($OUT_BUF_LIMIT / 2);
+    if (!$stdout_closed) {
+      if ($killed_by_sig || defined $post_term_sig) {
+        my $room = $OUT_BUF_LIMIT - length($out_buf);
+        $out_buf .= substr($buf, 0, $n < $room ? $n : $room) if $room > 0;
+      } else {
+        $out_buf .= substr($buf, 0, $n);
+        if (length($out_buf) >= $OUT_BUF_LIMIT) {
+          flush_stdout_until_below($OUT_BUF_LIMIT / 2);
+        }
+      }
     }
   }
 }
 
-# Vaciar el buffer pendiente hacia STDOUT. Si el hijo murió por señal, no quedar bloqueado si STDOUT está lleno.
+if (@pending_sigs && !defined $post_term_sig) {
+  $post_term_sig = shift @pending_sigs;
+}
+
+# Vaciar el buffer pendiente hacia STDOUT. Si el hijo murió por señal o llegó una señal post-salida, no quedar bloqueado si STDOUT está lleno.
 if (!$stdout_closed && length($out_buf) > 0) {
-  if ($killed_by_sig) {
+  if ($killed_by_sig || defined $post_term_sig) {
     while (!$stdout_closed && length($out_buf) > 0) {
       my $win = "";
       vec($win, fileno(STDOUT), 1) = 1;

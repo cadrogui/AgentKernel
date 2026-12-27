@@ -10,7 +10,9 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -802,7 +804,8 @@ fn wrapper_preserves_stdout_exit_code_signals_and_survives_capture_failure() {
         .spawn()
         .unwrap();
     let full_guard = ProcessGroupGuard::new(full_child.id());
-    // Esperar a que la captura supere 64 KiB (pipe de STDOUT lleno sin leer) antes de señalizar.
+    // Esperar a que la captura supere 80 KiB (16 KiB de pipe en macOS + 64 KiB de buffer interno)
+    // para garantizar que STDOUT esté realmente saturado antes de señalizar.
     let fill_deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let filled = std::fs::read_dir(&full_dir)
@@ -813,7 +816,7 @@ fn wrapper_preserves_stdout_exit_code_signals_and_survives_capture_failure() {
             .map(|e| e.path())
             .find(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
             .and_then(|p| std::fs::metadata(p).ok())
-            .is_some_and(|m| m.len() >= 65_536);
+            .is_some_and(|m| m.len() >= 81_920);
         if filled {
             break;
         }
@@ -904,7 +907,171 @@ fn wrapper_preserves_stdout_exit_code_signals_and_survives_capture_failure() {
         .find(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
         .expect("falta .jsonl tras EPIPE");
     assert!(std::fs::metadata(epipe_jsonl).unwrap().len() >= head_n as u64);
+    let mut epipe_stderr = String::new();
+    epipe_child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut epipe_stderr)
+        .unwrap();
+    assert!(
+        epipe_stderr.is_empty(),
+        "no debía haber avisos de Perl en stderr tras EPIPE: {epipe_stderr:?}"
+    );
     epipe_guard.wait_empty(Duration::from_secs(2), "subtest EPIPE");
+
+    // 11. Regresión R5-B1(1): STDOUT como socketpair(AF_UNIX) bloqueante saturado y desalineado + SIGTERM.
+    let sock_dir = tmp.path().join("sock-cap");
+    let (mut sock_parent, sock_child_fd) = UnixStream::pair().unwrap();
+    let mut sock_child = Command::new(&wrapper)
+        .args(["--output-format", "stream-json"])
+        .env("AK_BASELINE_REAL_CLAUDE", &full_script)
+        .env("AK_BASELINE_CAPTURE_DIR", &sock_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(OwnedFd::from(sock_child_fd)))
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let sock_guard = ProcessGroupGuard::new(sock_child.id());
+    // Leer un tramo desalineado (100 B) y pausar la lectura (como hace Node/Paperclip) para
+    // dejar espacio libre en SO_SNDBUF en [2048, 8191] B antes de saturar el socket.
+    let mut sock_head = [0u8; 100];
+    sock_parent.read_exact(&mut sock_head).unwrap();
+    let sock_fill_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let filled = std::fs::read_dir(&sock_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+            .and_then(|p| std::fs::metadata(p).ok())
+            .is_some_and(|m| m.len() >= 70_000);
+        if filled {
+            break;
+        }
+        assert!(
+            Instant::now() < sock_fill_deadline,
+            "socketpair no llenó el buffer de captura a tiempo"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let sock_pid = rustix::process::Pid::from_raw(sock_child.id() as i32).unwrap();
+    rustix::process::kill_process(sock_pid, rustix::process::Signal::TERM).unwrap();
+    let sock_deadline = Instant::now() + Duration::from_secs(5);
+    let sock_status = loop {
+        if let Some(st) = sock_child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            Instant::now() < sock_deadline,
+            "el envoltorio quedó colgado ante SIGTERM con STDOUT socketpair saturado"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    drop(sock_parent);
+    assert_eq!(
+        sock_status.signal(),
+        Some(15),
+        "el envoltorio debía morir por SIGTERM con socketpair saturado (status={sock_status:?})"
+    );
+    let sock_meta = std::fs::read_dir(&sock_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".meta.json"))
+        })
+        .expect("falta .meta.json tras SIGTERM con socketpair");
+    let sock_sidecar = load_sidecar(&sock_meta).unwrap();
+    assert_eq!(sock_sidecar.exit_code, Some(143));
+    assert!(sock_sidecar.finished_at.is_some());
+    sock_guard.wait_empty(Duration::from_secs(2), "subtest socketpair SIGTERM");
+
+    // 12. Regresión R5-B1(2): SIGTERM post-salida cuando el hijo terminó con 0 y STDOUT está lleno.
+    let post_marker = tmp.path().join("post-exit-done");
+    let post_script = tmp.path().join("fast-burst.sh");
+    // 2227 líneas x 46 B = 102_442 B (~100 KiB): supera 16 KiB (pipe macOS) + 64 KiB ($out_buf),
+    // pero cabe el resto (~20 KiB) en el pipe hijo->envoltorio para que el hijo salga con 0.
+    std::fs::write(
+        &post_script,
+        format!(
+            "#!/bin/sh\nawk 'BEGIN {{ for (i = 0; i < 2227; i++) printf \"{{\\\"i\\\":%04d,\\\"pad\\\":\\\"0123456789abcdef0123456789\\\"}}\\n\", i }}'\ntouch '{}'\nexit 0\n",
+            post_marker.display()
+        ),
+    )
+    .unwrap();
+    let mut pp = std::fs::metadata(&post_script).unwrap().permissions();
+    pp.set_mode(0o755);
+    std::fs::set_permissions(&post_script, pp).unwrap();
+    let post_dir = tmp.path().join("post-term-cap");
+    let mut post_child = Command::new(&wrapper)
+        .args(["--output-format", "stream-json"])
+        .env("AK_BASELINE_REAL_CLAUDE", &post_script)
+        .env("AK_BASELINE_CAPTURE_DIR", &post_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let post_guard = ProcessGroupGuard::new(post_child.id());
+    let post_stdout_hold = post_child.stdout.take().unwrap();
+    let marker_deadline = Instant::now() + Duration::from_secs(3);
+    while !post_marker.exists() {
+        assert!(
+            Instant::now() < marker_deadline,
+            "fast-burst.sh no terminó a tiempo"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Dar margen breve para que el envoltorio coseche al hijo y entre al vaciado post-salida.
+    std::thread::sleep(Duration::from_millis(80));
+    let post_pid = rustix::process::Pid::from_raw(post_child.id() as i32).unwrap();
+    rustix::process::kill_process(post_pid, rustix::process::Signal::TERM).unwrap();
+    let post_deadline = Instant::now() + Duration::from_secs(5);
+    let post_status = loop {
+        if let Some(st) = post_child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            Instant::now() < post_deadline,
+            "el envoltorio quedó colgado ante SIGTERM post-salida con STDOUT lleno"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    drop(post_stdout_hold);
+    assert_eq!(
+        post_status.signal(),
+        Some(15),
+        "el envoltorio debía morir por SIGTERM post-salida (status={post_status:?})"
+    );
+    let post_meta = std::fs::read_dir(&post_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".meta.json"))
+        })
+        .expect("falta .meta.json tras SIGTERM post-salida");
+    let post_sidecar = load_sidecar(&post_meta).unwrap();
+    assert_eq!(post_sidecar.exit_code, Some(143));
+    assert!(post_sidecar.finished_at.is_some());
+    let post_jsonl = std::fs::read_dir(&post_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .expect("falta .jsonl tras SIGTERM post-salida");
+    assert_eq!(
+        std::fs::metadata(post_jsonl).unwrap().len(),
+        2227 * 46,
+        "el drenaje post-salida no debía truncar .jsonl ante SIGTERM"
+    );
+    post_guard.wait_empty(Duration::from_secs(2), "subtest post-exit SIGTERM");
 }
 
 #[test]
