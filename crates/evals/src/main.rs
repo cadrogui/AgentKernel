@@ -11,6 +11,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ak_evals::baseline_calc::{DEFAULT_SOURCE_DOC, compute_baseline, render_markdown, render_toml};
+use ak_evals::gate::{
+    DEFAULT_OUT_PATH as DEFAULT_GATE_OUT_PATH, DogfoodInput, evaluate_gate, load_required_baseline,
+    paths_refer_to_same_file, render_gate_markdown,
+};
 use ak_evals::import::{
     ImportRunMeta, import_captures_dir, import_stream_file, load_sidecar, load_task_map,
     merge_runs_into_jsonl, resolve_finished_at,
@@ -27,7 +31,8 @@ const USAGE: &str = "uso:
   ak-evals baseline import --captures <dir> --map <archivo> --out <archivo.jsonl> [--role <rol>]
   ak-evals baseline import <stream.jsonl> --id <id> --role <rol> --actionable true|false [--case-id <id>] [--started-at <utc>] [--finished-at <utc>] [--sidecar <meta.json>] [--outcome <estado>] [--out <archivo.jsonl>]
   ak-evals baseline compute --raw <archivo|dir> --set <dir> [--prices <archivo>] --out-toml <archivo> --out-md <archivo> [--source <doc>]
-  ak-evals baseline validate-set <dir>";
+  ak-evals baseline validate-set <dir>
+  ak-evals gate [--baseline <archivo>] --dogfood <archivo> [--out <ruta.md>] [--json-out <ruta.json>]";
 
 enum Command {
     Eval(EvalArgs),
@@ -35,6 +40,14 @@ enum Command {
     BaselineImportDir(ImportDirArgs),
     BaselineCompute(ComputeArgs),
     BaselineValidateSet { dir: PathBuf },
+    Gate(GateArgs),
+}
+
+struct GateArgs {
+    baseline: PathBuf,
+    dogfood: PathBuf,
+    out: PathBuf,
+    json_out: Option<PathBuf>,
 }
 
 struct EvalArgs {
@@ -78,6 +91,9 @@ fn parse_args() -> Result<Command, String> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.first().map(String::as_str) == Some("baseline") {
         return parse_baseline_args(&raw[1..]);
+    }
+    if raw.first().map(String::as_str) == Some("gate") {
+        return parse_gate_args(&raw[1..]);
     }
     let mut args = raw.into_iter();
     let mut profile = None;
@@ -264,6 +280,32 @@ fn parse_compute_args(rest: &[String]) -> Result<Command, String> {
     }))
 }
 
+fn parse_gate_args(rest: &[String]) -> Result<Command, String> {
+    let mut it = rest.iter();
+    let mut baseline_path = PathBuf::from(baseline::DEFAULT_PATH);
+    let mut dogfood = None;
+    let mut out = PathBuf::from(DEFAULT_GATE_OUT_PATH);
+    let mut json_out = None;
+
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--baseline" => baseline_path = PathBuf::from(it.next().ok_or(USAGE)?),
+            "--dogfood" => dogfood = Some(PathBuf::from(it.next().ok_or(USAGE)?)),
+            "--out" => out = PathBuf::from(it.next().ok_or(USAGE)?),
+            "--json-out" => json_out = Some(PathBuf::from(it.next().ok_or(USAGE)?)),
+            "-h" | "--help" => return Err(USAGE.to_owned()),
+            other => return Err(format!("opción desconocida {other:?}; {USAGE}")),
+        }
+    }
+
+    Ok(Command::Gate(GateArgs {
+        baseline: baseline_path,
+        dogfood: dogfood.ok_or("gate: falta --dogfood")?,
+        out,
+        json_out,
+    }))
+}
+
 fn parse_outcome(s: &str) -> Result<RawRunOutcome, String> {
     match s {
         "completed" => Ok(RawRunOutcome::Completed),
@@ -295,6 +337,7 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
         Command::BaselineImportDir(args) => run_baseline_import_dir(args),
         Command::BaselineCompute(args) => run_baseline_compute(args),
         Command::BaselineValidateSet { dir } => run_validate_set(&dir),
+        Command::Gate(args) => run_gate(args),
         Command::Eval(args) => run_eval(args).await,
     }
 }
@@ -414,6 +457,57 @@ fn run_baseline_compute(args: ComputeArgs) -> Result<ExitCode, Box<dyn Error>> {
         args.out_toml.display(),
         args.out_md.display()
     );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_gate(args: GateArgs) -> Result<ExitCode, Box<dyn Error>> {
+    if let Some(json_path) = &args.json_out
+        && paths_refer_to_same_file(&args.out, json_path)
+    {
+        return Err(format!(
+            "gate: --out ({}) y --json-out ({}) apuntan al mismo archivo",
+            args.out.display(),
+            json_path.display()
+        )
+        .into());
+    }
+    let baseline = load_required_baseline(&args.baseline)?;
+    let dogfood = DogfoodInput::load(&args.dogfood)?;
+    let report = evaluate_gate(&baseline, &args.baseline, &dogfood, &args.dogfood)?;
+    let md_text = render_gate_markdown(&report);
+    let json_text = if args.json_out.is_some() {
+        Some(serde_json::to_string_pretty(&report)? + "\n")
+    } else {
+        None
+    };
+
+    if let Some(parent) = args.out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&args.out, &md_text)?;
+
+    if let (Some(json_path), Some(json_body)) = (&args.json_out, &json_text) {
+        if let Some(parent) = json_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(json_path, json_body)?;
+        println!(
+            "ak-evals: gate = {} (escrito {} y {})",
+            report.verdict_label,
+            args.out.display(),
+            json_path.display()
+        );
+    } else {
+        println!(
+            "ak-evals: gate = {} (escrito {})",
+            report.verdict_label,
+            args.out.display()
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 
