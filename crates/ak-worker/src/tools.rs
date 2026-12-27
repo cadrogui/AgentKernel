@@ -50,6 +50,14 @@ const POLL: Duration = Duration::from_millis(100);
 const MAX_SUMMARY_FILE_BYTES: u64 = 64 * 1024;
 const MAX_SUMMARY_LINE_CHARS: usize = 500;
 const COMPLETE_RETRIES: u32 = 5;
+const LIVE_CHECK_RETRIES: u32 = 3;
+
+#[derive(Clone)]
+struct ToolCancels {
+    halt: CancelFlag,
+    external: CancelFlag,
+    worker: CancelFlag,
+}
 
 /// Lo que necesita una herramienta para correr fuera del loop del worker.
 #[derive(Clone)]
@@ -138,6 +146,10 @@ impl ToolRunner {
                 return 0;
             }
         };
+        // Si una herramienta en cola fue cerrada externamente (pausa/cancelación humana o
+        // vencimiento), olvidamos su comando en memoria para no filtrar entradas huérfanas.
+        let live_ids: std::collections::HashSet<Uuid> = queued.iter().map(|j| j.id).collect();
+        self.pending.retain(|id, _| live_ids.contains(id));
         // Filtramos los tenants parados ANTES de tomar cupos (`free`) y ANTES de sacar de
         // `self.pending`: una herramienta retenida ni consume cupo de otros tenants ni pierde su
         // comando en memoria al reanudar (T-13b, ADR-0075 §5).
@@ -220,15 +232,16 @@ impl ToolRunner {
             tracing::info!(tool_job = %job.id, run_id = %job.run_id, name = %job.name, "herramienta larga en curso");
             let id = job.id;
             let ctx = ctx.clone();
-            let halt_cancel = CancelFlag::new();
-            let tool_cancel = halt_cancel.child();
-            self.running.insert(
-                id,
-                (
-                    tokio::spawn(run(ctx, job, redactor, halt_cancel, tool_cancel.clone())),
-                    tool_cancel,
-                ),
-            );
+            let halt = CancelFlag::new();
+            let external = CancelFlag::new();
+            let worker = halt.child();
+            let cancels = ToolCancels {
+                halt,
+                external,
+                worker: worker.clone(),
+            };
+            self.running
+                .insert(id, (tokio::spawn(run(ctx, job, redactor, cancels)), worker));
             started += 1;
         }
         started
@@ -238,13 +251,7 @@ impl ToolRunner {
 /// Corre la herramienta, guarda la rama del issue si corresponde (T-09d, ADR-0074 §4) y la
 /// cierra. Nunca entra en pánico hacia afuera: lo que falla queda como `failed` y, si ni eso se
 /// puede informar, la base la vence (`expire_tool_jobs`).
-async fn run(
-    ctx: ToolContext,
-    job: ToolJobRecord,
-    redactor: SandboxEnv,
-    halt_cancel: CancelFlag,
-    tool_cancel: CancelFlag,
-) {
+async fn run(ctx: ToolContext, job: ToolJobRecord, redactor: SandboxEnv, cancels: ToolCancels) {
     let owner_run = match ctx.pool.acquire().await {
         Ok(mut conn) => runs::workspace_owner(&mut conn, job.run_id)
             .await
@@ -254,18 +261,19 @@ async fn run(
     }
     .unwrap_or(job.run_id);
     let handle_slot: Arc<Mutex<Option<SandboxHandle>>> = Arc::new(Mutex::new(None));
-    let halt_watch = crate::AbortOnDrop(tokio::spawn(crate::halt_watch_loop(
+    let tool_watch = crate::AbortOnDrop(tokio::spawn(tool_watch_loop(
         ctx.pool.clone(),
         job.tenant_id,
+        job.id,
         ctx.halt_poll_interval,
-        halt_cancel.clone(),
+        cancels.halt.clone(),
+        cancels.external.clone(),
     )));
     let exec_ctx = ctx.clone();
     let exec_job = job.clone();
     let exec_redactor = redactor.clone();
     let exec_handle = Arc::clone(&handle_slot);
-    let exec_halt = halt_cancel.clone();
-    let exec_cancel = tool_cancel.clone();
+    let exec_cancels = cancels.clone();
     let (executed, panicked) = match tokio::task::spawn_blocking(move || {
         execute(
             &exec_ctx,
@@ -273,8 +281,7 @@ async fn run(
             owner_run,
             &exec_redactor,
             &exec_handle,
-            &exec_halt,
-            &exec_cancel,
+            &exec_cancels,
         )
     })
     .await
@@ -285,8 +292,8 @@ async fn run(
             true,
         ),
     };
-    drop(halt_watch);
-    let halted = halt_cancel.is_cancelled();
+    drop(tool_watch);
+    let halted = cancels.halt.is_cancelled();
     // Antes de guardar la rama, confirmamos que el contenedor o grupo de procesos de la
     // herramienta murió (mismo criterio que en `run_job`): nadie puede seguir escribiendo el
     // directorio mientras se toma la foto.
@@ -304,6 +311,17 @@ async fn run(
         Some(sref) => ensure_tool_sandbox_dead(&ctx.docker, &sref).await == GroupState::StillAlive,
         None => false,
     };
+    // Si el corte vino de `tool_watch_loop` al ver `is_live == Ok(false)` (pausa/cancelación
+    // humana o vencimiento), descartamos siempre el resultado sin volver a consultar la DB ni
+    // tocar el espejo bare (`save_run_branch`).
+    if cancels.external.is_cancelled() {
+        tracing::warn!(
+            tool_job = %job.id,
+            issue_id = %job.issue_id,
+            "la herramienta fue cerrada externamente (pausa, cancelación o vencimiento); se descarta el resultado sin tocar el espejo"
+        );
+        return;
+    }
     let mut outcome = executed.outcome;
     if let Some(log) = executed.log {
         let key = tool_jobs::log_key(job.tenant_id, job.id);
@@ -361,6 +379,31 @@ async fn run(
         } else if let (Some(entry), Some(repos_dir)) =
             (ctx.repos.get(&repo_name).cloned(), ctx.repos_dir.clone())
         {
+            // Revalidación justo antes de avanzar `refs/heads/ak/issue-<id>` en el espejo bare:
+            // falla cerrado ante error de DB o si la herramienta dejó de estar viva (pausa,
+            // cancelación o vencimiento), para no contaminar la rama con una foto parcial.
+            match confirm_live_before_save(&ctx.pool, job.id).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(
+                        tool_job = %job.id,
+                        issue_id = %job.issue_id,
+                        repo = %repo_name,
+                        "la herramienta se cerró externamente antes de guardar la rama; se descarta el resultado sin tocar el espejo"
+                    );
+                    return;
+                }
+                Err(err) => {
+                    tracing::error!(
+                        tool_job = %job.id,
+                        issue_id = %job.issue_id,
+                        repo = %repo_name,
+                        error = %err,
+                        "no se pudo confirmar si la herramienta sigue viva antes de guardar la rama (falla cerrada); se omite el guardado sin contaminar el espejo"
+                    );
+                    return;
+                }
+            }
             let now = match ctx.scheduler.clock() {
                 ak_scheduler::Clock::Manual(clock) => clock.now(),
                 ak_scheduler::Clock::Database => Utc::now(),
@@ -508,6 +551,100 @@ async fn run(
     }
 }
 
+/// Vigila la parada de emergencia del tenant (`halt_cancel`) y si la herramienta larga sigue viva
+/// en la base (`external_cancel`): si un humano pausa o cancela el issue (o la herramienta vence),
+/// marca `external_cancel` y corta el proceso/contenedor sin esperar al timeout completo.
+async fn tool_watch_loop(
+    pool: PgPool,
+    tenant_id: TenantId,
+    tool_job_id: Uuid,
+    interval: Duration,
+    halt_cancel: CancelFlag,
+    external_cancel: CancelFlag,
+) {
+    loop {
+        match pool.acquire().await {
+            Ok(mut conn) => {
+                match ak_store::platform_halts::is_halted(&mut conn, tenant_id).await {
+                    Ok(true) => {
+                        tracing::warn!(
+                            tenant_id = %tenant_id,
+                            tool_job = %tool_job_id,
+                            "parada de emergencia detectada: se corta la herramienta larga"
+                        );
+                        halt_cancel.cancel();
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::error!(
+                            tenant_id = %tenant_id,
+                            tool_job = %tool_job_id,
+                            error = %err,
+                            "error al consultar la parada de emergencia; se reintenta"
+                        );
+                    }
+                }
+                match tool_jobs::is_live(&mut conn, tool_job_id).await {
+                    Ok(false) => {
+                        tracing::warn!(
+                            tool_job = %tool_job_id,
+                            "herramienta cerrada externamente (pausa, cancelación o vencimiento): se corta el proceso"
+                        );
+                        external_cancel.cancel();
+                        return;
+                    }
+                    Ok(true) => {}
+                    Err(err) => {
+                        tracing::error!(
+                            tool_job = %tool_job_id,
+                            error = %err,
+                            "error al consultar si la herramienta sigue viva; se reintenta"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::error!(
+                    tenant_id = %tenant_id,
+                    tool_job = %tool_job_id,
+                    error = %err,
+                    "no se pudo obtener conexión para vigilar la herramienta larga; se reintenta"
+                );
+            }
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+/// Revalida si la herramienta sigue viva justo antes de tocar el espejo bare (`save_run_branch`),
+/// con reintentos acotados ante errores transitorios de DB. Falla cerrado (`Err`) si no se logra
+/// confirmar, para nunca avanzar `refs/heads/ak/issue-<id>` con un árbol potencialmente cortado.
+async fn confirm_live_before_save(
+    pool: &PgPool,
+    tool_job_id: Uuid,
+) -> Result<bool, ak_store::StoreError> {
+    let mut last_err = None;
+    for attempt in 0..LIVE_CHECK_RETRIES {
+        let res = match pool.acquire().await {
+            Ok(mut conn) => tool_jobs::is_live(&mut conn, tool_job_id).await,
+            Err(err) => Err(err.into()),
+        };
+        match res {
+            Ok(live) => return Ok(live),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < LIVE_CHECK_RETRIES {
+                    tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or(ak_store::StoreError::Invalid(
+        "no se pudo confirmar si la herramienta sigue viva",
+    )))
+}
+
 async fn lookup_workspace_repo(
     pool: &PgPool,
     owner_run: RunId,
@@ -597,8 +734,7 @@ fn execute(
     workdir: RunId,
     redactor: &SandboxEnv,
     handle_slot: &Mutex<Option<SandboxHandle>>,
-    halt_cancel: &CancelFlag,
-    tool_cancel: &CancelFlag,
+    cancels: &ToolCancels,
 ) -> Executed {
     let run_paths = RunPaths::new(&ctx.workspaces, job.run_id);
     let owner_paths = RunPaths::new(&ctx.workspaces, workdir);
@@ -695,10 +831,13 @@ fn execute(
     }
     let deadline = Instant::now() + timeout;
     let stop = loop {
-        if halt_cancel.is_cancelled() {
+        if cancels.halt.is_cancelled() {
             break ToolStop::Halted;
         }
-        if tool_cancel.is_cancelled() {
+        if cancels.external.is_cancelled() {
+            break ToolStop::Cancelled;
+        }
+        if cancels.worker.is_cancelled() {
             break ToolStop::Cancelled;
         }
         match child.try_wait() {
@@ -1025,5 +1164,168 @@ mod tests {
         assert!(!inv.verifier);
         assert!(inv.oauth_token.is_none());
         assert!(inv.api_key.is_none());
+    }
+
+    #[tokio::test]
+    async fn confirm_live_before_save_fails_closed_on_db_error() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(50))
+            .connect_lazy("postgres://ak:ak@127.0.0.1:1/ak")
+            .unwrap();
+        let res = confirm_live_before_save(&pool, Uuid::from_u128(42)).await;
+        assert!(
+            res.is_err(),
+            "debe fallar cerrado ante error de DB: {res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn external_cancel_flag_discards_without_touching_mirror_or_db() {
+        use ak_domain::IssueId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspaces = dir.path().join("ws");
+        let repos_dir = dir.path().join("repos");
+        let origin = dir.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} falló: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_git(&origin, &["init", "-q", "-b", "main"]);
+        std::fs::write(origin.join("README.md"), "hola\n").unwrap();
+        run_git(&origin, &["add", "."]);
+        run_git(&origin, &["commit", "-q", "-m", "init"]);
+
+        let toml = format!(
+            "[repos.\"acme/demo\"]\norigin = \"{}\"\ndefault_branch = \"main\"\n",
+            origin.display()
+        );
+        let repos = RepoRegistry::parse(&toml).unwrap();
+        let entry = repos.get("acme/demo").unwrap();
+        let issue_id = IssueId::from_uuid(Uuid::from_u128(99));
+        let run_id = RunId::from_uuid(Uuid::from_u128(100));
+        let paths = RunPaths::new(&workspaces, run_id);
+        crate::repo::prepare_run_workspace(
+            &repos_dir,
+            entry,
+            issue_id,
+            &paths.workdir,
+            false,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        paths.create_spool_and_home().unwrap();
+        let saved_before = repo_save::save_run_branch(&repo_save::SaveRequest {
+            repos_dir: &repos_dir,
+            entry,
+            issue_id,
+            run_id,
+            workdir: &paths.workdir,
+            now: Utc::now(),
+            timeout: Duration::from_secs(30),
+            max_snapshot_bytes: repo_save::MAX_SNAPSHOT_BYTES,
+        })
+        .unwrap();
+        // Ensuciamos el workdir antes de llamar a `run()` con `external_cancel` ya activo.
+        std::fs::write(paths.workdir.join("parcial.txt"), "sucio\n").unwrap();
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(50))
+            .connect_lazy("postgres://ak:ak@127.0.0.1:1/ak")
+            .unwrap();
+        let scheduler = Scheduler::new(
+            pool.clone(),
+            ak_scheduler::SchedulerConfig::new(ak_scheduler::LeaseConfig {
+                ttl: Duration::from_secs(60),
+                grace: Duration::from_secs(10),
+            }),
+            ak_scheduler::Metrics::new().unwrap(),
+        );
+        let ctx = ToolContext {
+            pool,
+            scheduler,
+            launcher: Arc::new(ak_drivers::HostLauncher),
+            docker: DockerClient::new("docker", &SandboxEnv::new()),
+            store: Arc::new(
+                ak_store::objects::FsObjectStore::open(dir.path().join("obj")).unwrap(),
+            ),
+            sandbox: SandboxMode::Host,
+            workspaces,
+            worker_id: "w-test".into(),
+            settings: ToolSettings::default(),
+            host_path: std::env::var("PATH").ok(),
+            repos,
+            repos_dir: Some(repos_dir.clone()),
+            repo_git_timeout: Duration::from_secs(30),
+            halt_poll_interval: Duration::from_secs(60),
+        };
+        let job = ToolJobRecord {
+            id: Uuid::from_u128(101),
+            tenant_id: TenantId::INTERNAL,
+            issue_id,
+            run_id,
+            role: "dev".into(),
+            job_ref: "lt-test".into(),
+            name: "test".into(),
+            command: "sleep 30".into(),
+            artifact_hash: "a".repeat(64),
+            rtk_filter: None,
+            worker_id: "w-test".into(),
+            spool_ref: "host:/ws".into(),
+            timeout_secs: 60,
+            state: ToolJobState::Running,
+            requested_at: Utc::now(),
+            started_at: Some(Utc::now()),
+            ended_at: None,
+            expires_at: Utc::now() + chrono::Duration::seconds(60),
+            container: None,
+            exit_code: None,
+            summary: None,
+            summary_lines: None,
+            log_ref: None,
+            log_bytes: None,
+            log_truncated: None,
+            recall_hash: None,
+            detail: None,
+            saved_commit: None,
+        };
+        let halt = CancelFlag::new();
+        let external = CancelFlag::new();
+        external.cancel();
+        let worker = halt.child();
+
+        run(
+            ctx,
+            job,
+            SandboxEnv::new(),
+            ToolCancels {
+                halt,
+                external,
+                worker,
+            },
+        )
+        .await;
+
+        let mirror = repos_dir.join("acme").join("demo.git");
+        let branch = format!("refs/heads/{}", crate::repo::issue_branch_name(issue_id));
+        let tip_after = run_git(&mirror, &["--git-dir=.", "rev-parse", &branch]);
+        assert_eq!(
+            tip_after, saved_before.commit,
+            "con external_cancel activo no debe avanzar la rama del espejo"
+        );
     }
 }

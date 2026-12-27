@@ -345,7 +345,7 @@ pub async fn reset_role_breaker(
     }))
 }
 
-/// Pausa manual de un issue en cola (`queued → paused`).
+/// Pausa manual de un issue en cola o esperando herramienta (`queued | awaiting_tool → paused`).
 #[utoipa::path(
     post, path = "/v1/issues/{id}/pause", tag = "issues",
     params(("id" = Uuid, Path, description = "Id del issue")),
@@ -356,7 +356,7 @@ pub async fn reset_role_breaker(
         (status = 401, body = ErrorBody),
         (status = 403, body = ErrorBody),
         (status = 404, body = ErrorBody),
-        (status = 409, body = ErrorBody, description = "El issue no está en cola"),
+        (status = 409, body = ErrorBody, description = "El issue no está en cola ni esperando herramienta"),
         (status = 422, body = ErrorBody),
         (status = 503, body = ErrorBody),
     ),
@@ -377,10 +377,56 @@ pub async fn pause_issue(
         .await
         .map_err(|e| {
             map_db(e, || {
-                format!("solo se pausa un issue en cola; está {:?}", current.state)
+                format!(
+                    "solo se pausa un issue en cola o esperando herramienta; está {:?}",
+                    current.state
+                )
             })
         })?;
     tracing::info!(issue_id = %id, key_id = %who.key_id, "issue pausado a mano por la API");
+    issue_dto(&state.pool, &who, id).await.map(Json)
+}
+
+/// Cancelación manual de un issue esperando herramienta larga (`awaiting_tool → blocked`,
+/// motivo `human_cancel`; RH-21). Cierra la herramienta viva como `lost` sin reencolar.
+#[utoipa::path(
+    post, path = "/v1/issues/{id}/cancel", tag = "issues",
+    params(("id" = Uuid, Path, description = "Id del issue")),
+    request_body(content = Option<ControlRequest>, description = "Canal de origen (auditoría)"),
+    responses(
+        (status = 200, body = Issue),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody, description = "El issue no está esperando una herramienta"),
+        (status = 422, body = ErrorBody),
+        (status = 503, body = ErrorBody),
+    ),
+    security(("api_key" = ["operate"]))
+)]
+pub async fn cancel_issue(
+    CanOperate(who): CanOperate,
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    body: Result<Option<Json<ControlRequest>>, JsonRejection>,
+) -> Result<Json<Issue>, ApiError> {
+    let id = issue_id(&id)?;
+    let via = control_body(body)?;
+    let current = issue_dto(&state.pool, &who, id).await?;
+    let pool = operator(&state)?;
+    let mut conn = pool.acquire().await?;
+    issues::cancel_awaiting_tool(&mut conn, who.tenant, id, &human(&who), &via)
+        .await
+        .map_err(|e| {
+            map_db(e, || {
+                format!(
+                    "solo se cancela por esta vía un issue esperando herramienta; está {:?}",
+                    current.state
+                )
+            })
+        })?;
+    tracing::info!(issue_id = %id, key_id = %who.key_id, "issue en awaiting_tool cancelado a mano por la API");
     issue_dto(&state.pool, &who, id).await.map(Json)
 }
 

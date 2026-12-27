@@ -12,8 +12,11 @@ use crate::StoreError;
 use crate::objects::ObjectKey;
 use crate::traces::PREFIX;
 
-/// Tope de herramientas largas seguidas por issue (lo vuelve a imponer `request_tool_job`).
+/// Tope de herramientas largas por issue dentro de [`WINDOW_SECS`] (lo impone `request_tool_job`,
+/// RH-21). No se reinicia intercalando corridas sin herramienta.
 pub const MAX_CHAIN_DEPTH: i32 = 10;
+/// Ventana deslizante (24 horas) sobre la que cuenta [`MAX_CHAIN_DEPTH`] (`tool_chain_depth`).
+pub const WINDOW_SECS: i64 = 24 * 60 * 60;
 /// Tope del plazo de una herramienta (CHECK de `tool_jobs.timeout_secs`).
 pub const MAX_TIMEOUT_SECS: u32 = 7200;
 /// Tope de la gracia sobre el plazo antes de darla por perdida.
@@ -200,8 +203,8 @@ pub fn log_key(tenant: TenantId, id: Uuid) -> ObjectKey {
 }
 
 /// Registra el pedido. La corrida ya terminó `awaiting_tool` con handoff y el issue espera en
-/// `awaiting_tool`. Con el issue encadenando más de [`MAX_CHAIN_DEPTH`] herramientas seguidas,
-/// la base responde 54000 ([`is_chain_limit`]).
+/// `awaiting_tool`. Si el issue superó [`MAX_CHAIN_DEPTH`] herramientas largas en las últimas 24 h
+/// ([`WINDOW_SECS`]), la base responde 54000 ([`is_chain_limit`]).
 pub async fn request(conn: &mut PgConnection, r: &NewToolJob<'_>) -> Result<Uuid, StoreError> {
     let id: Uuid =
         sqlx::query_scalar("SELECT request_tool_job($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)")

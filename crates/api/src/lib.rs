@@ -73,6 +73,7 @@ pub struct ApiState {
         threads::bind_thread,
         threads::find_thread,
         control::pause_issue,
+        control::cancel_issue,
         control::resume_issue,
         control::reset_issue_breaker,
         control::create_comment,
@@ -169,6 +170,7 @@ pub fn router(state: ApiState) -> Router {
             get(threads::get_thread).put(threads::bind_thread),
         )
         .route("/issues/{id}/pause", post(control::pause_issue))
+        .route("/issues/{id}/cancel", post(control::cancel_issue))
         .route("/issues/{id}/resume", post(control::resume_issue))
         .route(
             "/issues/{id}/breaker/reset",

@@ -1677,10 +1677,17 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
         .await;
     let to_close = to_close["id"].as_str().unwrap().to_owned();
 
-    // E7-S4: un issue en cola (pausa manual), uno pausado por el breaker y el rol con una pausa
-    // del breaker.
+    // E7-S4: un issue en cola (pausa manual), uno pausado por el breaker, uno en `awaiting_tool`
+    // (cancelación manual RH-21) y el rol con una pausa del breaker.
     let queued = queued_issue(&pool, api.tenant, "para pausar").await;
     let tripped = queued_issue(&pool, api.tenant, "con breaker").await;
+    let (awaiting_tool_issue, _, _) =
+        leased_with_run(&pool, api.tenant, "esperando herramienta").await;
+    sqlx::query("UPDATE issues SET state = 'awaiting_tool' WHERE id = $1")
+        .bind(awaiting_tool_issue.id.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
     {
         let mut conn = api.app.acquire().await.unwrap();
         issues::pause(
@@ -2857,6 +2864,54 @@ async fn every_endpoint_answers_according_to_the_openapi_schema(pool: PgPool) {
             Method::POST,
             "/v1/issues/{id}/pause",
             format!("/v1/issues/{}/pause", queued.id),
+            Some(&operate),
+            Some(via.clone()),
+            200,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/cancel",
+            format!("/v1/issues/{}/cancel", awaiting_tool_issue.id),
+            Some(&read),
+            None,
+            403,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/cancel",
+            format!("/v1/issues/{}/cancel", issue.id),
+            Some(&operate),
+            None,
+            409,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/cancel",
+            format!("/v1/issues/{missing}/cancel"),
+            Some(&operate),
+            None,
+            404,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/cancel",
+            "/v1/issues/no-uuid/cancel".into(),
+            Some(&operate),
+            None,
+            400,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/cancel",
+            format!("/v1/issues/{}/cancel", awaiting_tool_issue.id),
+            Some(&operate),
+            Some(json!({ "via": 3 })),
+            422,
+        ),
+        (
+            Method::POST,
+            "/v1/issues/{id}/cancel",
+            format!("/v1/issues/{}/cancel", awaiting_tool_issue.id),
             Some(&operate),
             Some(via.clone()),
             200,
