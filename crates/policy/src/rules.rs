@@ -1718,24 +1718,36 @@ fn is_git_exempt_c_value(val: &str) -> bool {
 /// `2` = forma separada), siempre antes de `--`.
 fn argv_exempt_option_skip(program: &str, args: &[&str], idx: usize) -> usize {
     let arg = args[idx];
-    let global_skip = match_long_exempt_opt(arg, GLOBAL_FILTER_EXEMPT_OPTS);
-    if global_skip > 0 {
-        return global_skip;
+    let zip_exclude_at = program == "zip"
+        && ((arg == "--exclude" && args.get(idx + 1).is_some_and(|v| v.starts_with('@')))
+            || arg
+                .strip_prefix("--exclude=")
+                .is_some_and(|v| v.starts_with('@')));
+    if !zip_exclude_at {
+        let global_skip = match_long_exempt_opt(arg, GLOBAL_FILTER_EXEMPT_OPTS);
+        if global_skip > 0 {
+            return global_skip;
+        }
     }
     if arg.starts_with("-g") && !arg.starts_with("--") && arg.len() > 2 {
         return 1;
     }
     match program {
         "zip" => {
-            if arg == "-x" || (arg.starts_with("-x") && arg.len() > 2) {
+            if arg == "-x" {
                 let mut count = 1usize;
                 while let Some(&next) = args.get(idx + count) {
-                    if next.starts_with('-') || next == "@" {
+                    if next.starts_with('-') || next.starts_with('@') {
                         break;
                     }
                     count += 1;
                 }
                 count
+            } else if let Some(val) = arg.strip_prefix("-x")
+                && !val.is_empty()
+                && !val.starts_with('@')
+            {
+                1
             } else {
                 0
             }
@@ -1764,7 +1776,7 @@ fn argv_exempt_option_skip(program: &str, args: &[&str], idx: usize) -> usize {
             } else {
                 SSH_VALUED_SHORTS
             };
-            let exempt_shorts: &[char] = if matches!(program, "ssh" | "sftp") {
+            let exempt_shorts: &[char] = if program == "ssh" {
                 &['i', 'F', 'S']
             } else {
                 &['i', 'F']
@@ -2107,15 +2119,6 @@ fn is_git_exclude_pathspec(arg: &str) -> bool {
     false
 }
 
-fn is_git_ext_glob_pathspec(arg: &str) -> bool {
-    if arg.starts_with('/') || arg.starts_with('~') || arg.starts_with('$') || arg.starts_with("..")
-    {
-        return false;
-    }
-    let base = arg.rsplit('/').next().unwrap_or(arg);
-    base.starts_with('*')
-}
-
 /// Buscadores de texto (`grep`/`egrep`/`fgrep`/`rg`/`ag`/`ack`/`ugrep` y `git grep`, P2.2 / Carbon §3.C.1).
 fn argv_secret_floor_grep(program: &str, args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
     const COMMON_VALUED: &[&str] = &[
@@ -2333,9 +2336,7 @@ fn argv_secret_floor_grep(program: &str, args: &[&str], ctx: &mut ClassifyCtx) -
             i += 1;
             continue;
         }
-        let scope = if program == "git" && is_git_ext_glob_pathspec(arg) {
-            ArgvSecretScope::StoreOnly
-        } else if unknown_long_no_eq {
+        let scope = if unknown_long_no_eq {
             ArgvSecretScope::LevelA
         } else {
             ArgvSecretScope::LevelB
@@ -2554,7 +2555,7 @@ fn argv_secret_floor_awk(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
                 i += 1;
                 continue;
             }
-            if matches!(arg, "-f" | "--file") {
+            if matches!(arg, "-f" | "--file" | "-E" | "--exec") {
                 explicit_script = true;
                 if let Some(&v) = args.get(i + 1) {
                     if let Some(err) = charge_arg(v, ctx) {
@@ -2569,7 +2570,11 @@ fn argv_secret_floor_awk(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
             }
             if let Some(v) = arg
                 .strip_prefix("--file=")
-                .or_else(|| (arg.starts_with("-f") && arg.len() > 2).then(|| &arg[2..]))
+                .or_else(|| arg.strip_prefix("--exec="))
+                .or_else(|| {
+                    ((arg.starts_with("-f") || arg.starts_with("-E")) && arg.len() > 2)
+                        .then(|| &arg[2..])
+                })
             {
                 explicit_script = true;
                 if let Some(hit) = eval_argv_arg(v, ArgvSecretScope::LevelB, true, false, ctx) {
@@ -2578,7 +2583,7 @@ fn argv_secret_floor_awk(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
                 i += 1;
                 continue;
             }
-            if matches!(arg, "-F" | "--field-separator" | "-v" | "--assign" | "-E") {
+            if matches!(arg, "-F" | "--field-separator" | "-v" | "--assign") {
                 if let Some(&v) = args.get(i + 1)
                     && let Some(err) = charge_arg(v, ctx)
                 {
@@ -2606,14 +2611,14 @@ fn argv_secret_floor_awk(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
             }
             if arg.starts_with('-') && arg.len() > 1 {
                 if let Some(ch) = short_group_takes_next(arg, AWK_VALUED_SHORTS, &[]) {
-                    if matches!(ch, 'e' | 'f') {
+                    if matches!(ch, 'e' | 'f' | 'E') {
                         explicit_script = true;
                     }
                     if let Some(&v) = args.get(i + 1) {
                         if let Some(err) = charge_arg(v, ctx) {
                             return Some(err);
                         }
-                        if ch == 'f'
+                        if matches!(ch, 'f' | 'E')
                             && let Some(hit) =
                                 eval_argv_arg(v, ArgvSecretScope::LevelB, true, false, ctx)
                         {
@@ -2628,7 +2633,7 @@ fn argv_secret_floor_awk(args: &[&str], ctx: &mut ClassifyCtx) -> Option<C> {
                         explicit_script = true;
                         break;
                     }
-                    if ch == 'f' {
+                    if matches!(ch, 'f' | 'E') {
                         explicit_script = true;
                         let val = &arg[1 + idx + 1..];
                         if !val.is_empty()
@@ -6353,11 +6358,6 @@ fn alias(args: &[&str], subject: &str, ctx: &mut ClassifyCtx) -> C {
         .unwrap_or_else(|| C::new(R0, ReadOnly, subject))
 }
 
-const SSH_VALUED: &[&str] = &[
-    "-i", "-p", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-b", "-c", "-E", "-e", "-m", "-O", "-Q",
-    "-S", "-W", "-w", "-B",
-];
-
 /// `ssh host comando...`: se clasifica el comando remoto (también el texto de un here-string o
 /// el cuerpo de un here-doc, que ejecuta el shell remoto); sin comando, sesión interactiva.
 fn ssh(args: &[&str], redirects: &[Redirect], subject: &str, ctx: &mut ClassifyCtx) -> C {
@@ -6366,7 +6366,15 @@ fn ssh(args: &[&str], redirects: &[Redirect], subject: &str, ctx: &mut ClassifyC
     }
     let mut i = 0;
     while i < args.len() && args[i].starts_with('-') {
-        i += if SSH_VALUED.contains(&args[i]) { 2 } else { 1 };
+        if args[i] == "--" {
+            i += 1;
+            break;
+        }
+        i += if short_group_takes_next(args[i], SSH_VALUED_SHORTS, &[]).is_some() {
+            2
+        } else {
+            1
+        };
     }
     let mut worst = match args.get(i + 1..) {
         Some(remote) if !remote.is_empty() => {
