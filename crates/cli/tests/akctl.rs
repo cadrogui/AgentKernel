@@ -1124,16 +1124,22 @@ async fn unknown_commands_are_usage_errors() {
     akctl(&[], &["pause", "rol:dev"]).await.expect(EXIT_USAGE);
 }
 
-/// E7-S4: `pause`/`resume` por la API con una key `operate`; el humano es el dueño de la key.
+/// E7-S4 / RH-20: `pause`/`resume` por la API con una key `control` (una key solo con
+/// `operate` o `read` recibe 403); el humano es el dueño de la key.
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn pause_and_resume_a_role_by_hand(test_pool: PgPool) {
     let pool = own_pool(test_pool).await;
     let env = Env::new(&pool).await;
+    let control = env.key("ana", &[Scope::Control]).await;
     let operate = env.key("ana", &[Scope::Operate]).await;
     let read = env.key("ana", &[Scope::Read]).await;
 
+    env.api(Some(&operate), &["pause", "--role", "devops"])
+        .await
+        .expect(EXIT_FORBIDDEN);
+
     let out = env
-        .api(Some(&operate), &["pause", "--role", "devops"])
+        .api(Some(&control), &["pause", "--role", "devops"])
         .await;
     out.expect(EXIT_OK);
     assert!(
@@ -1142,7 +1148,7 @@ async fn pause_and_resume_a_role_by_hand(test_pool: PgPool) {
         out.stdout
     );
     let again = env
-        .api(Some(&operate), &["pause", "--role", "devops", "--json"])
+        .api(Some(&control), &["pause", "--role", "devops", "--json"])
         .await;
     again.expect(EXIT_OK);
     assert_eq!(again.json()["changed"], false);
@@ -1160,12 +1166,15 @@ async fn pause_and_resume_a_role_by_hand(test_pool: PgPool) {
         .expect(EXIT_FORBIDDEN);
     env.api(Some(&operate), &["resume", "--role", "devops"])
         .await
+        .expect(EXIT_FORBIDDEN);
+    env.api(Some(&control), &["resume", "--role", "devops"])
+        .await
         .expect(EXIT_OK);
-    env.api(Some(&operate), &["resume", "--role", "devops"])
+    env.api(Some(&control), &["resume", "--role", "devops"])
         .await
         .expect(EXIT_CONFLICT);
     env.api(
-        Some(&operate),
+        Some(&control),
         &["pause", "--issue", &Uuid::now_v7().to_string()],
     )
     .await

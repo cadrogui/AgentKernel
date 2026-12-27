@@ -407,3 +407,137 @@ async fn catch_up_work(app: &PgPool, router: &RouterConsumer) -> i64 {
     ak_store::bus::catch_up(app, router, 50).await.unwrap();
     work().await - before
 }
+
+/// RH-20 (H23): una ráfaga de comentarios con mención en el mismo issue respeta el intervalo
+/// mínimo por issue (el primero despierta ya; los siguientes dentro del intervalo se difieren y
+/// se agrupan en un solo wake), sin afectar a otros issues.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn mention_comments_enforce_minimum_interval_per_issue(pool: PgPool) {
+    let app = app_pool(&pool, 4).await;
+    let router = consumer().with_mention_min_interval_secs(60);
+    let (scheduler, clock) = scheduler(&app).await;
+    let worker = WorkerId::new("w");
+
+    let create_issue = |fp: &str| {
+        let app = app.clone();
+        let fp = fp.to_owned();
+        async move {
+            let mut conn = app.acquire().await.unwrap();
+            let issue = issues::create_unless_fingerprint_active(
+                &mut conn,
+                &issues::NewIssue {
+                    tenant_id: ak_domain::TenantId::INTERNAL,
+                    objective_id: None,
+                    title: format!("Issue {fp}"),
+                    body: String::new(),
+                    priority: 10,
+                    risk_class: ak_domain::RiskClass::R1,
+                    fingerprint: Some(fp),
+                    role: "dev".into(),
+                    correlation_id: ak_domain::CorrelationId::from_uuid(uuid::Uuid::now_v7()),
+                    created_from_event: None,
+                    max_attempts: 3,
+                    max_pending_reentries: 3,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            issue.id
+        }
+    };
+    let mention = |issue_id: ak_domain::IssueId, n: usize| {
+        event(
+            ak_domain::EventSource::Slack,
+            "comment.human",
+            ak_domain::Subject::default(),
+            serde_json::json!({
+                "issue_id": issue_id,
+                "role": "dev",
+                "text": format!("<@UBOT> ping {n}"),
+                "mention": true,
+                "by": "slack-bot",
+                "via": {"channel": "slack", "user_id": "U1"},
+            }),
+        )
+    };
+
+    let issue_a = create_issue("mention:a").await;
+    let issue_b = create_issue("mention:b").await;
+
+    // 1. Primera mención en A: sale inmediata (sin throttle).
+    let out1 = route(&app, &router, &mention(issue_a, 1)).await;
+    assert_eq!(out1["rule"], "human-comment-mention");
+    assert!(out1.get("mention_throttled").is_none(), "{out1}");
+    let jobs1 = scheduler.schedule_actionable().await.unwrap();
+    assert_eq!(jobs1.len(), 1);
+    let lease_a1 = scheduler
+        .checkout(&worker)
+        .await
+        .unwrap()
+        .expect("la primera mención despierta ya");
+    assert_eq!(lease_a1.issue_id, issue_a);
+
+    // 2. Ráfaga de menciones #2 y #3 en A dentro del intervalo: se difieren y se coalescen en
+    //    un solo job con `not_before`, sin disparar wake inmediato.
+    let out2 = route(&app, &router, &mention(issue_a, 2)).await;
+    assert_eq!(out2["mention_throttled"], true, "{out2}");
+    let jobs2 = scheduler.schedule_actionable().await.unwrap();
+    assert_eq!(jobs2.len(), 1);
+
+    let out3 = route(&app, &router, &mention(issue_a, 3)).await;
+    assert_eq!(out3["mention_throttled"], true, "{out3}");
+    assert_eq!(out3["attached"], "coalesced", "{out3}");
+    assert!(scheduler.schedule_actionable().await.unwrap().is_empty());
+
+    // Liberamos A del primer wake: vuelve a `queued` con el job diferido esperando su intervalo.
+    complete(&scheduler, &lease_a1).await;
+    assert_eq!(
+        scheduler.verification_passed(issue_a).await.unwrap(),
+        IssueState::Queued
+    );
+    assert!(
+        scheduler.checkout(&worker).await.unwrap().is_none(),
+        "la ráfaga en A no debe despertar antes del intervalo mínimo"
+    );
+
+    // 3. Mención en B mientras A está enfriando: el límite es por issue, B sale ya.
+    let out_b = route(&app, &router, &mention(issue_b, 1)).await;
+    assert!(out_b.get("mention_throttled").is_none(), "{out_b}");
+    let jobs_b = scheduler.schedule_actionable().await.unwrap();
+    assert_eq!(jobs_b.len(), 1);
+    let lease_b = scheduler
+        .checkout(&worker)
+        .await
+        .unwrap()
+        .expect("el intervalo es por issue: B despierta ya");
+    assert_eq!(lease_b.issue_id, issue_b);
+
+    // 4. Al vencer el intervalo de 60 s, el job diferido de A despierta una sola vez cubriendo
+    //    las dos menciones de la ráfaga (#2 y #3).
+    clock.advance(Duration::from_secs(61));
+    let lease_a2 = scheduler
+        .checkout(&worker)
+        .await
+        .unwrap()
+        .expect("al vencer el intervalo despierta el job agrupado de A");
+    assert_eq!(lease_a2.issue_id, issue_a);
+    let mut conn = app.acquire().await.unwrap();
+    let covered = issue_events::for_job(&mut conn, lease_a2.job_id)
+        .await
+        .unwrap();
+    assert_eq!(covered.len(), 2, "ambas menciones de la ráfaga van juntas");
+    drop(conn);
+
+    // 5. Con un intervalo corto (1 s), una mención posterior al vencimiento vuelve a salir ya.
+    let short_router = consumer().with_mention_min_interval_secs(1);
+    let issue_c = create_issue("mention:c").await;
+    let c1 = route(&app, &short_router, &mention(issue_c, 1)).await;
+    assert!(c1.get("mention_throttled").is_none(), "{c1}");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let c2 = route(&app, &short_router, &mention(issue_c, 2)).await;
+    assert!(
+        c2.get("mention_throttled").is_none(),
+        "pasado el intervalo mínimo vuelve a despertar inmediato: {c2}"
+    );
+}

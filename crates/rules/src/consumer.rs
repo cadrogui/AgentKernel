@@ -23,8 +23,14 @@ use crate::template::source_name;
 pub const ROUTER_CONSUMER: &str = "router";
 /// Tope de reentradas por eventos pendientes de los issues que crea el router (ADR-0003).
 pub const DEFAULT_MAX_PENDING_REENTRIES: u32 = 3;
+/// Intervalo mínimo por defecto entre wakes inmediatos disparados por menciones en
+/// `comment.human` sobre el mismo issue (RH-20, H23). Una ráfaga dentro del intervalo se
+/// difiere al vencimiento y se agrupa en una sola corrida.
+pub const DEFAULT_MENTION_MIN_INTERVAL_SECS: u32 = 60;
 /// Prefijo de los eventos que emite el propio router: nunca generan otro `rules.unmatched`.
 const OWN_KIND_PREFIX: &str = "rules.";
+/// `kind` de comentario humano sujeto al intervalo mínimo de menciones (RH-20).
+const HUMAN_COMMENT_KIND: &str = "comment.human";
 
 #[derive(Debug, thiserror::Error)]
 pub enum RulesError {
@@ -37,11 +43,24 @@ pub enum RulesError {
 #[derive(Clone)]
 pub struct RouterConsumer {
     router: Arc<Router>,
+    mention_min_interval_secs: u32,
 }
 
 impl RouterConsumer {
     pub fn new(router: Arc<Router>) -> Self {
-        Self { router }
+        Self {
+            router,
+            mention_min_interval_secs: DEFAULT_MENTION_MIN_INTERVAL_SECS,
+        }
+    }
+
+    pub fn with_mention_min_interval_secs(mut self, secs: u32) -> Self {
+        self.mention_min_interval_secs = secs;
+        self
+    }
+
+    pub fn mention_min_interval_secs(&self) -> u32 {
+        self.mention_min_interval_secs
     }
 
     pub fn router(&self) -> &Router {
@@ -61,16 +80,27 @@ impl Consumer for RouterConsumer {
         conn: &'a mut PgConnection,
         event: &'a StoredEvent,
     ) -> impl Future<Output = Result<Value, RulesError>> + Send + 'a {
-        apply(conn, &self.router, event)
+        apply_with_mention_interval(conn, &self.router, event, self.mention_min_interval_secs)
     }
 }
 
-/// Enruta el evento y aplica la decisión en la transacción de quien llama. Devuelve qué hizo
-/// (queda en `event_consumptions.outcome`).
+/// Enruta el evento y aplica la decisión en la transacción de quien llama usando
+/// [`DEFAULT_MENTION_MIN_INTERVAL_SECS`]. Devuelve qué hizo (queda en `event_consumptions.outcome`).
 pub async fn apply(
     conn: &mut PgConnection,
     router: &Router,
     stored: &StoredEvent,
+) -> Result<Value, RulesError> {
+    apply_with_mention_interval(conn, router, stored, DEFAULT_MENTION_MIN_INTERVAL_SECS).await
+}
+
+/// Como [`apply`], con un intervalo mínimo configurable para comentarios humanos con mención
+/// (`0` desactiva el límite de frecuencia).
+pub async fn apply_with_mention_interval(
+    conn: &mut PgConnection,
+    router: &Router,
+    stored: &StoredEvent,
+    mention_min_interval_secs: u32,
 ) -> Result<Value, RulesError> {
     let event = &stored.event;
     let decision = router.route(event, stored.seq);
@@ -114,11 +144,11 @@ pub async fn apply(
             }
             match existing {
                 Some(issue) => {
-                    let attached = attach(
+                    let (attached, throttled) = attach(
                         conn,
                         router,
                         &issue,
-                        event.id,
+                        stored,
                         Action::Update,
                         &rule,
                         &draft.class,
@@ -126,18 +156,23 @@ pub async fn apply(
                         coalesce_key.as_deref(),
                         summary,
                         (draft.severity, draft.human_mention),
+                        mention_min_interval_secs,
                     )
                     .await?;
-                    json!({"decision": name, "rule": rule, "issue_id": issue.id,
-                        "merged": true, "attached": attached_name(attached)})
+                    let mut out = json!({"decision": name, "rule": rule, "issue_id": issue.id,
+                        "merged": true, "attached": attached_name(attached)});
+                    if throttled {
+                        out["mention_throttled"] = json!(true);
+                    }
+                    out
                 }
                 None => {
                     let issue = created.expect("sin issue existente, se creó uno");
-                    let attached = attach(
+                    let (attached, throttled) = attach(
                         conn,
                         router,
                         &issue,
-                        event.id,
+                        stored,
                         Action::Create,
                         &rule,
                         &draft.class,
@@ -145,10 +180,15 @@ pub async fn apply(
                         coalesce_key.as_deref(),
                         summary,
                         (draft.severity, draft.human_mention),
+                        mention_min_interval_secs,
                     )
                     .await?;
-                    json!({"decision": name, "rule": rule, "issue_id": issue.id,
-                        "merged": false, "attached": attached_name(attached)})
+                    let mut out = json!({"decision": name, "rule": rule, "issue_id": issue.id,
+                        "merged": false, "attached": attached_name(attached)});
+                    if throttled {
+                        out["mention_throttled"] = json!(true);
+                    }
+                    out
                 }
             }
         }
@@ -173,11 +213,11 @@ pub async fn apply(
             };
             match issue {
                 Some(issue) => {
-                    let attached = attach(
+                    let (attached, throttled) = attach(
                         conn,
                         router,
                         &issue,
-                        event.id,
+                        stored,
                         Action::Update,
                         &rule,
                         &class,
@@ -185,10 +225,15 @@ pub async fn apply(
                         coalesce_key.as_deref(),
                         summary,
                         (severity, human_mention),
+                        mention_min_interval_secs,
                     )
                     .await?;
-                    json!({"decision": name, "rule": rule, "issue_id": issue.id, "role": role,
-                        "attached": attached_name(attached)})
+                    let mut out = json!({"decision": name, "rule": rule, "issue_id": issue.id, "role": role,
+                        "attached": attached_name(attached)});
+                    if throttled {
+                        out["mention_throttled"] = json!(true);
+                    }
+                    out
                 }
                 None => {
                     emit_unmatched(conn, stored, "no_target_issue", Some(&rule)).await?;
@@ -219,7 +264,7 @@ pub async fn apply(
                         conn,
                         router,
                         issue,
-                        event.id,
+                        stored,
                         Action::Annotate,
                         &rule_name,
                         "annotation",
@@ -227,6 +272,7 @@ pub async fn apply(
                         None,
                         summary,
                         (Severity::Normal, false),
+                        0,
                     )
                     .await?;
                     Some(issue.id)
@@ -270,7 +316,7 @@ async fn attach(
     conn: &mut PgConnection,
     router: &Router,
     issue: &IssueRecord,
-    event_id: EventId,
+    stored: &StoredEvent,
     action: Action,
     rule: &str,
     class: &str,
@@ -278,21 +324,48 @@ async fn attach(
     coalesce_key: Option<&str>,
     summary: Value,
     (severity, human_mention): (Severity, bool),
-) -> Result<Attached, RulesError> {
+    mention_min_interval_secs: u32,
+) -> Result<(Attached, bool), RulesError> {
     let key = match (coalesce_key, fingerprint) {
         (Some(key), _) => key.to_owned(),
         (None, Some(fp)) => format!("{class}:{fp}"),
         (None, None) => format!("{class}:{}", issue.id),
     };
-    let window_secs = match action {
+    let mut window_secs = match action {
         Action::Annotate => 0,
         Action::Create | Action::Update => router.window_secs(&issue.role, class),
     };
-    Ok(issue_events::attach(
+    let mut mention_throttled = false;
+    if action != Action::Annotate
+        && human_mention
+        && stored.event.kind.as_str() == HUMAN_COMMENT_KIND
+        && mention_min_interval_secs > 0
+        && let Some(last_at) = issue_events::last_mention_effective_at(
+            conn,
+            issue.id,
+            stored.event.id,
+            stored.received_at,
+        )
+        .await?
+    {
+        let next_allowed =
+            last_at + chrono::Duration::seconds(i64::from(mention_min_interval_secs));
+        if stored.received_at < next_allowed {
+            let remaining_ms = (next_allowed - stored.received_at).num_milliseconds();
+            let remaining_secs = u32::try_from((remaining_ms + 999) / 1000)
+                .unwrap_or(mention_min_interval_secs)
+                .clamp(1, mention_min_interval_secs);
+            if remaining_secs > window_secs {
+                window_secs = remaining_secs;
+                mention_throttled = true;
+            }
+        }
+    }
+    let attached = issue_events::attach(
         conn,
         &Attach {
             issue_id: issue.id,
-            event_id,
+            event_id: stored.event.id,
             action,
             rule: rule.to_owned(),
             coalesce_key: Some(key),
@@ -302,7 +375,8 @@ async fn attach(
             human_mention,
         },
     )
-    .await?)
+    .await?;
+    Ok((attached, mention_throttled))
 }
 
 const fn attached_name(attached: Attached) -> &'static str {

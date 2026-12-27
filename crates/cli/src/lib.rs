@@ -1118,7 +1118,7 @@ fn parse_key_create(rest: &[String]) -> Result<KeyRequest, CliError> {
                 .split(',')
                 .map(|s| Scope::parse(s.trim()))
                 .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| usage("--scopes acepta read, operate y approve"))
+                .ok_or_else(|| usage("--scopes acepta read, operate, approve y control"))
         })
         .transpose()?;
     Ok(KeyRequest {

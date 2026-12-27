@@ -5504,6 +5504,34 @@ impl Worker {
         Ok(compiled)
     }
 
+    /// Redactor para el paquete de incidente (RH-20, H32): combina el entorno del agente con las
+    /// credenciales estáticas configuradas (`AK_CRED_*` y, si está configurado, los archivos de
+    /// `AK_CREDENTIALS_DIR`).
+    fn incident_redactor(&self) -> SandboxEnv {
+        let mut redactor = self.config.agent_env.clone();
+        for (name, value) in self.config.static_credentials.iter() {
+            redactor.set(format!("static:{name}"), value);
+        }
+        if let Some(dir) = &self.config.credentials_dir
+            && let Ok(entries) = std::fs::read_dir(dir)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    let value = text.trim_end_matches(['\n', '\r']);
+                    if !value.is_empty() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        redactor.set(format!("static_dir:{name}"), value);
+                    }
+                }
+            }
+        }
+        redactor
+    }
+
     /// Texto del paquete de incidente del issue: el guardado, o uno nuevo que se guarda. Un error
     /// no corta la corrida: el agente sigue sin paquete y queda en el log.
     async fn incident_package(
@@ -5521,7 +5549,7 @@ impl Worker {
             }
             drop(conn);
             let now = self.scheduler.current_time().await?;
-            let redactor = self.config.agent_env.clone();
+            let redactor = self.incident_redactor();
             let redact = move |text: &str| redactor.redact(text);
             let issue_ref = ak_enricher::IssueRef {
                 id: issue.id,

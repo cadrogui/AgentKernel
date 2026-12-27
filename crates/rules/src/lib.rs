@@ -18,8 +18,8 @@ mod router;
 mod template;
 
 pub use consumer::{
-    DEFAULT_MAX_PENDING_REENTRIES, ROUTER_CONSUMER, RouterConsumer, RulesError, apply,
-    issue_from_outcome,
+    DEFAULT_MAX_PENDING_REENTRIES, DEFAULT_MENTION_MIN_INTERVAL_SECS, ROUTER_CONSUMER,
+    RouterConsumer, RulesError, apply, apply_with_mention_interval, issue_from_outcome,
 };
 pub use reconcile::{
     MISMATCH_KIND, Mismatch, MismatchReason, ReconcileConfig, ReconcileReport, RouteKey,

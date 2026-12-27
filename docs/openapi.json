@@ -1200,7 +1200,7 @@
         "security": [
           {
             "api_key": [
-              "operate"
+              "control"
             ]
           }
         ]
@@ -1447,7 +1447,7 @@
         "security": [
           {
             "api_key": [
-              "operate"
+              "control"
             ]
           }
         ]
@@ -1681,7 +1681,7 @@
         "security": [
           {
             "api_key": [
-              "operate"
+              "control"
             ]
           }
         ]
@@ -3125,7 +3125,7 @@
         "security": [
           {
             "api_key": [
-              "operate"
+              "control"
             ]
           }
         ]
@@ -3251,7 +3251,7 @@
         "security": [
           {
             "api_key": [
-              "operate"
+              "control"
             ]
           }
         ]
@@ -3377,7 +3377,7 @@
         "security": [
           {
             "api_key": [
-              "operate"
+              "control"
             ]
           }
         ]
@@ -6974,7 +6974,8 @@
         "enum": [
           "read",
           "operate",
-          "approve"
+          "approve",
+          "control"
         ]
       },
       "SkillUsage": {

@@ -4,7 +4,8 @@
 
 const MASK: &str = "***";
 
-/// Prefijos de tokens conocidos (GitHub, GitLab, Slack, Anthropic/OpenAI, AWS, JWT).
+/// Prefijos de tokens conocidos (GitHub, GitLab, Slack, Anthropic/OpenAI, AWS, Google, Vault,
+/// npm, JWT).
 const TOKEN_PREFIXES: &[&str] = &[
     "ghp_",
     "gho_",
@@ -13,15 +14,36 @@ const TOKEN_PREFIXES: &[&str] = &[
     "ghr_",
     "github_pat_",
     "glpat-",
+    "glrt-",
+    "gldt-",
     "xoxb-",
     "xoxp-",
     "xoxa-",
     "xoxs-",
+    "xoxe-",
+    "xapp-",
     "sk-",
     "AKIA",
     "ASIA",
+    "AIza",
+    "hvs.",
+    "npm_",
     "eyJ",
 ];
+
+/// API key propia de AgentKernel: `ak_<16 hex>_<64 hex>` (ADR-0021).
+fn is_ak_api_key(word: &str) -> bool {
+    let Some(rest) = word.strip_prefix("ak_") else {
+        return false;
+    };
+    let Some((prefix, secret)) = rest.split_once('_') else {
+        return false;
+    };
+    let is_hex = |s: &str, len: usize| {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    is_hex(prefix, 16) && is_hex(secret, 64)
+}
 
 /// Claves cuyo valor se tapa en `clave=valor` o `clave: valor` (sin distinguir mayúsculas).
 const SENSITIVE_KEYS: &[&str] = &[
@@ -76,9 +98,10 @@ fn scrub_tokens(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut word = String::new();
     let flush = |word: &mut String, out: &mut String| {
-        let secret = TOKEN_PREFIXES
-            .iter()
-            .any(|p| word.starts_with(p) && word.len() >= p.len() + 12);
+        let secret = is_ak_api_key(word)
+            || TOKEN_PREFIXES
+                .iter()
+                .any(|p| word.starts_with(p) && word.len() >= p.len() + 12);
         out.push_str(if secret { MASK } else { word });
         word.clear();
     };
@@ -179,6 +202,12 @@ mod tests {
             ("{\"api_key\": \"zzz\"}", "{\"api_key\": \"***\"}"),
             ("token=ñandú x", "token=*** x"),
             ("jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig", "jwt ***"),
+            ("slack xapp-1-A0123456789-abcdef012345", "slack ***"),
+            ("vault hvs.CAESIFakeVaultToken012345", "vault ***"),
+            (
+                "ak ak_0123456789abcdef_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef end",
+                "ak *** end",
+            ),
         ];
         for (input, want) in cases {
             assert_eq!(scrub(input), want, "{input}");

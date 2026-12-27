@@ -32,6 +32,10 @@ pub enum Scope {
     Read,
     Operate,
     Approve,
+    /// Pausar, reanudar y resetear el breaker de roles e issues (RH-20, H23). Separado de
+    /// `operate` para que la key del adaptador de Slack (`read,operate`) no pueda pausar ni
+    /// resetear.
+    Control,
 }
 
 impl Scope {
@@ -40,6 +44,7 @@ impl Scope {
             Self::Read => "read",
             Self::Operate => "operate",
             Self::Approve => "approve",
+            Self::Control => "control",
         }
     }
 
@@ -48,6 +53,7 @@ impl Scope {
             "read" => Some(Self::Read),
             "operate" => Some(Self::Operate),
             "approve" => Some(Self::Approve),
+            "control" => Some(Self::Control),
             _ => None,
         }
     }
@@ -103,11 +109,12 @@ pub struct Principal {
 }
 
 impl Principal {
-    /// `operate` y `approve` implican `read`; entre ellos no hay implicación (ADR-0021).
+    /// `operate`, `approve` y `control` implican `read`; entre ellos no hay implicación
+    /// (ADR-0021, RH-20).
     pub fn has(&self, scope: Scope) -> bool {
         match scope {
             Scope::Read => !self.scopes.is_empty(),
-            Scope::Operate | Scope::Approve => self.scopes.contains(&scope),
+            Scope::Operate | Scope::Approve | Scope::Control => self.scopes.contains(&scope),
         }
     }
 
@@ -222,6 +229,11 @@ scope_extractor!(
     Scope::Approve,
     "Extractor: key con scope `approve`."
 );
+scope_extractor!(
+    CanControl,
+    Scope::Control,
+    "Extractor: key con scope `control`."
+);
 
 #[cfg(test)]
 mod tests {
@@ -280,10 +292,30 @@ mod tests {
             scopes: scopes.iter().copied().collect(),
         };
         let read = with(&[Scope::Read]);
-        assert!(read.has(Scope::Read) && !read.has(Scope::Operate) && !read.has(Scope::Approve));
+        assert!(
+            read.has(Scope::Read)
+                && !read.has(Scope::Operate)
+                && !read.has(Scope::Approve)
+                && !read.has(Scope::Control)
+        );
         let operate = with(&[Scope::Operate]);
-        assert!(operate.has(Scope::Read) && !operate.has(Scope::Approve));
+        assert!(
+            operate.has(Scope::Read)
+                && !operate.has(Scope::Approve)
+                && !operate.has(Scope::Control)
+        );
         let approve = with(&[Scope::Approve]);
-        assert!(approve.has(Scope::Read) && !approve.has(Scope::Operate));
+        assert!(
+            approve.has(Scope::Read)
+                && !approve.has(Scope::Operate)
+                && !approve.has(Scope::Control)
+        );
+        let control = with(&[Scope::Control]);
+        assert!(
+            control.has(Scope::Read)
+                && control.has(Scope::Control)
+                && !control.has(Scope::Operate)
+                && !control.has(Scope::Approve)
+        );
     }
 }

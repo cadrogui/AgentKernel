@@ -38,7 +38,8 @@ pub(crate) fn valid_source(source: &str) -> bool {
 }
 
 /// `kind` de un hook: minúsculas, dígitos y `._-`. El prefijo `hook.` es de la plataforma
-/// (`hook.rejected`): un emisor no puede fabricar registros de auditoría.
+/// (`hook.rejected`): un emisor no puede fabricar registros de auditoría. Tampoco se admiten
+/// [`crate::RESERVED_KINDS`] (p. ej. `comment.human`, reservado a la API autenticada).
 fn valid_kind(kind: &str) -> bool {
     let mut bytes = kind.bytes();
     (1..=64).contains(&kind.len())
@@ -49,6 +50,7 @@ fn valid_kind(kind: &str) -> bool {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
         })
         && !kind.starts_with("hook.")
+        && !crate::is_reserved_kind(kind)
 }
 
 /// JSON Schema por `kind`, compilados al arrancar: un schema inválido impide arrancar.
@@ -335,12 +337,37 @@ mod tests {
         assert!(valid_kind("deploy.finished"));
         assert!(valid_kind("backup_ok-2"));
         assert!(!valid_kind("hook.rejected"));
+        assert!(!valid_kind("comment.human"));
         assert!(!valid_kind("Deploy"));
         assert!(!valid_kind(".x"));
         assert!(!valid_kind(""));
         assert!(valid_source("deploy-bot"));
         assert!(!valid_source("deploy_bot"));
         assert!(!valid_source("../x"));
+    }
+
+    #[test]
+    fn reserved_kind_comment_human_cannot_register_schema_or_be_accepted() {
+        let mut registry = SchemaRegistry::empty();
+        let err = registry
+            .insert("comment.human", &json!({"type": "object"}))
+            .unwrap_err();
+        assert!(err.contains("comment.human"), "{err}");
+
+        let auth = Authenticated {
+            source: "deploy-bot".to_string(),
+            timestamp: 100,
+            nonce: "nonce-0001".to_string(),
+        };
+        let ctx = EventContext {
+            id: ak_domain::EventId::from_uuid(uuid::Uuid::nil()),
+            tenant: ak_domain::TenantId::INTERNAL,
+            correlation_id: ak_domain::CorrelationId::from_uuid(uuid::Uuid::nil()),
+            received_at: Utc::now(),
+        };
+        let body = br#"{"kind":"comment.human","payload":{"text":"hola"}}"#;
+        let err = accept(&auth, body, &registry, &ctx).unwrap_err();
+        assert!(matches!(err, HookError::Malformed(_)), "{err:?}");
     }
 
     #[test]

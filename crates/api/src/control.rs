@@ -28,7 +28,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::ApiState;
-use crate::auth::{CanOperate, CanRead, Principal};
+use crate::auth::{CanControl, CanOperate, CanRead, Principal};
 use crate::dto::Issue;
 use crate::error::{ApiError, ErrorBody};
 
@@ -235,10 +235,10 @@ async fn issue_dto(pool: &PgPool, who: &Principal, id: IssueId) -> Result<Issue,
         (status = 422, body = ErrorBody),
         (status = 503, body = ErrorBody),
     ),
-    security(("api_key" = ["operate"]))
+    security(("api_key" = ["control"]))
 )]
 pub async fn pause_role(
-    CanOperate(who): CanOperate,
+    CanControl(who): CanControl,
     State(state): State<ApiState>,
     Path(role): Path<String>,
     body: Result<Option<Json<ControlRequest>>, JsonRejection>,
@@ -282,10 +282,10 @@ pub async fn pause_role(
         (status = 422, body = ErrorBody),
         (status = 503, body = ErrorBody),
     ),
-    security(("api_key" = ["operate"]))
+    security(("api_key" = ["control"]))
 )]
 pub async fn resume_role(
-    CanOperate(who): CanOperate,
+    CanControl(who): CanControl,
     State(state): State<ApiState>,
     Path(role): Path<String>,
     body: Result<Option<Json<ControlRequest>>, JsonRejection>,
@@ -321,10 +321,10 @@ pub async fn resume_role(
         (status = 422, body = ErrorBody),
         (status = 503, body = ErrorBody),
     ),
-    security(("api_key" = ["operate"]))
+    security(("api_key" = ["control"]))
 )]
 pub async fn reset_role_breaker(
-    CanOperate(who): CanOperate,
+    CanControl(who): CanControl,
     State(state): State<ApiState>,
     Path(role): Path<String>,
     body: Result<Option<Json<ControlRequest>>, JsonRejection>,
@@ -360,10 +360,10 @@ pub async fn reset_role_breaker(
         (status = 422, body = ErrorBody),
         (status = 503, body = ErrorBody),
     ),
-    security(("api_key" = ["operate"]))
+    security(("api_key" = ["control"]))
 )]
 pub async fn pause_issue(
-    CanOperate(who): CanOperate,
+    CanControl(who): CanControl,
     State(state): State<ApiState>,
     Path(id): Path<String>,
     body: Result<Option<Json<ControlRequest>>, JsonRejection>,
@@ -399,10 +399,10 @@ pub async fn pause_issue(
         (status = 422, body = ErrorBody),
         (status = 503, body = ErrorBody),
     ),
-    security(("api_key" = ["operate"]))
+    security(("api_key" = ["control"]))
 )]
 pub async fn resume_issue(
-    CanOperate(who): CanOperate,
+    CanControl(who): CanControl,
     State(state): State<ApiState>,
     Path(id): Path<String>,
     body: Result<Option<Json<ControlRequest>>, JsonRejection>,
@@ -435,10 +435,10 @@ pub async fn resume_issue(
         (status = 422, body = ErrorBody),
         (status = 503, body = ErrorBody),
     ),
-    security(("api_key" = ["operate"]))
+    security(("api_key" = ["control"]))
 )]
 pub async fn reset_issue_breaker(
-    CanOperate(who): CanOperate,
+    CanControl(who): CanControl,
     State(state): State<ApiState>,
     Path(id): Path<String>,
     body: Result<Option<Json<ControlRequest>>, JsonRejection>,

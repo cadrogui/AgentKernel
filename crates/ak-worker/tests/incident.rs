@@ -145,3 +145,97 @@ async fn the_first_wake_of_an_alert_issue_gets_the_incident_package(pool: PgPool
         from_runs
     );
 }
+
+/// RH-20 (H32): el redactor del paquete de incidente incluye las credenciales estáticas
+/// configuradas en el worker (`static_credentials` y `credentials_dir`), incluso si no tienen
+/// un prefijo conocido por `ak_enricher::scrub`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn incident_package_redacts_static_credentials_from_env_and_dir(pool: PgPool) {
+    const ENV_SECRET: &str = "valor-estatico-sin-prefijo-env-987654";
+    const DIR_SECRET: &str = "valor-estatico-sin-prefijo-dir-123456";
+
+    let mut s = setup("success", None);
+    let cred_dir = tempfile::tempdir().unwrap();
+    std::fs::write(cred_dir.path().join("db-ro"), format!("{DIR_SECRET}\n")).unwrap();
+    s.config
+        .static_credentials
+        .set("AK_CRED_CUSTOM_API", ENV_SECRET);
+    s.config.credentials_dir = Some(cred_dir.path().to_path_buf());
+    std::fs::write(
+        s.roles.path().join("sre.toml"),
+        "name = \"sre\"\n\
+         tools = [\"Bash\", \"Read\"]\n\
+         [context]\n\
+         incident = true\n\
+         [[profiles]]\n\
+         name = \"sre-subscription\"\n\
+         harness = \"claude_code_cli\"\n\
+         provider = \"subscription\"\n\
+         model = \"claude-sonnet-5-5\"\n\
+         max_turns = 30\n",
+    )
+    .unwrap();
+
+    let app = app_pool(&pool).await;
+    emit(
+        &app,
+        EventSource::Alertmanager,
+        "alert.firing",
+        Subject {
+            service: Some("api".to_owned()),
+            env: Some("prod".to_owned()),
+            fingerprint: Some("f-static-redaction".to_owned()),
+            ..Subject::default()
+        },
+        json!({
+            "status": "firing",
+            "alertname": "LeakCheck",
+            "severity": "critical",
+            "labels": {"alertname": "LeakCheck", "job": "api"},
+            "annotations": {
+                "summary": format!("falló con {ENV_SECRET} y {DIR_SECRET}"),
+                "description": format!("detalle {DIR_SECRET}"),
+            },
+            "starts_at": chrono::Utc::now().to_rfc3339(),
+        }),
+    )
+    .await;
+
+    let mut w = worker(&pool, s.config.clone()).await;
+    let reports = w.run_until_idle().await.unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+
+    let stored_json: Value = sqlx::query_scalar("SELECT package FROM incident_packages")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let serialized = stored_json.to_string();
+    assert!(
+        !serialized.contains(ENV_SECRET),
+        "el paquete guardado no debe filtrar AK_CRED_*: {serialized}"
+    );
+    assert!(
+        !serialized.contains(DIR_SECRET),
+        "el paquete guardado no debe filtrar AK_CREDENTIALS_DIR: {serialized}"
+    );
+
+    let run_id: Uuid = sqlx::query_scalar("SELECT id FROM runs LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let l2 = std::fs::read_to_string(
+        ak_worker::RunPaths::new(s.workspaces.path(), ak_domain::RunId::from_uuid(run_id))
+            .spool
+            .join("l2.txt"),
+    )
+    .unwrap();
+    assert!(l2.contains("# Paquete de incidente"), "{l2}");
+    assert!(
+        !l2.contains(ENV_SECRET),
+        "L2 no debe filtrar AK_CRED_*: {l2}"
+    );
+    assert!(
+        !l2.contains(DIR_SECRET),
+        "L2 no debe filtrar AK_CREDENTIALS_DIR: {l2}"
+    );
+}
