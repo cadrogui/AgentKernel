@@ -506,3 +506,146 @@ fn unknown_object_kind_normalizes_safely_with_minimal_payload() {
     assert!(flag.subject.self_actor, "identidad por id numérico (H33)");
     assert_eq!(flag.payload["action"], Value::Null);
 }
+
+/// RH-27 r2 (B3): webhooks reales de proyecto de GitLab que envían `event_name` sin
+/// `object_kind` (`repository_update`, `user_add_to_team`, con o sin `project.id`) entran por
+/// `generic()` con payload mínimo y reconocen `self_actor` vía `user_id`/`user_username`.
+#[test]
+fn event_name_without_object_kind_normalizes_through_generic() {
+    // `repository_update` sin `object_kind` ni `project.id`, con `user_id` del bot.
+    let repo_update_no_id = serde_json::to_vec(&json!({
+        "event_name": "repository_update",
+        "user_id": 4242,
+        "user_name": "Bot",
+        "user_email": "bot@example.com",
+        "project": {
+            "path_with_namespace": "acme/api",
+            "web_url": "https://gitlab.example.com/acme/api"
+        },
+        "changes": [{"before": "0000", "after": "1111", "ref": "refs/heads/main"}]
+    }))
+    .unwrap();
+    let e = normalize_gitlab(
+        "System Hook",
+        "uuid-repo-update-1",
+        &repo_update_no_id,
+        &identity(),
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(e.source, EventSource::Gitlab);
+    assert_eq!(e.kind.as_str(), "repository_update");
+    assert_eq!(e.subject.repo.as_deref(), Some("acme/api"));
+    assert!(e.subject.self_actor, "fallback a user_id");
+    assert_eq!(e.payload["action"], Value::Null);
+    assert!(e.payload.get("project_id").is_none());
+    assert!(e.payload.get("changes").is_none());
+
+    // `repository_update` con `project.id` numérico y usuario humano.
+    let repo_update_with_id = serde_json::to_vec(&json!({
+        "event_name": "repository_update",
+        "user_id": 99,
+        "user_username": "mcarozzi",
+        "project": {
+            "id": 15,
+            "path_with_namespace": "acme/api"
+        }
+    }))
+    .unwrap();
+    let e = normalize_gitlab(
+        "System Hook",
+        "uuid-repo-update-2",
+        &repo_update_with_id,
+        &identity(),
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(e.kind.as_str(), "repository_update");
+    assert_eq!(e.subject.repo.as_deref(), Some("acme/api"));
+    assert!(!e.subject.self_actor);
+    assert_eq!(e.payload["project_id"], 15);
+    assert_eq!(e.payload["sender"], "mcarozzi");
+
+    // `user_add_to_team` sin `object_kind` ni `project.id`, con `user_username` humano.
+    let team_no_id = serde_json::to_vec(&json!({
+        "event_name": "user_add_to_team",
+        "user_id": 99,
+        "user_username": "mcarozzi",
+        "user_email": "mcarozzi@example.com",
+        "access_level": "Maintainer",
+        "project": {
+            "path_with_namespace": "acme/api"
+        }
+    }))
+    .unwrap();
+    let e = normalize_gitlab(
+        "Member Hook",
+        "uuid-team-1",
+        &team_no_id,
+        &identity(),
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(e.source, EventSource::Gitlab);
+    assert_eq!(e.kind.as_str(), "user_add_to_team");
+    assert_eq!(e.subject.repo.as_deref(), Some("acme/api"));
+    assert!(!e.subject.self_actor);
+    assert_eq!(e.payload["sender"], "mcarozzi");
+    assert!(e.payload.get("project_id").is_none());
+    assert!(e.payload.get("user_email").is_none());
+
+    // `user_add_to_team` con `project.id` y `user_username` del bot.
+    let team_with_id = serde_json::to_vec(&json!({
+        "event_name": "user_add_to_team",
+        "user_username": "project_15_bot_8f3a",
+        "project": {
+            "id": 15,
+            "path_with_namespace": "acme/api"
+        }
+    }))
+    .unwrap();
+    let e = normalize_gitlab(
+        "Member Hook",
+        "uuid-team-2",
+        &team_with_id,
+        &identity(),
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(e.kind.as_str(), "user_add_to_team");
+    assert_eq!(e.subject.repo.as_deref(), Some("acme/api"));
+    assert!(e.subject.self_actor, "fallback a user_username");
+    assert_eq!(e.payload["project_id"], 15);
+    assert_eq!(e.payload["sender"], "project_15_bot_8f3a");
+
+    // `project.id` no numérico sigue fallando con Malformed.
+    let mut bad_pipeline: Value = serde_json::from_slice(&body("pipeline.failed")).unwrap();
+    bad_pipeline["project"]["id"] = json!("no-numerico");
+    assert!(matches!(
+        normalize_gitlab(
+            "Pipeline Hook",
+            "uuid-pipe-bad-id",
+            &serde_json::to_vec(&bad_pipeline).unwrap(),
+            &identity(),
+            &ctx(),
+        ),
+        Err(GitlabError::Malformed { .. })
+    ));
+
+    // `pipeline` sin `project.id` falla cerrado al correlacionar `merge_request`.
+    let mut no_id_pipeline: Value = serde_json::from_slice(&body("pipeline.failed")).unwrap();
+    no_id_pipeline["project"]
+        .as_object_mut()
+        .unwrap()
+        .remove("id");
+    let e = normalize_gitlab(
+        "Pipeline Hook",
+        "uuid-pipe-no-id",
+        &serde_json::to_vec(&no_id_pipeline).unwrap(),
+        &identity(),
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(e.subject.pr, None);
+    assert_eq!(e.payload["pull_requests"], json!([]));
+}

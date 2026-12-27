@@ -1120,4 +1120,99 @@ title = "x"
         Router::from_toml(non_ignore),
         Err(ConfigError::Rule { .. })
     ));
+
+    // RH-27 r2 (B2): `kind = "*"` está prohibido para `internal` y `hook`.
+    for forbidden_source in ["internal", "hook"] {
+        let forbidden = format!(
+            r#"
+[[rule]]
+name = "bad-{forbidden_source}"
+kind = "*"
+source = "{forbidden_source}"
+action = "ignore"
+reason = "no permitido"
+"#
+        );
+        assert!(
+            matches!(Router::from_toml(&forbidden), Err(ConfigError::Rule { .. })),
+            "source = {forbidden_source} debería rechazarse con kind = \"*\""
+        );
+    }
+
+    // RH-27 r2 (B2): ninguna regla posterior para la misma `source` (o sin `source`) puede
+    // quedar sombreada por un `kind = "*"` incondicional (sin `when`).
+    let shadowed_same_source = r#"
+[[rule]]
+name = "gitlab-other"
+kind = "*"
+source = "gitlab"
+action = "ignore"
+reason = "catch-all"
+
+[[rule]]
+name = "gitlab-late"
+kind = "pr.opened"
+source = "gitlab"
+action = "ignore"
+reason = "inalcanzable"
+"#;
+    assert!(matches!(
+        Router::from_toml(shadowed_same_source),
+        Err(ConfigError::Rule { ref rule, .. }) if rule == "gitlab-late"
+    ));
+
+    let shadowed_no_source = r#"
+[[rule]]
+name = "gitlab-other"
+kind = "*"
+source = "gitlab"
+action = "ignore"
+reason = "catch-all"
+
+[[rule]]
+name = "any-source-late"
+kind = "pr.opened"
+action = "ignore"
+reason = "sombreada para gitlab"
+"#;
+    assert!(matches!(
+        Router::from_toml(shadowed_no_source),
+        Err(ConfigError::Rule { ref rule, .. }) if rule == "any-source-late"
+    ));
+
+    // Una regla posterior de otra fuente o tras un `kind = "*"` condicional (`when`) sí es válida.
+    let other_source_after = r#"
+[[rule]]
+name = "gitlab-other"
+kind = "*"
+source = "gitlab"
+action = "ignore"
+reason = "catch-all"
+
+[[rule]]
+name = "github-ok"
+kind = "pr.opened"
+source = "github"
+action = "ignore"
+reason = "otra fuente"
+"#;
+    assert!(Router::from_toml(other_source_after).is_ok());
+
+    let conditional_wildcard = r#"
+[[rule]]
+name = "gitlab-draft-ignore"
+kind = "*"
+source = "gitlab"
+when = { "payload.action" = "draft" }
+action = "ignore"
+reason = "condicional"
+
+[[rule]]
+name = "gitlab-specific"
+kind = "pr.opened"
+source = "gitlab"
+action = "ignore"
+reason = "alcanzable"
+"#;
+    assert!(Router::from_toml(conditional_wildcard).is_ok());
 }
