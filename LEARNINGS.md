@@ -2989,3 +2989,38 @@ Estas no son errores cometidos en este repo; son trampas conocidas de las herram
 - Regla: en `docker_config` (`crates/ak-worker/tests/sandbox_docker.rs`, sin tocar `common::setup`) fijar `default_run_timeout = 180 s` (por debajo del menor `ttl_secs` de catálogo en el archivo: 600 s en `gh-docker-pub` y 900 s en `policies/credentials.toml`, H18) y `verify_timeout = 90 s`, conservando topes cortos explícitos en los tests cuyo objeto es probar el vencimiento (p. ej. `timeout_secs = 2`); y en tests de corte de un hook en Docker, acotar la diferencia respecto al arranque medido contra la constante del hook más un margen explícito, con espera acotada y limpieza del contenedor para no colgarse ante regresiones.
 - Trigger: `FailReason::Timeout` con `timeout_secs: 10`, `base_unpinned`, `outcome: "timeout"` en 30 s o cota fija de reloj de pared que incluye `docker run` en `sandbox_docker.rs`.
 - Aplicaciones: 1 (T-31: `crates/ak-worker/tests/sandbox_docker.rs`)
+
+### L-1118 · `routine_cleanup` en `ak-host-guard` puede tapar un piso `R3 secrets` si el comando ya era `R3 data_destruction` (T-22c-2b-3b-3a, 2026-12-26)
+- Síntoma: el test de propiedad sobre el corpus detectó que `docker compose -p ak-dec -f infra/docker-compose.yml down -v ~/.ssh/id_rsa` devolvía `Allow` en `ak-host-guard` pese a dar `R3` en el clasificador.
+- Causa raíz: `Classification::max` conserva el primer `R3` (`DataDestruction` de `down -v`) sobre el segundo (`Secrets` de `argv_secret_floor`); al no propagar `has_r3_floor` en `classify_command_ctx_with_floor` y `simple_cache`, `host_guard` vio `routine_cleanup == true` y dejó pasar el comando.
+- Regla: `classify_command_ctx_with_floor` y `simple_cache` almacenan y propagan `(C, has_r3_floor: bool)` (sin recalcular `argv_secret_floor` en aciertos de caché) para que `routine_cleanup` nunca anule un piso `R3` por credenciales en `argv` ni por redirecciones; y si `res.unknown` coincide con `r3_pattern` (`truncate -s 0 …`), `r3_pattern` se aplica antes del piso para conservar `DataDestruction` y su `confirmation_target`.
+- Trigger: un comando permitido por `routine_cleanup` con argumento de credenciales, o un comando `r3_pattern` (`truncate`) sobre un archivo de credenciales.
+- Aplicaciones: 2 (T-22c-2b-3b-3a r1 y r2: `crates/policy/src/rules.rs`, `crates/policy/src/host_guard.rs`, `crates/policy/tests/argv_secrets.rs`)
+
+### L-1119 · En un extractor de `argv`, filtrar esquemas URI (`scheme://`) antes de partir `origen:destino` por `:` (T-22c-2b-3b-3a, 2026-12-26)
+- Síntoma: al partir por `:` cualquier palabra donde algún segmento empieza por `/`, `~` o `.`, una URL remota como `https://curl.se/ca/cacert.pem` tiene `//curl.se/ca/cacert.pem` a la derecha de `:`, que empieza por `/` y termina en `.pem`.
+- Causa raíz: `:` es el separador tanto del esquema URI como de `origen:destino` en montajes/scp; si el corte por `:` corre antes del filtro de URLs, el sufijo `//…` se evalúa como ruta absoluta local.
+- Regla: en `for_each_argv_candidate`, detectar `scheme://` (pelando `file://[localhost]` e ignorando cualquier otro esquema) siempre antes de dividir por `:`.
+- Trigger: cualquier extractor léxico que combine extracción de `origen:destino` con exclusión de URLs remotas.
+- Aplicaciones: 1 (T-22c-2b-3b-3a: `crates/policy/src/rules.rs`)
+
+### L-1120 · Envoltorios y lanzadores (`eval`, `sh -c`, `rtk`, `flock`, `docker run`, `kubectl exec --`, `watch`) deben delegar `argv_secret_floor` al comando interno (T-22c-2b-3b-3a, 2026-12-26)
+- Síntoma: evaluar el texto completo de `sh -c '/usr/bin/ssh -i …'`, `rtk run -c '/usr/bin/ssh -i …'`, `docker run … alpine echo ~/.ssh/id_rsa` o `watch kubectl --kubeconfig ~/.kube/config get pods` con el nombre del lanzador dispara falsos positivos `R3 secrets` al perder las exenciones del programa interno.
+- Causa raíz: el texto delegado por `-c`/tras `<imagen>`/`--` se ejecuta con el programa interno, no como ruta del lanzador.
+- Regla: no pasar la cola delegada por `argv_secret_floor` bajo el nombre del lanzador: `sh -c`/`rtk Shell`/`flock Shell` omiten el script (ya evaluado vía `nested`), y `docker run`/`kubectl exec --`/`watch` delegan el comando interno a `argv_secret_floor` con su propio programa.
+- Trigger: reglas por programa sobre `argv` que corren antes de desenvolver lanzadores o subshells.
+- Aplicaciones: 2 (T-22c-2b-3b-3a r1 y r2: `crates/policy/src/rules.rs`)
+
+### L-1121 · Un camino rápido en `resolve_lexical` que omite `collapsed_*` debe caer a `lex.full` y precomputar `CwdHints` incluyendo padres de ventanas (T-22c-2b-3b-3a r2, 2026-12-26)
+- Síntoma: con `--cwd /workspace/.git/hooks`, `echo x > a` bajó de `R3` a `R1`; con `--cwd /home/agent/.ssh`, `cat < config` bajó de `R3` a `R0`; con `--cwd /Users/x/.config/[id]`, `echo x > ../git/config` bajó de `R3` a `R2`; con `--cwd /workspace/.github`, `echo x > workflows` bajó de `R3` a `R1`. `diff.py` no lo vio porque solo prueba `--cwd /workspace`.
+- Causa raíz: (1) en `main`, `collapsed_one`/`collapsed_run` siempre contenían `lex.full` (con `cwd`), así que sustituirlos por `None` desactivaba reglas que dependían del `cwd`; (2) `need_collapsed` miraba expansiones solo en `target`, no en `cwd`; (3) el camino rápido de nombre simple miraba prefijos del sistema en `cwd`, no componentes padre de ventanas multi-segmento (`.github`, `.git`, `gcloud*`).
+- Regla: cuando `collapsed_*` no se calculan, `any_collapsed` evalúa `lex.full`; `need_collapsed` comprueba `has_dd && (has_exp || cwd_hints.has_exp)`; el camino rápido de nombre simple exige `cwd_hints.plain_write_ok` precomputado una vez por `ClassifyCtx`; y todo camino rápido se respalda con un test de equivalencia `camino rápido == camino lento` sobre una matriz amplia de `(CWDS × CMDS)`.
+- Trigger: cualquier optimización o atajo sobre resolución léxica de rutas dependiente de `cwd`.
+- Aplicaciones: 1 (T-22c-2b-3b-3a r2: `crates/policy/src/tools.rs`, `crates/policy/src/lib.rs`)
+
+### L-1122 · El piso `R3` en `argv` necesita separación Nivel A / Nivel B y listas obligatorias de comandos diarios y lecturas (T-22c-2b-3b-3a r2, 2026-12-26)
+- Síntoma: aplicar el predicado de credenciales a toda palabra de todo programa produjo 144 falsos positivos `R3` sobre 207 comandos diarios (`find -name .env`, `grep -n .env .gitignore`, `jq .tls.key`, `git add .env`, `export KUBECONFIG=…`, `cd crates && cargo test credentials`).
+- Causa raíz: los mismos nombres (`.env`, `*.key`, `credentials`, `shadow`) aparecen como patrones, filtros, nombres de recursos remotos y metadatos en programas que no leen archivos por `argv`.
+- Regla: separar Nivel A (almacenes dedicados o ruta con prefijo `/` —solo almacenes en CLIs cloud/cluster—) de Nivel B (nombres relativos sueltos, `credentials` con prefijo `/`/`~`/`../`/`$…/`, `shadow`/`gshadow`/`sudoers` con `etc_dir` y directorio de credenciales activo, solo en la lista cerrada de lectores y `FILE_INPUT_OPTS`), saltear el patrón/script inicial en buscadores/filtros y validar siempre contra las dos listas obligatorias (`t22c2b3b3a-normal.json` y `t22c2b3b3a-lecturas.json`).
+- Trigger: reglas nuevas de `R3` sobre argumentos de línea de comandos.
+- Aplicaciones: 1 (T-22c-2b-3b-3a r2: `crates/policy/src/rules.rs`, `crates/policy/src/tools.rs`, `crates/policy/tests/argv_secrets.rs`)

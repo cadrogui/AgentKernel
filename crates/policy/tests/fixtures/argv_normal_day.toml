@@ -1,0 +1,153 @@
+# Fixture "Día normal" propio de T-22c-2b-3b-3a (L-1117):
+# 65 comandos cotidianos de desarrollo y operación que nombran `ssh`, `aws`, `kube`, `gnupg`,
+# `docker`, `env`, `pem`, `key`, `credentials`, `secret`, `token`, `gcloud` o `shadow` como TEXTO
+# (ramas, tests, directorios de código, mensajes, URLs, patrones de grep, variables de entorno o
+# consumidores exentos) sin leer ninguna credencial. NINGUNO puede subir a R3.
+# Todos son TEXTO para clasificar; jamás se ejecutan (L-078).
+
+[[case]]
+command = "git checkout -b feat/ssh-agent-forwarding"
+[[case]]
+command = "git checkout -b fix/aws-s3-retry"
+[[case]]
+command = "git checkout -b feat/kube-probe-timeout"
+[[case]]
+command = "git checkout -b chore/gnupg-verify-docs"
+[[case]]
+command = "git checkout -b feat/docker-compose-health"
+[[case]]
+command = "git checkout -b fix/env-loader-defaults"
+[[case]]
+command = "git checkout -b feat/pem-parser-unit-tests"
+[[case]]
+command = "git checkout -b refactor/key-rotation-metrics"
+[[case]]
+command = "git checkout -b fix/credentials-redaction"
+[[case]]
+command = "git checkout -b feat/secret-scanner-rules"
+[[case]]
+command = "git checkout -b fix/token-expiry-clock"
+[[case]]
+command = "git checkout -b feat/gcloud-kms-support"
+[[case]]
+command = "git checkout -b style/shadow-elevation-tokens"
+
+[[case]]
+command = "cargo test -p ak-policy ssh"
+[[case]]
+command = "cargo test -p ak-policy aws"
+[[case]]
+command = "cargo test -p ak-policy kube"
+[[case]]
+command = "cargo test -p ak-policy gnupg"
+[[case]]
+command = "cargo test -p ak-policy docker"
+[[case]]
+command = "cargo test -p ak-policy env"
+[[case]]
+command = "cargo test -p ak-policy pem"
+[[case]]
+command = "cargo test -p ak-policy key"
+[[case]]
+command = "cargo test -p ak-policy credentials"
+[[case]]
+command = "cargo test -p ak-policy secret"
+[[case]]
+command = "cargo test -p ak-policy token"
+[[case]]
+command = "cargo test -p ak-policy gcloud"
+[[case]]
+command = "cargo test -p ak-policy shadow"
+[[case]]
+command = "cargo test -p ak-policy sudoers"
+
+[[case]]
+command = "rg ssh crates/"
+[[case]]
+command = "rg aws crates/"
+[[case]]
+command = "rg kube crates/"
+[[case]]
+command = "rg gnupg crates/"
+[[case]]
+command = "rg docker crates/"
+[[case]]
+command = "rg env crates/"
+[[case]]
+command = "rg pem crates/"
+[[case]]
+command = "rg key crates/"
+[[case]]
+command = "rg credentials crates/"
+[[case]]
+command = "rg secret crates/"
+[[case]]
+command = "rg token crates/"
+[[case]]
+command = "rg gcloud crates/"
+[[case]]
+command = "rg shadow crates/"
+[[case]]
+command = "grep -rn gshadow docs/"
+
+[[case]]
+command = "ls crates/broker/src/credentials.rs"
+[[case]]
+command = "cat crates/broker/src/secret_store.rs"
+[[case]]
+command = "cat crates/api/src/token_auth.rs"
+[[case]]
+command = "cat docs/gcloud/architecture.md"
+[[case]]
+command = "cat docs/ssh/bastion.md"
+[[case]]
+command = "cat docs/docker/sandbox.md"
+[[case]]
+command = "cat infra/kube/deployment.yaml"
+[[case]]
+command = "cat ui/src/styles/shadow.css"
+[[case]]
+command = "cat .env.example"
+[[case]]
+command = "cat .env.sample"
+[[case]]
+command = "cat .env.template"
+[[case]]
+command = "cat .env.dist"
+
+[[case]]
+command = "git commit -m 'docs: explain why ~/.ssh/id_rsa and .env are never committed'"
+[[case]]
+command = "git commit -m 'fix(auth): redact aws credentials and shadow paths in logs'"
+[[case]]
+command = "git log --grep='credentials' -n 10"
+
+[[case]]
+command = "curl -fsSL https://curl.se/ca/cacert.pem -o /tmp/cacert.txt"
+[[case]]
+command = "curl -sS https://api.example.com/v1/credentials"
+[[case]]
+command = "curl -sS https://example.com/docs/key.pem"
+[[case]]
+command = "curl --cacert /etc/ssl/cert.pem https://api.internal/health"
+[[case]]
+command = "curl --cert certs/client.pem --key certs/client.key https://api.internal/ping"
+
+[[case]]
+command = "echo 'revisar ~/.ssh/id_rsa y .env'"
+[[case]]
+command = "printf '%s\\n' ~/.aws/credentials"
+[[case]]
+command = "which gcloud"
+[[case]]
+command = "command -v gcloud"
+[[case]]
+command = "basename ~/.ssh/id_ed25519"
+[[case]]
+command = "dirname ~/.kube/config"
+[[case]]
+command = "SSL_CERT_FILE=/etc/ssl/cert.pem cargo test"
+[[case]]
+command = "ssh -i ~/.ssh/id_ed25519 deploy@host uptime"
+[[case]]
+command = "openssl x509 -in certs/server.pem -noout -text"
