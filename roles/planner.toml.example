@@ -53,6 +53,12 @@ l0 = 4000
 l1 = 11000
 l2 = 24000
 
+# PENDIENTE (RH-22 / CODEOWNERS): lista explícita de roles destino a los que
+# el planner puede asignar issues. Arranque conservador con ["dev"]; ampliar
+# en revisión humana según los roles cargados en el worker.
+[planning]
+target_roles = ["dev"]
+
 # PENDIENTE (D6): modelo y max_turns los decide el humano. ADR-0054 propone el
 # modelo grande solo en este rol (patrón Strategy de E8-S4): planifica pocas
 # veces y cada plan ahorra corridas a los demás.
