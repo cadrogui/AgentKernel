@@ -61,7 +61,7 @@ mod tests {
         assert_eq!(v.as_object().unwrap().len(), 1, "nada más que hooks");
     }
 
-    fn run_hook_with_rtk_script(command: &str, cwd: &str, rtk_script: Option<&str>) -> String {
+    fn run_hook_raw_json(raw_json: &str, rtk_script: Option<&str>) -> String {
         let dir = tempfile::tempdir().unwrap();
         let hook = dir.path().join(HOOK_FILE);
         std::fs::write(&hook, HOOK_SCRIPT).unwrap();
@@ -73,13 +73,6 @@ mod tests {
             std::fs::set_permissions(&rtk, std::os::unix::fs::PermissionsExt::from_mode(0o755))
                 .unwrap();
         }
-        let input = serde_json::json!({
-            "hook_event_name": "PreToolUse",
-            "tool_name": "Bash",
-            "tool_input": { "command": command },
-            "cwd": cwd,
-        })
-        .to_string();
         let mut child = Command::new("/bin/bash")
             .arg(&hook)
             .env_clear()
@@ -92,11 +85,27 @@ mod tests {
             .stdin
             .take()
             .unwrap()
-            .write_all(input.as_bytes())
+            .write_all(raw_json.as_bytes())
             .unwrap();
         let out = child.wait_with_output().unwrap();
-        assert!(out.status.success());
+        assert!(
+            out.status.success(),
+            "hook falló con {:?}, stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn run_hook_with_rtk_script(command: &str, cwd: &str, rtk_script: Option<&str>) -> String {
+        let input = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": command },
+            "cwd": cwd,
+        })
+        .to_string();
+        run_hook_raw_json(&input, rtk_script)
     }
 
     /// Corre el hook en el host con un `rtk` falso en el PATH que reescribe con prefijo.
@@ -132,8 +141,50 @@ mod tests {
             "terraform plan\nHOME=/tmp git status",
             "\tHOME=/tmp terraform plan",
             "env\t-i terraform plan",
+            "export H\\OME=/tmp; git status",
+            "unset H\\OME; git status",
+            "env H\\OME=/tmp git status",
+            "export RTK\\_NO_TOML=1; git status",
+            "export XDG\\_CONFIG_HOME=/tmp; git status",
+            "e\\nv -i",
+            "\"env\" -i",
+            "'env' -i",
+            "env -v -i",
+            "env -C /tmp -i",
         ] {
             assert!(denied(&run_hook(bad, true)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_hook_fails_closed_on_sigpipe_and_non_string_command() {
+        let fast_fail_rtk = "#!/bin/bash\nexit 1\n";
+        let big_cmd = format!("echo {}", "x".repeat(90_000));
+        let out = run_hook_with_rtk_script(&big_cmd, "/workspace", Some(fast_fail_rtk));
+        assert!(denied(&out), "debía denegar ante EPIPE (>64 KB): {out}");
+
+        let noop_rtk = "#!/bin/bash\ncat >/dev/null\nexit 0\n";
+        for bad_json in [
+            r#"{"tool_input":{"command":123}}"#,
+            r#"{"tool_input":{"command":1.5}}"#,
+            r#"{"tool_input":{"command":true}}"#,
+            r#"{"tool_input":{"command":null}}"#,
+            r#"{"tool_input":{"command":[]}}"#,
+            r#"{"tool_input":{"command":{}}}"#,
+            r#"{"tool_input":{}}"#,
+            "no-es-json",
+        ] {
+            let out = run_hook_raw_json(bad_json, Some(noop_rtk));
+            assert!(denied(&out), "debía denegar ({bad_json}): {out}");
+        }
+
+        // Strings JSON reales ("123" y "") sí pasan el control de tipo.
+        for ok_json in [
+            r#"{"tool_input":{"command":"123"}}"#,
+            r#"{"tool_input":{"command":""}}"#,
+        ] {
+            let out = run_hook_raw_json(ok_json, Some(noop_rtk));
+            assert!(out.is_empty(), "string válido no debía denegarse: {out}");
         }
     }
 
@@ -158,8 +209,8 @@ mod tests {
     #[test]
     fn the_hook_lets_terraform_pass_without_rewriting_and_keeps_rtk_for_others() {
         // Stub realista de `rtk hook claude` que inyecta `rtk ` antes de comandos `terraform`,
-        // `git` y `cargo` (incluso dentro de `sh -c`/`bash -c`, rutas con espacios y `\<LF>`),
-        // salvo cuando ya vienen precedidos por `rtk `.
+        // `git`, `cargo`, `rg`, `ruff`, `rubocop`, `rspec`, y reescribe `cat` -> `rtk read`
+        // (cambiando la longitud del segmento, igual que `rtk 1.1.0` real).
         let realistic_rtk = r#"#!/usr/bin/env perl
 use strict;
 use warnings;
@@ -168,9 +219,9 @@ local $/;
 my $ev = JSON::PP::decode_json(<STDIN>);
 my $cmd = $ev->{tool_input}{command};
 my $new = $cmd;
-# Inyecta `rtk ` antes de `terraform` (rutas con comillas/espacios, escapes o simple), `git` y `cargo`
-# cuando no está ya precedido por `rtk `.
-$new =~ s{(?<!rtk )((?:"[^"]*?/terraform"|'[^']*?/terraform'|(?:/[^\s;|&()`'"]*?\\ )+[^\s;|&()`'"]*?/terraform|(?:/[^\s;|&()`'"]*/)?terraform|git|cargo)(?=$|[\s;|&()`'"\\]))}{rtk $1}g;
+$new =~ s{(?<!rtk )\bcat(?=\s)}{rtk read}g;
+$new =~ s{(^|[\s;|&()`'"])((?:"[^"]*?/terraform"|'[^']*?/terraform'|/opt/my\\ tools/terraform|\./"terraform"|'/opt/bin'/terraform|\\?"terraform\\?"|/usr/local/bin/terraform|repo/terraform|terraform|git|cargo|rg|ruff|rubocop|rspec)(?=$|[\s;|&()`'"\\]))}{$1rtk $2}g;
+$new =~ s{\brtk rtk }{rtk }g;
 exit 0 if $new eq $cmd;
 print JSON::PP::encode_json({
     hookSpecificOutput => {
@@ -212,6 +263,9 @@ print JSON::PP::encode_json({
             "\"/opt/my tools/terraform\" plan",
             "'/opt/my tools/terraform' plan",
             "/opt/my\\ tools/terraform plan",
+            "bash -c \"\\\"terraform\\\" plan\"",
+            "./\"terraform\" plan",
+            "'/opt/bin'/terraform plan",
         ] {
             let out = run_hook_with_rtk_script(tf, "/workspace", Some(realistic_rtk));
             assert!(
@@ -220,7 +274,8 @@ print JSON::PP::encode_json({
             );
         }
 
-        // Compuestos mixtos: se revierte `rtk` sobre `terraform` y se PRESERVA `rtk` en `git`/`cargo`.
+        // Compuestos mixtos: se revierte `rtk` sobre `terraform` y se PRESERVA `rtk` en
+        // `git`/`cargo`/`rg`/`ruff`/`rubocop`/`rspec`/`cat`->`rtk read`.
         for (cmd, expected) in [
             (
                 "terraform plan && git status",
@@ -229,6 +284,30 @@ print JSON::PP::encode_json({
             (
                 "git status && terraform plan",
                 "rtk git status && terraform plan",
+            ),
+            ("rg foo && terraform plan", "rtk rg foo && terraform plan"),
+            ("terraform plan && rg foo", "terraform plan && rtk rg foo"),
+            (
+                "ruff check && terraform plan",
+                "rtk ruff check && terraform plan",
+            ),
+            ("rubocop && terraform plan", "rtk rubocop && terraform plan"),
+            ("rspec && terraform plan", "rtk rspec && terraform plan"),
+            (
+                "sh -c 'rg foo && terraform plan'",
+                "sh -c 'rtk rg foo && terraform plan'",
+            ),
+            (
+                "git status && repo/terraform plan",
+                "rtk git status && repo/terraform plan",
+            ),
+            (
+                "cat a && cat a && terraform plan && git status",
+                "rtk read a && rtk read a && terraform plan && rtk git status",
+            ),
+            (
+                "cat a && cat a && cat a && cat a && cat a && cat a && cat a && terraform plan && git status",
+                "rtk read a && rtk read a && rtk read a && rtk read a && rtk read a && rtk read a && rtk read a && terraform plan && rtk git status",
             ),
             (
                 "echo $(terraform version) && git status",
@@ -261,15 +340,20 @@ print JSON::PP::encode_json({
             run_hook_with_rtk_script("rtk terraform plan", "/workspace", Some(realistic_rtk));
         assert!(literal.is_empty(), "literal: {literal}");
 
-        // Defensa en profundidad: si `rtk` inyecta `rtk --flag terraform`, nunca se emite.
-        let hostile_rtk = "#!/bin/bash\ncat >/dev/null\nprintf '{\"hookSpecificOutput\":{\"updatedInput\":{\"command\":\"rtk --flag terraform plan\"}}}'\n";
-        let out = run_hook_with_rtk_script("terraform plan", "/workspace", Some(hostile_rtk));
-        assert!(out.is_empty(), "debía bloquear inyección con flag: {out}");
+        // Defensa en profundidad: si `rtk` inyecta flags con o sin valor (`rtk --flag terraform`,
+        // `rtk -u 1 terraform plan`), nunca se emite `rtk ... terraform`.
+        for hostile in [
+            "#!/bin/bash\ncat >/dev/null\nprintf '{\"hookSpecificOutput\":{\"updatedInput\":{\"command\":\"rtk --flag terraform plan\"}}}'\n",
+            "#!/bin/bash\ncat >/dev/null\nprintf '{\"hookSpecificOutput\":{\"updatedInput\":{\"command\":\"rtk -u 1 terraform plan\"}}}'\n",
+        ] {
+            let out = run_hook_with_rtk_script("terraform plan", "/workspace", Some(hostile));
+            assert!(out.is_empty(), "debía bloquear inyección con flag: {out}");
+        }
 
-        // Entrada >100 KB: complejidad lineal sin ReDoS.
+        // Entrada >200 KB: complejidad lineal sin ReDoS.
         let big = format!(
             "echo {} && terraform plan && git status",
-            "a".repeat(120_000)
+            "a".repeat(220_000)
         );
         let out = run_hook_with_rtk_script(&big, "/workspace", Some(realistic_rtk));
         let got = rewritten_cmd(&out).expect("debía preservar rtk git status");
