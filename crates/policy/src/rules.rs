@@ -5761,9 +5761,20 @@ fn strip_wrappers_scan<'a>(
         if w == "function" {
             has_floor = true;
             i += 1;
-            // `function f { ...; }`: saltea el nombre de la función antes de `{`.
+            // `function f [g …] { …; }` (y `function <kw> { …; }`): saltea los nombres
+            // previos al cuerpo compuesto (`{`, `if`, `while`, `until`, `for`, `select`,
+            // `case`, `[[`). Si no hay cuerpo compuesto en este comando, saltea solo el
+            // primer nombre para no ocultar comandos que sigan sin `{`.
             if words.get(i).is_some_and(|next| next != "{") {
                 i += 1;
+                if let Some(rel) = words[i..].iter().position(|tok| {
+                    matches!(
+                        tok.as_str(),
+                        "{" | "if" | "while" | "until" | "for" | "select" | "case" | "[["
+                    )
+                }) {
+                    i += rel;
+                }
             }
             continue;
         }
@@ -8614,5 +8625,54 @@ mod tests {
             LexMode::New,
         );
         assert_eq!(u.words[0], "s[h]$X]=1");
+    }
+
+    #[test]
+    fn rh16_r15_b4_function_list_and_ran_mask_classification() {
+        for cmd in [
+            r#"function f g { kubectl delete ns prod; }; f"#,
+            r#": "${1#'}"'}"; A[0 + 0$ZERO]=1 kubectl delete ns prod; : '"'"#,
+            r#": "${1#'}"'}"; A[0 + 0$ZERO]=1 rm -r -f ~; : '"'"#,
+        ] {
+            let parsed = crate::shell::parse_with_mode(cmd, LexMode::New);
+            let mut ctx = ClassifyCtx::new(cmd.len());
+            let c = classify_parsed_ctx(&parsed.commands, cmd, &mut ctx);
+            assert_eq!(c.class, R3, "r15 debe ser R3 en LexMode::New: {cmd}");
+        }
+        // `strip_wrappers_scan` salta todos los nombres tras `function` antes de `{` para
+        // clasificar el comando real del cuerpo (y no `g`).
+        for (cmd, expected_prog) in [
+            (r#"function f g { dropdb agentkernel; }; f"#, "dropdb"),
+            (
+                r#"function f g { docker rm -fv beria-postgres-1; }; f"#,
+                "docker",
+            ),
+            (r#"function f g { aws s3 ls; }; f"#, "aws"),
+        ] {
+            let parsed = crate::shell::parse_with_mode(cmd, LexMode::New);
+            let (u, _) = strip_wrappers_detail_readings_with_assigns(
+                &parsed.commands[0].words,
+                &parsed.commands[0].words_assign_kind,
+                LexMode::New,
+            );
+            assert_eq!(
+                u.words.first().map(String::as_str),
+                Some(expected_prog),
+                "strip_wrappers_scan debe extraer {expected_prog} en: {cmd}"
+            );
+        }
+        for cmd in [
+            r#"function f g { dropdb agentkernel; }; f"#,
+            r#"function f g { docker rm -fv beria-postgres-1; }; f"#,
+            r#"function f g { aws s3 ls; }; f"#,
+            r#": "${1#'}"'}"; A[0 + 0$ZERO]=1 dropdb agentkernel; : '"'"#,
+            r#": "${1#'}"'}"; A[0 + 0$ZERO]=1 docker rm -fv beria-postgres-1; : '"'"#,
+            r#": "${1#'}"'}"; A[0 + 0$ZERO]=1 aws s3 ls; : '"'"#,
+        ] {
+            let parsed = crate::shell::parse_with_mode(cmd, LexMode::New);
+            let mut ctx = ClassifyCtx::new(cmd.len());
+            let c = classify_parsed_ctx(&parsed.commands, cmd, &mut ctx);
+            assert_ne!(c.class, R1, "r15 no debe bajar a R1: {cmd}");
+        }
     }
 }

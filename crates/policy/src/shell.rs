@@ -542,8 +542,19 @@ fn producer_command(cmd: &SimpleCommand) -> Option<(&str, &[String])> {
             && words.get(i + 2).map(String::as_str) == Some("do")
         {
             i += 3;
-        } else if s == "function" && words.get(i + 1).is_some_and(|n| is_valid_func_name(n)) {
-            i += 2;
+        } else if s == "function" {
+            i += 1;
+            if words.get(i).is_some_and(|next| next != "{") {
+                i += 1;
+                if let Some(rel) = words[i..].iter().position(|tok| {
+                    matches!(
+                        tok.as_str(),
+                        "{" | "if" | "while" | "until" | "for" | "select" | "case" | "[["
+                    )
+                }) {
+                    i += rel;
+                }
+            }
         } else if s == "coproc" {
             i += 1;
             if words.get(i).is_some_and(|n| is_shell_ident(n))
@@ -2000,7 +2011,7 @@ fn with_piped_stdin_exact_in_place(
 }
 
 fn parse_new(src: &str) -> Parsed {
-    let mut commands = Vec::new();
+    let mut commands: Vec<SimpleCommand> = Vec::new();
     let mut truncated = false;
     let mut ambiguous = AmbigFlags::default();
     let mut arena = PipeArena::default();
@@ -2008,60 +2019,48 @@ fn parse_new(src: &str) -> Parsed {
         .len()
         .saturating_mul(LEXER_BUDGET_MULTIPLIER)
         .max(LEXER_BUDGET_MIN);
-    {
+    // Máscara de 4 bits sobre `(dq_param, join_subscripts)` activadas en `ambiguous`:
+    // bit 0: `(false, false)`, bit 1: `(false, true)`, bit 2: `(true, false)`, bit 3: `(true, true)`.
+    // Máximo estricto de 4 pasadas compartiendo `&mut budget` mientras `!truncated`.
+    let mut ran: u8 = 0;
+    loop {
+        let next = if ran & 1 == 0 {
+            Some((false, false, 0u8))
+        } else if !truncated && ambiguous.subscript && (ran & (1 << 1)) == 0 {
+            Some((false, true, 1u8))
+        } else if !truncated && ambiguous.dq_param && (ran & (1 << 2)) == 0 {
+            Some((true, false, 2u8))
+        } else if !truncated && ambiguous.dq_param && ambiguous.subscript && (ran & (1 << 3)) == 0 {
+            Some((true, true, 3u8))
+        } else {
+            None
+        };
+        let Some((dq_param, join_subscripts, bit)) = next else {
+            break;
+        };
+        ran |= 1 << bit;
+        let root_cmds_so_far = if bit == 0 {
+            0
+        } else {
+            commands
+                .iter()
+                .filter(|c| c.deferred_scope.is_none())
+                .count() as u32
+        };
         let mut lex = Lexer::new(
             src,
             0,
             true,
-            false,
-            false,
+            dq_param,
+            join_subscripts,
             &mut truncated,
             &mut ambiguous,
             &mut budget,
             None,
             &mut arena,
         );
+        lex.scope_cmd_base = root_cmds_so_far;
         lex.parse_scope(false, &mut commands);
-    }
-    if ambiguous.subscript && !truncated {
-        let root_cmds_so_far = commands
-            .iter()
-            .filter(|c| c.deferred_scope.is_none())
-            .count() as u32;
-        let mut lex_sub = Lexer::new(
-            src,
-            0,
-            true,
-            false,
-            true,
-            &mut truncated,
-            &mut ambiguous,
-            &mut budget,
-            None,
-            &mut arena,
-        );
-        lex_sub.scope_cmd_base = root_cmds_so_far;
-        lex_sub.parse_scope(false, &mut commands);
-    }
-    if ambiguous.dq_param && !truncated {
-        let root_cmds_so_far = commands
-            .iter()
-            .filter(|c| c.deferred_scope.is_none())
-            .count() as u32;
-        let mut lex2 = Lexer::new(
-            src,
-            0,
-            true,
-            true,
-            ambiguous.subscript,
-            &mut truncated,
-            &mut ambiguous,
-            &mut budget,
-            None,
-            &mut arena,
-        );
-        lex2.scope_cmd_base = root_cmds_so_far;
-        lex2.parse_scope(false, &mut commands);
     }
     Parsed {
         commands,
@@ -3661,7 +3660,7 @@ impl<'a> Lexer<'a> {
                                     true,
                                 ) {
                                     let is_func_body = compound_redir_start.redir_pending_func_def
-                                        || has_function_header_tail(words, words_quoted);
+                                        || group_cmd_pos.after_func_header;
                                     let isolated_cwd =
                                         is_func_body || has_coproc_header_tail(words, words_quoted);
                                     compound_redir_start.open_redir_flow(
@@ -3694,14 +3693,19 @@ impl<'a> Lexer<'a> {
                                 compound_redir_start.redir_pending_func_def = false;
                             }
                             Some(b'{') if w == "{" => {
-                                if group_cmd_pos.is_at_cmd_pos_for_group(
-                                    words,
-                                    words_quoted,
-                                    redirects,
-                                    true,
-                                ) {
-                                    let is_func_body = compound_redir_start.redir_pending_func_def
-                                        || has_function_header_tail(words, words_quoted);
+                                let bash_brace_fn =
+                                    is_bash_brace_func_header(words, words_quoted, redirects);
+                                if bash_brace_fn
+                                    || group_cmd_pos.is_at_cmd_pos_for_group(
+                                        words,
+                                        words_quoted,
+                                        redirects,
+                                        true,
+                                    )
+                                {
+                                    let is_func_body = bash_brace_fn
+                                        || compound_redir_start.redir_pending_func_def
+                                        || group_cmd_pos.after_func_header;
                                     let isolated_cwd =
                                         is_func_body || has_coproc_header_tail(words, words_quoted);
                                     compound_redir_start.open_redir_weak(
@@ -3736,7 +3740,7 @@ impl<'a> Lexer<'a> {
                                     true,
                                 ) {
                                     let is_func_body = compound_redir_start.redir_pending_func_def
-                                        || has_function_header_tail(words, words_quoted);
+                                        || group_cmd_pos.after_func_header;
                                     let isolated_cwd =
                                         is_func_body || has_coproc_header_tail(words, words_quoted);
                                     compound_redir_start.open_redir_weak(
@@ -3773,7 +3777,7 @@ impl<'a> Lexer<'a> {
                                     true,
                                 ) {
                                     let is_func_body = compound_redir_start.redir_pending_func_def
-                                        || has_function_header_tail(words, words_quoted);
+                                        || group_cmd_pos.after_func_header;
                                     let isolated_cwd =
                                         is_func_body || has_coproc_header_tail(words, words_quoted);
                                     compound_redir_start.open_redir_weak(
@@ -3871,13 +3875,11 @@ impl<'a> Lexer<'a> {
                             if flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects) {
                                 let is_func_body = !*in_double_bracket
                                     && (*pending_func_def
-                                        || (has_function_header_tail(words, words_quoted)
-                                            && group_cmd_pos.is_at_cmd_pos_for_group(
-                                                words,
-                                                words_quoted,
-                                                redirects,
-                                                false,
-                                            )));
+                                        || group_cmd_pos.is_after_function_header(
+                                            words,
+                                            words_quoted,
+                                            redirects,
+                                        ));
                                 let kind = if is_func_body {
                                     GroupKind::Function
                                 } else {
@@ -3912,19 +3914,25 @@ impl<'a> Lexer<'a> {
                             *pending_func_def = false;
                         }
                         Some(b'{') if w == "{" => {
-                            if flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects) {
+                            let bash_brace_fn =
+                                is_bash_brace_func_header(words, words_quoted, redirects);
+                            if bash_brace_fn
+                                || flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects)
+                            {
                                 brace_starts.push(scope_cmds_len);
                             }
                             if !*in_double_bracket
-                                && group_cmd_pos.is_at_cmd_pos_for_group(
-                                    words,
-                                    words_quoted,
-                                    redirects,
-                                    true,
-                                )
+                                && (bash_brace_fn
+                                    || group_cmd_pos.is_at_cmd_pos_for_group(
+                                        words,
+                                        words_quoted,
+                                        redirects,
+                                        true,
+                                    ))
                             {
-                                let is_func_body = *pending_func_def
-                                    || has_function_header_tail(words, words_quoted);
+                                let is_func_body = bash_brace_fn
+                                    || *pending_func_def
+                                    || group_cmd_pos.after_func_header;
                                 let kind = if is_func_body {
                                     GroupKind::Function
                                 } else {
@@ -3976,8 +3984,8 @@ impl<'a> Lexer<'a> {
                                     true,
                                 )
                             {
-                                let is_func_body = *pending_func_def
-                                    || has_function_header_tail(words, words_quoted);
+                                let is_func_body =
+                                    *pending_func_def || group_cmd_pos.after_func_header;
                                 let kind = if is_func_body {
                                     GroupKind::Function
                                 } else {
@@ -4025,8 +4033,8 @@ impl<'a> Lexer<'a> {
                                     true,
                                 )
                             {
-                                let is_func_body = *pending_func_def
-                                    || has_function_header_tail(words, words_quoted);
+                                let is_func_body =
+                                    *pending_func_def || group_cmd_pos.after_func_header;
                                 let kind = if is_func_body {
                                     GroupKind::Function
                                 } else {
@@ -4111,8 +4119,7 @@ impl<'a> Lexer<'a> {
             if term == Terminator::Newline
                 && redirects.is_empty()
                 && !in_case_non_body
-                && has_function_header_tail(words, words_quoted)
-                && group_cmd_pos.is_at_cmd_pos_for_group(words, words_quoted, redirects, false)
+                && group_cmd_pos.is_after_function_header(words, words_quoted, redirects)
             {
                 *pending_func_def = true;
             } else if term != Terminator::Newline || !words.is_empty() || !redirects.is_empty() {
@@ -4123,8 +4130,7 @@ impl<'a> Lexer<'a> {
                 && redirects.is_empty()
                 && !redir_in_case_non_body
                 && !compound_redir_start.in_non_compound_ctx()
-                && has_function_header_tail(words, words_quoted)
-                && group_cmd_pos.is_at_cmd_pos_for_group(words, words_quoted, redirects, false)
+                && group_cmd_pos.is_after_function_header(words, words_quoted, redirects)
             {
                 compound_redir_start.redir_pending_func_def = true;
             } else if term != Terminator::Newline || !words.is_empty() || !redirects.is_empty() {
@@ -4178,6 +4184,7 @@ impl<'a> Lexer<'a> {
                 if flow_cmd_pos.idx != 0
                     || flow_cmd_pos.in_time_opts
                     || flow_cmd_pos.in_func_names
+                    || flow_cmd_pos.after_func_header
                     || flow_cmd_pos.dead
                 {
                     *flow_cmd_pos = CmdPosCursor::DEFAULT;
@@ -4185,6 +4192,7 @@ impl<'a> Lexer<'a> {
                 if group_cmd_pos.idx != 0
                     || group_cmd_pos.in_time_opts
                     || group_cmd_pos.in_func_names
+                    || group_cmd_pos.after_func_header
                     || group_cmd_pos.dead
                 {
                     *group_cmd_pos = CmdPosCursor::DEFAULT;
@@ -4878,22 +4886,35 @@ impl<'a> Lexer<'a> {
                             {
                                 name_start -= 1;
                             }
-                            let prefix_end = if name_start < words.len()
-                                && name_start > 0
-                                && !words_quoted[name_start - 1]
-                                && words[name_start - 1] == "function"
-                            {
-                                name_start - 1
-                            } else {
-                                name_start
-                            };
-                            name_start < words.len()
+                            let by_kw_with_reserved = name_start >= 2
+                                && !words_quoted[name_start - 2]
+                                && words[name_start - 2] == "function"
+                                && (words_quoted[name_start - 1]
+                                    || (!words[name_start - 1].is_empty()
+                                        && !words[name_start - 1].contains('=')))
                                 && is_at_cmd_pos_for_group(
+                                    &words[..name_start - 2],
+                                    &words_quoted[..name_start - 2],
+                                    &redirects,
+                                    false,
+                                );
+                            let by_plain_or_kw = name_start < words.len() && {
+                                let prefix_end = if name_start > 0
+                                    && !words_quoted[name_start - 1]
+                                    && words[name_start - 1] == "function"
+                                {
+                                    name_start - 1
+                                } else {
+                                    name_start
+                                };
+                                is_at_cmd_pos_for_group(
                                     &words[..prefix_end],
                                     &words_quoted[..prefix_end],
                                     &redirects,
                                     false,
                                 )
+                            };
+                            by_plain_or_kw || by_kw_with_reserved
                         };
                     let redir_is_func_parens = func_parens_shape
                         && !compound_redir_start.in_non_compound_ctx()
@@ -4945,13 +4966,11 @@ impl<'a> Lexer<'a> {
                         && !in_case_non_body
                         && !in_double_bracket
                         && (pending_func_def
-                            || (has_function_header_tail(&words, &words_quoted)
-                                && group_cmd_pos.is_at_cmd_pos_for_group(
-                                    &words,
-                                    &words_quoted,
-                                    &redirects,
-                                    false,
-                                )));
+                            || group_cmd_pos.is_after_function_header(
+                                &words,
+                                &words_quoted,
+                                &redirects,
+                            ));
                     if func_body_subshell {
                         pending_func_def = false;
                     }
@@ -6727,11 +6746,7 @@ pub(crate) fn is_shell_ident(word: &str) -> bool {
 }
 
 fn is_valid_func_name_word(word: &str, quoted: bool) -> bool {
-    if quoted {
-        !word.is_empty() && !word.contains('=')
-    } else {
-        is_valid_func_name(word)
-    }
+    quoted || is_valid_func_name(word)
 }
 
 fn is_valid_func_name(word: &str) -> bool {
@@ -6751,15 +6766,39 @@ fn is_valid_func_name(word: &str) -> bool {
                 | "until"
                 | "for"
                 | "select"
-                | "in"
                 | "function"
-                | "time"
-                | "coproc"
                 | "{"
                 | "}"
                 | "!"
                 | "[["
-                | "]]"
+        )
+}
+
+/// Verdadero si `word` puede ser el primer nombre tras la palabra clave `function`: acepta
+/// cualquier palabra citada y palabras reservadas del shell, salvo `{` sin comillas (que en `zsh`
+/// abre una función anónima `function { …; }`).
+fn is_valid_first_func_name_after_kw(word: &str, quoted: bool) -> bool {
+    quoted || (!word.is_empty() && !word.contains('=') && word != "{")
+}
+
+/// Verdadero si `words` termina en `function {` sin comillas en posición de comando: en `bash`,
+/// `function { { …; }` define la función llamada `{` con cuerpo `{ …; }`.
+fn is_bash_brace_func_header(
+    words: &[String],
+    words_quoted: &[bool],
+    redirects: &[Redirect],
+) -> bool {
+    let len = words.len();
+    len >= 2
+        && words[len - 1] == "{"
+        && !words_quoted.get(len - 1).copied().unwrap_or(false)
+        && words[len - 2] == "function"
+        && !words_quoted.get(len - 2).copied().unwrap_or(false)
+        && is_at_cmd_pos_for_group(
+            &words[..len - 2],
+            &words_quoted[..len - 2],
+            redirects,
+            false,
         )
 }
 
@@ -6775,6 +6814,7 @@ struct CmdPosCursor {
     idx: usize,
     in_time_opts: bool,
     in_func_names: bool,
+    after_func_header: bool,
     dead: bool,
 }
 
@@ -6783,6 +6823,7 @@ impl CmdPosCursor {
         idx: 0,
         in_time_opts: false,
         in_func_names: false,
+        after_func_header: false,
         dead: false,
     };
 
@@ -6839,6 +6880,7 @@ impl CmdPosCursor {
         }
         while self.idx < words.len() {
             if !is_unquoted(self.idx) {
+                self.after_func_header = false;
                 self.dead = true;
                 return false;
             }
@@ -6846,13 +6888,16 @@ impl CmdPosCursor {
                 "if" | "elif" | "while" | "until" | "then" | "do" | "else" | "!" | "{" | "}"
                 | "fi" | "done" | "esac" => {
                     self.idx += 1;
+                    self.after_func_header = false;
                 }
                 "time" => {
                     self.idx += 1;
+                    self.after_func_header = false;
                     self.in_time_opts = true;
                     self.advance_time_opts(words, words_quoted);
                 }
                 "for" | "select" => {
+                    self.after_func_header = false;
                     if self.idx + 2 < words.len() {
                         if words[self.idx + 2] == "do" && is_unquoted(self.idx + 2) {
                             self.idx += 3;
@@ -6866,20 +6911,26 @@ impl CmdPosCursor {
                 }
                 "function" => {
                     if self.idx + 1 < words.len() {
-                        if is_valid_func_name_word(&words[self.idx + 1], !is_unquoted(self.idx + 1))
-                        {
+                        if is_valid_first_func_name_after_kw(
+                            &words[self.idx + 1],
+                            !is_unquoted(self.idx + 1),
+                        ) {
                             self.idx += 2;
                             self.in_func_names = true;
+                            self.after_func_header = true;
                             self.advance_func_names(words, words_quoted);
                         } else {
+                            self.after_func_header = false;
                             self.dead = true;
                             return false;
                         }
                     } else {
+                        self.after_func_header = false;
                         return false;
                     }
                 }
                 "coproc" => {
+                    self.after_func_header = false;
                     if self.idx + 2 < words.len() {
                         if words[self.idx + 2] == "{" && is_unquoted(self.idx + 2) {
                             self.idx += 2;
@@ -6895,6 +6946,7 @@ impl CmdPosCursor {
                     }
                 }
                 _ => {
+                    self.after_func_header = false;
                     self.dead = true;
                     return false;
                 }
@@ -6922,6 +6974,7 @@ impl CmdPosCursor {
         }
         while self.idx < words.len() {
             if !is_unquoted(self.idx) {
+                self.after_func_header = false;
                 self.dead = true;
                 return false;
             }
@@ -6929,13 +6982,16 @@ impl CmdPosCursor {
                 "if" | "elif" | "while" | "until" | "then" | "do" | "else" | "!" | "{" | "}"
                 | "fi" | "done" | "esac" => {
                     self.idx += 1;
+                    self.after_func_header = false;
                 }
                 "time" => {
                     self.idx += 1;
+                    self.after_func_header = false;
                     self.in_time_opts = true;
                     self.advance_time_opts(words, words_quoted);
                 }
                 "for" | "select" => {
+                    self.after_func_header = false;
                     if self.idx + 2 < words.len() {
                         if words[self.idx + 2] == "do" && is_unquoted(self.idx + 2) {
                             self.idx += 3;
@@ -6949,20 +7005,26 @@ impl CmdPosCursor {
                 }
                 "function" => {
                     if self.idx + 1 < words.len() {
-                        if is_valid_func_name_word(&words[self.idx + 1], !is_unquoted(self.idx + 1))
-                        {
+                        if is_valid_first_func_name_after_kw(
+                            &words[self.idx + 1],
+                            !is_unquoted(self.idx + 1),
+                        ) {
                             self.idx += 2;
                             self.in_func_names = true;
+                            self.after_func_header = true;
                             self.advance_func_names(words, words_quoted);
                         } else {
+                            self.after_func_header = false;
                             self.dead = true;
                             return false;
                         }
                     } else {
+                        self.after_func_header = false;
                         return false;
                     }
                 }
                 "coproc" => {
+                    self.after_func_header = false;
                     if self.idx + 2 < words.len() {
                         let next_is_group = matches!(
                             words[self.idx + 2].as_str(),
@@ -6986,6 +7048,7 @@ impl CmdPosCursor {
                     }
                 }
                 _ => {
+                    self.after_func_header = false;
                     self.dead = true;
                     return false;
                 }
@@ -6993,22 +7056,16 @@ impl CmdPosCursor {
         }
         true
     }
-}
 
-fn has_function_header_tail(words: &[String], words_quoted: &[bool]) -> bool {
-    let mut name_start = words.len();
-    while name_start > 0
-        && is_valid_func_name_word(
-            &words[name_start - 1],
-            words_quoted.get(name_start - 1).copied().unwrap_or(false),
-        )
-    {
-        name_start -= 1;
+    fn is_after_function_header(
+        &mut self,
+        words: &[String],
+        words_quoted: &[bool],
+        redirects: &[Redirect],
+    ) -> bool {
+        self.is_at_cmd_pos_for_group(words, words_quoted, redirects, false)
+            && self.after_func_header
     }
-    name_start < words.len()
-        && name_start > 0
-        && words[name_start - 1] == "function"
-        && !words_quoted.get(name_start - 1).copied().unwrap_or(false)
 }
 
 fn has_coproc_header_tail(words: &[String], words_quoted: &[bool]) -> bool {
@@ -7028,25 +7085,79 @@ fn is_after_function_header(
     words_quoted: &[bool],
     redirects: &[Redirect],
 ) -> bool {
-    let mut name_start = words.len();
-    while name_start > 0
-        && is_valid_func_name_word(
-            &words[name_start - 1],
-            words_quoted.get(name_start - 1).copied().unwrap_or(false),
-        )
-    {
-        name_start -= 1;
+    if !redirects.is_empty() {
+        return false;
     }
-    name_start < words.len()
-        && name_start > 0
-        && words[name_start - 1] == "function"
-        && !words_quoted.get(name_start - 1).copied().unwrap_or(false)
-        && is_at_cmd_pos_for_group(
-            &words[..name_start - 1],
-            &words_quoted[..name_start - 1],
-            redirects,
-            false,
-        )
+    let is_unquoted = |idx: usize| !words_quoted.get(idx).copied().unwrap_or(false);
+    let mut i = 0;
+    let mut after_func = false;
+    while i < words.len() {
+        if !is_unquoted(i) {
+            return false;
+        }
+        match words[i].as_str() {
+            "if" | "elif" | "while" | "until" | "then" | "do" | "else" | "!" | "{" | "}" | "fi"
+            | "done" | "esac" => {
+                i += 1;
+                after_func = false;
+            }
+            "time" => {
+                i += 1;
+                after_func = false;
+                while let Some(w) = words.get(i) {
+                    if !is_unquoted(i) {
+                        break;
+                    }
+                    if w == "-p" {
+                        i += 1;
+                    } else if w == "--" {
+                        i += 1;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "for" | "select" => {
+                after_func = false;
+                if words.get(i + 2).map(String::as_str) == Some("do") && is_unquoted(i + 2) {
+                    i += 3;
+                } else {
+                    return false;
+                }
+            }
+            "function" => {
+                let mut j = i + 1;
+                if j < words.len() && is_valid_first_func_name_after_kw(&words[j], !is_unquoted(j))
+                {
+                    j += 1;
+                    while j < words.len() && is_valid_func_name_word(&words[j], !is_unquoted(j)) {
+                        j += 1;
+                    }
+                }
+                if j == i + 1 {
+                    return false;
+                }
+                i = j;
+                after_func = true;
+            }
+            "coproc" => {
+                after_func = false;
+                i += 1;
+                let followed_by_group = words.get(i + 1).map(String::as_str).is_some_and(|w| {
+                    matches!(
+                        w,
+                        "{" | "if" | "while" | "until" | "for" | "select" | "case"
+                    )
+                }) && is_unquoted(i + 1);
+                if followed_by_group && is_shell_ident(&words[i]) && is_unquoted(i) {
+                    i += 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+    after_func
 }
 
 /// Verdadero si `words` contiene únicamente palabras clave sintácticas del shell (sin ningún
@@ -7107,8 +7218,12 @@ fn is_syntax_only_cmd(words: &[String], words_quoted: &[bool]) -> bool {
             }
             "function" => {
                 let mut j = i + 1;
-                while j < words.len() && is_valid_func_name_word(&words[j], !is_unquoted(j)) {
+                if j < words.len() && is_valid_first_func_name_after_kw(&words[j], !is_unquoted(j))
+                {
                     j += 1;
+                    while j < words.len() && is_valid_func_name_word(&words[j], !is_unquoted(j)) {
+                        j += 1;
+                    }
                 }
                 if j == words.len() {
                     return true;
@@ -7173,6 +7288,20 @@ fn parent_shell_builtin(
                 {
                     certain = false;
                     i += 3;
+                } else {
+                    break;
+                }
+            }
+            "function" => {
+                // Función anónima de `zsh` (`function { cd sub; }`): corre en el shell padre;
+                // en `bash`, `function { { …; }` define la función `{`, así que no la saltamos.
+                if i + 1 < kw_limit
+                    && is_unquoted(i + 1)
+                    && words[i + 1] == "{"
+                    && !(i + 2 < kw_limit && is_unquoted(i + 2) && words[i + 2] == "{")
+                {
+                    certain = false;
+                    i += 1;
                 } else {
                     break;
                 }
@@ -7288,8 +7417,12 @@ fn is_at_cmd_pos(words: &[String], words_quoted: &[bool], redirects: &[Redirect]
             }
             "function" => {
                 let mut j = i + 1;
-                while j < words.len() && is_valid_func_name_word(&words[j], !is_unquoted(j)) {
+                if j < words.len() && is_valid_first_func_name_after_kw(&words[j], !is_unquoted(j))
+                {
                     j += 1;
+                    while j < words.len() && is_valid_func_name_word(&words[j], !is_unquoted(j)) {
+                        j += 1;
+                    }
                 }
                 if j == i + 1 {
                     return false;
@@ -7356,8 +7489,12 @@ fn is_at_cmd_pos_for_group(
             }
             "function" => {
                 let mut j = i + 1;
-                while j < words.len() && is_valid_func_name_word(&words[j], !is_unquoted(j)) {
+                if j < words.len() && is_valid_first_func_name_after_kw(&words[j], !is_unquoted(j))
+                {
                     j += 1;
+                    while j < words.len() && is_valid_func_name_word(&words[j], !is_unquoted(j)) {
+                        j += 1;
+                    }
                 }
                 if j == i + 1 {
                     return false;
@@ -10597,14 +10734,13 @@ pub(crate) mod tests {
                     got_gt, exp_gt,
                     "grupo(true) difiere en words={words:?} quoted={quoted:?}"
                 );
-                let tail = has_function_header_tail(words, quoted);
+                let got_fn = gc.is_after_function_header(words, quoted, &[]);
                 let exp_fn = is_after_function_header(words, quoted, &[]);
                 assert_eq!(
-                    tail && got_gf,
-                    exp_fn,
-                    "has_function_header_tail && grupo(false) difiere en words={words:?} quoted={quoted:?}"
+                    got_fn, exp_fn,
+                    "is_after_function_header difiere en words={words:?} quoted={quoted:?}"
                 );
-                if tail {
+                if got_fn {
                     *tail_hits += 1;
                     assert_eq!(
                         got_gt, got_gf,
@@ -10743,14 +10879,13 @@ pub(crate) mod tests {
                     got_gt, exp_gt,
                     "random grupo(true) difiere en seq {seq_idx} step {step} words={words:?} quoted={quoted:?}"
                 );
-                let tail = has_function_header_tail(&words, &quoted);
+                let got_fn = gc.is_after_function_header(&words, &quoted, redirs);
                 let exp_fn = is_after_function_header(&words, &quoted, redirs);
                 assert_eq!(
-                    tail && got_gf,
-                    exp_fn,
-                    "random has_function_header_tail && grupo(false) difiere en seq {seq_idx} step {step} words={words:?} quoted={quoted:?}"
+                    got_fn, exp_fn,
+                    "random is_after_function_header difiere en seq {seq_idx} step {step} words={words:?} quoted={quoted:?}"
                 );
-                if tail {
+                if got_fn {
                     random_tail_hits += 1;
                     assert_eq!(
                         got_gt, got_gf,

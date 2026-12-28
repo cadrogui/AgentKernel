@@ -3505,6 +3505,11 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
         match is_dangerous_symlink_target(target, &cwd, &[], &cwd, budget) {
             Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
             Ok(true) => {
+                if has_expansion_dependent_basename(target, mode)
+                    && let Some(err) = insert_norm(".", budget)
+                {
+                    return Some(err);
+                }
                 if let Some(base) = path_basename(target)
                     && let Some(err) = insert_norm(base, budget)
                 {
@@ -3552,19 +3557,45 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
                 Ok(d) => d,
                 Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
             };
+            // Con 2 argumentos (`ln -s target dest`), si `dest` es un directorio existente
+            // POSIX `ln` crea `dest/basename(target)` (padre `cwd + dest` y cada `alt.cwd + dest`).
+            let mut dest_cwd = cwd.clone();
+            if dest_cwd
+                .apply_dir_budgeted(dest, mode, &mut budget.remaining)
+                .is_err()
+            {
+                return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+            }
+            if dest_cwd != d {
+                alt_link_dir_cwds.push(dest_cwd);
+            }
             if !budget.alt_symlink_cwds.is_empty()
                 && !dest.starts_with('/')
                 && !dest.starts_with('~')
             {
                 let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
-                alt_link_dir_cwds.reserve(alt_cwds.len());
+                alt_link_dir_cwds.reserve(alt_cwds.len().saturating_mul(2));
                 for alt in alt_cwds.iter() {
-                    if !budget.consume(1) {
+                    if !budget.consume(2) {
                         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                     }
                     match parent_cwd_for_link(&alt.cwd, dest, mode, &mut budget.remaining) {
-                        Ok(ad) => alt_link_dir_cwds.push(ad),
+                        Ok(ad) => {
+                            if ad != d && !alt_link_dir_cwds.contains(&ad) {
+                                alt_link_dir_cwds.push(ad);
+                            }
+                        }
                         Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
+                    }
+                    let mut ad_dest = alt.cwd.clone();
+                    if ad_dest
+                        .apply_dir_budgeted(dest, mode, &mut budget.remaining)
+                        .is_err()
+                    {
+                        return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                    }
+                    if ad_dest != d && !alt_link_dir_cwds.contains(&ad_dest) {
+                        alt_link_dir_cwds.push(ad_dest);
                     }
                 }
             }
@@ -3591,13 +3622,11 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
             if let Some(err) = insert_norm(dest, budget) {
                 return Some(err);
             }
-            if targets.len() > 1 {
-                for &target in targets {
-                    if let Some(base) = path_basename(target) {
-                        let combined = format!("{dest}/{base}");
-                        if let Some(err) = insert_norm(&combined, budget) {
-                            return Some(err);
-                        }
+            for &target in targets {
+                if let Some(base) = path_basename(target) {
+                    let combined = format!("{dest}/{base}");
+                    if let Some(err) = insert_norm(&combined, budget) {
+                        return Some(err);
                     }
                 }
             }
@@ -3668,6 +3697,16 @@ fn links_contains_strict_prefix(norm: &str, budget: &mut HostBudget) -> Result<b
     if max_len == 0 {
         return Ok(false);
     }
+    if !norm.is_empty()
+        && norm != "."
+        && !norm.starts_with('/')
+        && !norm.starts_with('~')
+        && norm != ".."
+        && !norm.starts_with("../")
+        && budget.dangerous_links.contains(".")
+    {
+        return Ok(true);
+    }
     let limit = norm.len().min(max_len.saturating_add(1));
     if !budget.consume(limit) {
         return Err(());
@@ -3683,6 +3722,12 @@ fn links_contains_strict_prefix(norm: &str, budget: &mut HostBudget) -> Result<b
         }
     }
     Ok(false)
+}
+
+fn has_expansion_dependent_basename(target: &str, mode: LexMode) -> bool {
+    let trimmed = target.trim_end_matches('/');
+    (trimmed.starts_with('~') && !trimmed.contains('/'))
+        || (mode == LexMode::New && has_cmd_expansion(target))
 }
 
 fn path_basename(path: &str) -> Option<&str> {
@@ -5784,5 +5829,75 @@ mod tests {
                 "r14 B4 debe ser Deny: {cmd}"
             );
         }
+    }
+
+    /// RH-16 r15 B4: nombres citados/reservados de función (`coproc()`/`in()`/`time()`/`]]()`,
+    /// `'a=b'()`/`''()`/`a\=b()`, `function <kw>`, `function { { …; }`, anónima `function { cd …; }`,
+    /// listas `function f g { …; }`), máscara de 4 bits `ran` en `parse_new` sobre `(dq_param,
+    /// join_subscripts)` y `ln -s` de 2 args sobre directorio destino existente / `.`.
+    #[test]
+    fn rh16_r15_b4_function_names_ran_mask_and_ln_dest_dot() {
+        let must_deny = [
+            // B4.1a: `coproc`/`in`/`time`/`]]` antes de `()`, `function <kw>`, `function { { … }`,
+            // palabras citadas `'a=b'`/`''`/`a\=b`, anónima `function { cd …; }`, `function f g`.
+            r#"ln -s ~ x && coproc() { :; cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && in() { :; cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && time() { :; cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && ]]() { :; cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && function if { :; cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && function for { :; cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && function function { :; cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && function coproc { :; cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && function in { :; cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && function time { :; cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && function ! { :; cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && function ]] { :; cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && function if() { :; cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && function {() { :; cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && function { { :; cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && 'a=b'() { cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && a\=b() { cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && function 'a=b' { :; cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && ''() { cd /tmp; } && rm -rf $'x/'"#,
+            r#"ln -s ~ x && function '' { :; cd /tmp; } && rm -rf $'x/'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && function { cd sub; } && rm -rf $'x/'"#,
+            r#"function f g { dropdb agentkernel; }; f"#,
+            r#"function f g { aws s3 ls; }; f"#,
+            r#"function f g { docker rm -fv beria-postgres-1; }; f"#,
+            r#"ln -s ~ x && function f g { rm -r -f x/; } && f"#,
+            // B4.2 (subíndices): todas las combinaciones `(dq_param, join_subscripts)`.
+            r#": "${1#'}"'}"; A[0 + 0$ZERO]=1 kubectl delete ns prod; : '"'"#,
+            r#": "${1#'}"'}"; A[0 + 0$ZERO]=1 dropdb agentkernel; : '"'"#,
+            r#": "${1#'}"'}"; A[0 + 0$ZERO]=1 docker rm -fv beria-postgres-1; : '"'"#,
+            r#": "${1#'}"'}"; A[0 + 0$ZERO]=1 aws s3 ls; : '"'"#,
+            r#": "${1#'}"'}"; A[0 + 0$ZERO]=1 rm -r -f ~; : '"'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && : "${1#'}"'}" && A[0 + 0$ZERO]=1 cd sub && : '"' && rm -r -f x/"#,
+            r#"ln -s ~ x; A[1 + 0]=1; : "${1:-$'}"'}"; A[1; rm -r -f x/; :]=1; : '"'"#,
+            // B4.2 (`alt_symlink_cwds` y `ln -s` de 2 args / `.`).
+            r#"mkdir -p sub/d && ln -s ~ sub/d/z && ln -s d/z sub && rm -rf $'sub/z/'"#,
+            r#"mkdir -p sub/d && ln -s ~ sub/d/z && ln -s d/z sub/ && rm -rf $'sub/z/'"#,
+            r#"mkdir -p a/sub/d && ln -s ~ a/sub/d/z && cd a && for k do cd /tmp; done && ln -s d/z sub && rm -rf $'sub/z/'"#,
+            r#"ln -s /Users . && rm -rf $'Users/'"#,
+            r#"ln -s ~ . && rm -rf [A-Za-z]*/"#,
+            r#"ln -s -t . ~ && rm -rf [A-Za-z]*/"#,
+        ];
+        for cmd in must_deny {
+            assert!(
+                matches!(check_command(cmd), HostVerdict::Deny(_)),
+                "r15 B4 debe ser Deny: {cmd}"
+            );
+        }
+        // `claude -p` bajo `dq_param` + `subscript` también bloqueado por `guards::nested_cli`.
+        let claude_cmd = r#": "${1#'}"'}"; A[0 + 0$ZERO]=1 claude -p hi; : '"'"#;
+        assert!(
+            crate::guards::nested_cli("Bash", &serde_json::json!({ "command": claude_cmd }), None)
+                .is_some(),
+            "r15 B4 nested_cli debe bloquear: {claude_cmd}"
+        );
+        // Caso benigno: `ln -s src link && rm -rf build` sigue permitido.
+        assert_eq!(
+            check_command("ln -s src link && rm -rf build"),
+            HostVerdict::Allow
+        );
     }
 }
