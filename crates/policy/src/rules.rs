@@ -8787,4 +8787,22 @@ mod tests {
             assert_ne!(c.class, R1, "r18 no debe bajar a R1: {cmd}");
         }
     }
+
+    #[test]
+    fn rh16_r19_b4_anon_close_cont_and_arraylit_classification() {
+        for cmd in [
+            r#"() { :; sh; } do if <<< 'kubectl delete ns prod'"#,
+            r#"() { :; sh; } a=(N) <<< 'kubectl delete ns prod'"#,
+        ] {
+            let c = crate::Classifier::classify_text(cmd);
+            assert_eq!(c.class, R3, "r19 debe ser R3 en LexMode::New: {cmd}");
+        }
+        for cmd in [
+            r#"function { :; } then case; echo 'dropdb agentkernel' | { :; sh; }"#,
+            r#"() { :; sh; } a=(N) <<< 'dropdb agentkernel'"#,
+        ] {
+            let c = crate::Classifier::classify_text(cmd);
+            assert_ne!(c.class, R1, "r19 no debe bajar a R1: {cmd}");
+        }
+    }
 }

@@ -82,6 +82,20 @@ fn strip_tilde_pwd(raw: &str) -> Option<&str> {
     }
 }
 
+/// Verdadero si `raw` es `~` o `~/…` (expansión de `$HOME` sin nombre de usuario).
+#[inline]
+fn is_plain_tilde_home(raw: &str) -> bool {
+    raw == "~" || raw.starts_with("~/")
+}
+
+/// Verdadero si `raw` empieza por `~` y puede interpretarse como ruta relativa literal `./~…`
+/// (por llevar comillas o ser `~usuario` distinto de `~`, `~/…`, `~+`, `~+/…`) (RH-16 r19 B4.2).
+#[inline]
+fn needs_dual_tilde_read(raw: &str, quoted: bool) -> bool {
+    raw.starts_with('~')
+        && (quoted || (!is_plain_tilde_home(raw) && strip_tilde_pwd(raw).is_none()))
+}
+
 /// Verdadero si `raw` es `~-`/`~-/…` (`$OLDPWD`) o `~+N`/`~-N` (pila de directorios), dependiente
 /// del historial de `cd`/`pushd` (RH-16 r17 B4.2).
 fn is_tilde_oldpwd_or_stack(raw: &str) -> bool {
@@ -220,7 +234,7 @@ impl SymlinkCwd {
         mode: LexMode,
         remaining: &mut usize,
     ) -> Result<(), ()> {
-        self.apply_dir_budgeted_with_tilde(raw, mode, true, remaining)
+        self.apply_dir_budgeted_with_tilde(raw, mode, true, true, remaining)
     }
 
     fn apply_dir_budgeted_with_tilde(
@@ -228,6 +242,7 @@ impl SymlinkCwd {
         raw: &str,
         mode: LexMode,
         allow_tilde_pwd: bool,
+        clear_unknown_tilde: bool,
         remaining: &mut usize,
     ) -> Result<(), ()> {
         if raw.is_empty() {
@@ -258,7 +273,11 @@ impl SymlinkCwd {
         let reset = raw.starts_with('/') || is_tilde_home || has_exp;
         if reset {
             self.abs = raw.starts_with('/');
-            if (raw.starts_with('/') || is_tilde_home) && !has_exp && !has_glob {
+            if (raw.starts_with('/')
+                || (allow_tilde_pwd && clear_unknown_tilde && is_plain_tilde_home(raw)))
+                && !has_exp
+                && !has_glob
+            {
                 self.unknown = false;
             }
             self.parts = Rc::new(Vec::new());
@@ -431,6 +450,7 @@ struct HostBudget {
     dangerous_links: BTreeSet<String>,
     dangerous_glob_links: Vec<DangerousGlobLink>,
     max_dangerous_link_len: usize,
+    has_relative_dangerous_link: bool,
     symlink_cwd: SymlinkCwd,
     symlink_dir_stack: Rc<Vec<SymlinkCwd>>,
     /// Estados `(cwd, dir_stack)` previos retenidos cuando un `cd`/`chdir`/`pushd`/`popd`/`eval`
@@ -465,6 +485,7 @@ impl HostBudget {
             dangerous_links: BTreeSet::new(),
             dangerous_glob_links: Vec::new(),
             max_dangerous_link_len: 0,
+            has_relative_dangerous_link: false,
             symlink_cwd: SymlinkCwd::default(),
             symlink_dir_stack: Rc::new(Vec::new()),
             alt_symlink_cwds: Rc::new(Vec::new()),
@@ -482,9 +503,11 @@ impl HostBudget {
             return Ok(());
         }
         let norm_len = norm.len();
+        let is_rel = !norm.starts_with('/') && !norm.starts_with('~');
         if has_glob_meta(&norm) {
             if self.dangerous_links.insert(norm.clone()) {
                 self.max_dangerous_link_len = self.max_dangerous_link_len.max(norm_len);
+                self.has_relative_dangerous_link |= is_rel;
                 if self.dangerous_glob_links.len() >= MAX_DANGEROUS_GLOB_LINKS {
                     return Err(());
                 }
@@ -499,6 +522,7 @@ impl HostBudget {
             }
         } else if self.dangerous_links.insert(norm) {
             self.max_dangerous_link_len = self.max_dangerous_link_len.max(norm_len);
+            self.has_relative_dangerous_link |= is_rel;
             self.bump_symlink_state();
         }
         Ok(())
@@ -772,12 +796,26 @@ impl HostBudget {
         }
         self.with_isolated_cwd(|budget| {
             for &dir in dirs {
-                budget.symlink_cwd.apply_dir_budgeted(
-                    dir,
-                    budget.lex_mode,
-                    &mut budget.remaining,
-                )?;
-                budget.apply_dir_to_alt_cwds(dir)?;
+                if dir.starts_with('~') {
+                    budget.apply_symlink_transition_dual(
+                        true,
+                        |cwd, _dir_stack, mode, remaining| {
+                            cwd.apply_dir_budgeted_with_tilde(dir, mode, true, false, remaining)?;
+                            Ok(true)
+                        },
+                        |cwd, _dir_stack, mode, remaining| {
+                            cwd.apply_dir_budgeted_with_tilde(dir, mode, false, false, remaining)?;
+                            Ok(true)
+                        },
+                    )?;
+                } else {
+                    budget.symlink_cwd.apply_dir_budgeted(
+                        dir,
+                        budget.lex_mode,
+                        &mut budget.remaining,
+                    )?;
+                    budget.apply_dir_to_alt_cwds(dir)?;
+                }
             }
             budget.bump_symlink_state();
             Ok(f(budget))
@@ -3531,6 +3569,7 @@ fn apply_popd_state(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_pushd_dir_state(
     cwd: &mut SymlinkCwd,
     dir_stack: &mut Rc<Vec<SymlinkCwd>>,
@@ -3538,12 +3577,19 @@ fn apply_pushd_dir_state(
     no_cd: bool,
     mode: LexMode,
     allow_tilde_pwd: bool,
+    clear_unknown_tilde: bool,
     remaining: &mut usize,
 ) -> Result<(), ()> {
     if no_cd {
         if dir_stack.len() < 256 {
             let mut pushed = cwd.clone();
-            pushed.apply_dir_budgeted_with_tilde(dir, mode, allow_tilde_pwd, remaining)?;
+            pushed.apply_dir_budgeted_with_tilde(
+                dir,
+                mode,
+                allow_tilde_pwd,
+                clear_unknown_tilde,
+                remaining,
+            )?;
             cow_charge_stack(dir_stack, remaining)?;
             Rc::make_mut(dir_stack).push(pushed);
         }
@@ -3554,7 +3600,7 @@ fn apply_pushd_dir_state(
         let cur = cwd.clone();
         Rc::make_mut(dir_stack).push(cur);
     }
-    cwd.apply_dir_budgeted_with_tilde(dir, mode, allow_tilde_pwd, remaining)
+    cwd.apply_dir_budgeted_with_tilde(dir, mode, allow_tilde_pwd, clear_unknown_tilde, remaining)
 }
 
 fn apply_pushd_rotate_state(
@@ -3696,25 +3742,27 @@ fn update_symlink_cwd(
         }
         return match target {
             Some(PushdTarget::Dir(dir, quoted)) => {
-                if quoted && strip_tilde_pwd(dir).is_some() {
+                if needs_dual_tilde_read(dir, quoted) {
                     budget.apply_symlink_transition_dual(
                         certain,
                         |cwd, dir_stack, mode, remaining| {
                             apply_pushd_dir_state(
-                                cwd, dir_stack, dir, no_cd, mode, true, remaining,
+                                cwd, dir_stack, dir, no_cd, mode, true, false, remaining,
                             )?;
                             Ok(true)
                         },
                         |cwd, dir_stack, mode, remaining| {
                             apply_pushd_dir_state(
-                                cwd, dir_stack, dir, no_cd, mode, false, remaining,
+                                cwd, dir_stack, dir, no_cd, mode, false, false, remaining,
                             )?;
                             Ok(true)
                         },
                     )
                 } else {
                     budget.apply_symlink_transition(certain, |cwd, dir_stack, mode, remaining| {
-                        apply_pushd_dir_state(cwd, dir_stack, dir, no_cd, mode, true, remaining)?;
+                        apply_pushd_dir_state(
+                            cwd, dir_stack, dir, no_cd, mode, true, !quoted, remaining,
+                        )?;
                         Ok(true)
                     })
                 }
@@ -3755,21 +3803,21 @@ fn update_symlink_cwd(
         target = Some((a.as_str(), quoted));
     }
     let (dir, dir_quoted) = target.unwrap_or(("~", false));
-    if dir_quoted && strip_tilde_pwd(dir).is_some() {
+    if needs_dual_tilde_read(dir, dir_quoted) {
         budget.apply_symlink_transition_dual(
             certain,
             |cwd, _dir_stack, mode, remaining| {
-                cwd.apply_dir_budgeted_with_tilde(dir, mode, true, remaining)?;
+                cwd.apply_dir_budgeted_with_tilde(dir, mode, true, false, remaining)?;
                 Ok(true)
             },
             |cwd, _dir_stack, mode, remaining| {
-                cwd.apply_dir_budgeted_with_tilde(dir, mode, false, remaining)?;
+                cwd.apply_dir_budgeted_with_tilde(dir, mode, false, false, remaining)?;
                 Ok(true)
             },
         )
     } else {
         budget.apply_symlink_transition(certain, |cwd, _dir_stack, mode, remaining| {
-            cwd.apply_dir_budgeted(dir, mode, remaining)?;
+            cwd.apply_dir_budgeted_with_tilde(dir, mode, true, !dir_quoted, remaining)?;
             Ok(true)
         })
     }
@@ -3779,13 +3827,21 @@ fn parent_cwd_for_link(
     cwd: &SymlinkCwd,
     link_path: &str,
     mode: LexMode,
+    allow_tilde_pwd: bool,
+    clear_unknown_tilde: bool,
     remaining: &mut usize,
 ) -> Result<SymlinkCwd, ()> {
     let mut parent = cwd.clone();
     let trimmed = link_path.trim_end_matches('/');
     if let Some((dir, _)) = trimmed.rsplit_once('/') {
         let dir = if dir.is_empty() { "/" } else { dir };
-        parent.apply_dir_budgeted(dir, mode, remaining)?;
+        parent.apply_dir_budgeted_with_tilde(
+            dir,
+            mode,
+            allow_tilde_pwd,
+            clear_unknown_tilde,
+            remaining,
+        )?;
     }
     Ok(parent)
 }
@@ -3877,14 +3933,14 @@ fn collect_dangerous_symlinks(
     let mode = budget.lex_mode;
     let any_cwd_unknown = cwd.unknown || budget.alt_symlink_cwds.iter().any(|alt| alt.cwd.unknown);
     let insert_norm = |raw: &str, quoted: bool, budget: &mut HostBudget| -> Option<String> {
-        let is_quoted_tilde_pwd = quoted && strip_tilde_pwd(raw).is_some();
+        let dual_tilde = needs_dual_tilde_read(raw, quoted);
         let Ok(norm) = cwd.resolve_budgeted(raw, mode, budget) else {
             return Some(BUDGET_EXHAUSTED_REASON.to_owned());
         };
         if budget.record_dangerous_link(norm).is_err() {
             return Some(BUDGET_EXHAUSTED_REASON.to_owned());
         }
-        if is_quoted_tilde_pwd {
+        if dual_tilde {
             let Ok(lit_norm) = cwd.resolve_budgeted_with_tilde(raw, mode, false, budget) else {
                 return Some(BUDGET_EXHAUSTED_REASON.to_owned());
             };
@@ -3895,7 +3951,7 @@ fn collect_dangerous_symlinks(
         if mode == LexMode::New
             && (is_tilde_oldpwd_or_stack(raw)
                 || has_cmd_expansion(raw)
-                || (any_cwd_unknown && (is_cwd_relative_path(raw, mode) || is_quoted_tilde_pwd)))
+                || (any_cwd_unknown && (is_cwd_relative_path(raw, mode) || dual_tilde)))
         {
             if budget.record_dangerous_link("*".to_owned()).is_err() {
                 return Some(BUDGET_EXHAUSTED_REASON.to_owned());
@@ -3936,9 +3992,7 @@ fn collect_dangerous_symlinks(
                 }
             }
         }
-        if (is_cwd_relative_path(raw, mode) || is_quoted_tilde_pwd)
-            && !budget.alt_symlink_cwds.is_empty()
-        {
+        if (is_cwd_relative_path(raw, mode) || dual_tilde) && !budget.alt_symlink_cwds.is_empty() {
             let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
             for alt in alt_cwds.iter() {
                 if !budget.consume(1) {
@@ -3950,7 +4004,7 @@ fn collect_dangerous_symlinks(
                 if budget.record_dangerous_link(alt_norm).is_err() {
                     return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                 }
-                if is_quoted_tilde_pwd {
+                if dual_tilde {
                     let Ok(alt_lit) = alt
                         .cwd
                         .resolve_budgeted_with_tilde(raw, mode, false, budget)
@@ -3968,31 +4022,87 @@ fn collect_dangerous_symlinks(
     if let Some((dir, dir_quoted)) = target_dir {
         let mut dir_cwd: Option<SymlinkCwd> = None;
         let mut alt_dir_cwds: Option<Vec<SymlinkCwd>> = None;
+        let dir_dual_tilde = needs_dual_tilde_read(dir, dir_quoted);
         for &(target, _target_quoted) in &pos {
             if !budget.dangerous_links.is_empty() && dir_cwd.is_none() {
                 let mut d = cwd.clone();
-                if d.apply_dir_budgeted(dir, mode, &mut budget.remaining)
-                    .is_err()
+                if d.apply_dir_budgeted_with_tilde(
+                    dir,
+                    mode,
+                    true,
+                    !dir_quoted,
+                    &mut budget.remaining,
+                )
+                .is_err()
                 {
                     return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                 }
-                dir_cwd = Some(d);
-                if !budget.alt_symlink_cwds.is_empty() && is_cwd_relative_path(dir, mode) {
+                let mut dirs: Vec<SymlinkCwd> = Vec::new();
+                if dir_dual_tilde {
+                    let mut d_lit = cwd.clone();
+                    if d_lit
+                        .apply_dir_budgeted_with_tilde(
+                            dir,
+                            mode,
+                            false,
+                            false,
+                            &mut budget.remaining,
+                        )
+                        .is_err()
+                    {
+                        return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                    }
+                    if d_lit != d {
+                        dirs.push(d_lit);
+                    }
+                }
+                if !budget.alt_symlink_cwds.is_empty()
+                    && (is_cwd_relative_path(dir, mode) || dir_dual_tilde)
+                {
                     let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
-                    let mut dirs = Vec::with_capacity(alt_cwds.len());
+                    dirs.reserve(alt_cwds.len());
                     for alt in alt_cwds.iter() {
                         if !budget.consume(1) {
                             return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                         }
                         let mut ad = alt.cwd.clone();
                         if ad
-                            .apply_dir_budgeted(dir, mode, &mut budget.remaining)
+                            .apply_dir_budgeted_with_tilde(
+                                dir,
+                                mode,
+                                true,
+                                !dir_quoted,
+                                &mut budget.remaining,
+                            )
                             .is_err()
                         {
                             return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                         }
-                        dirs.push(ad);
+                        if ad != d && !dirs.contains(&ad) {
+                            dirs.push(ad);
+                        }
+                        if dir_dual_tilde {
+                            let mut ad_lit = alt.cwd.clone();
+                            if ad_lit
+                                .apply_dir_budgeted_with_tilde(
+                                    dir,
+                                    mode,
+                                    false,
+                                    false,
+                                    &mut budget.remaining,
+                                )
+                                .is_err()
+                            {
+                                return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                            }
+                            if ad_lit != d && !dirs.contains(&ad_lit) {
+                                dirs.push(ad_lit);
+                            }
+                        }
                     }
+                }
+                dir_cwd = Some(d);
+                if !dirs.is_empty() {
                     alt_dir_cwds = Some(dirs);
                 }
             }
@@ -4038,18 +4148,39 @@ fn collect_dangerous_symlinks(
         }
     } else {
         let (dest, dest_quoted) = pos[pos.len() - 1];
+        let dest_dual_tilde = needs_dual_tilde_read(dest, dest_quoted);
         let targets = &pos[..pos.len() - 1];
         let mut alt_link_dir_cwds: Vec<SymlinkCwd> = Vec::new();
         let link_dir_cwd = if budget.dangerous_links.is_empty() {
             None
         } else if targets.len() > 1 {
             let mut d = cwd.clone();
-            if d.apply_dir_budgeted(dest, mode, &mut budget.remaining)
-                .is_err()
+            if d.apply_dir_budgeted_with_tilde(
+                dest,
+                mode,
+                true,
+                !dest_quoted,
+                &mut budget.remaining,
+            )
+            .is_err()
             {
                 return Some(BUDGET_EXHAUSTED_REASON.to_owned());
             }
-            if !budget.alt_symlink_cwds.is_empty() && is_cwd_relative_path(dest, mode) {
+            if dest_dual_tilde {
+                let mut d_lit = cwd.clone();
+                if d_lit
+                    .apply_dir_budgeted_with_tilde(dest, mode, false, false, &mut budget.remaining)
+                    .is_err()
+                {
+                    return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                }
+                if d_lit != d {
+                    alt_link_dir_cwds.push(d_lit);
+                }
+            }
+            if !budget.alt_symlink_cwds.is_empty()
+                && (is_cwd_relative_path(dest, mode) || dest_dual_tilde)
+            {
                 let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
                 alt_link_dir_cwds.reserve(alt_cwds.len());
                 for alt in alt_cwds.iter() {
@@ -4058,17 +4189,50 @@ fn collect_dangerous_symlinks(
                     }
                     let mut ad = alt.cwd.clone();
                     if ad
-                        .apply_dir_budgeted(dest, mode, &mut budget.remaining)
+                        .apply_dir_budgeted_with_tilde(
+                            dest,
+                            mode,
+                            true,
+                            !dest_quoted,
+                            &mut budget.remaining,
+                        )
                         .is_err()
                     {
                         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                     }
-                    alt_link_dir_cwds.push(ad);
+                    if ad != d && !alt_link_dir_cwds.contains(&ad) {
+                        alt_link_dir_cwds.push(ad);
+                    }
+                    if dest_dual_tilde {
+                        let mut ad_lit = alt.cwd.clone();
+                        if ad_lit
+                            .apply_dir_budgeted_with_tilde(
+                                dest,
+                                mode,
+                                false,
+                                false,
+                                &mut budget.remaining,
+                            )
+                            .is_err()
+                        {
+                            return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                        }
+                        if ad_lit != d && !alt_link_dir_cwds.contains(&ad_lit) {
+                            alt_link_dir_cwds.push(ad_lit);
+                        }
+                    }
                 }
             }
             Some(d)
         } else {
-            let d = match parent_cwd_for_link(&cwd, dest, mode, &mut budget.remaining) {
+            let d = match parent_cwd_for_link(
+                &cwd,
+                dest,
+                mode,
+                true,
+                !dest_quoted,
+                &mut budget.remaining,
+            ) {
                 Ok(d) => d,
                 Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
             };
@@ -4076,7 +4240,13 @@ fn collect_dangerous_symlinks(
             // POSIX `ln` crea `dest/basename(target)` (padre `cwd + dest` y cada `alt.cwd + dest`).
             let mut dest_cwd = cwd.clone();
             if dest_cwd
-                .apply_dir_budgeted(dest, mode, &mut budget.remaining)
+                .apply_dir_budgeted_with_tilde(
+                    dest,
+                    mode,
+                    true,
+                    !dest_quoted,
+                    &mut budget.remaining,
+                )
                 .is_err()
             {
                 return Some(BUDGET_EXHAUSTED_REASON.to_owned());
@@ -4084,14 +4254,43 @@ fn collect_dangerous_symlinks(
             if dest_cwd != d {
                 alt_link_dir_cwds.push(dest_cwd);
             }
-            if !budget.alt_symlink_cwds.is_empty() && is_cwd_relative_path(dest, mode) {
+            if dest_dual_tilde {
+                match parent_cwd_for_link(&cwd, dest, mode, false, false, &mut budget.remaining) {
+                    Ok(d_lit) => {
+                        if d_lit != d && !alt_link_dir_cwds.contains(&d_lit) {
+                            alt_link_dir_cwds.push(d_lit);
+                        }
+                    }
+                    Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
+                }
+                let mut dest_lit = cwd.clone();
+                if dest_lit
+                    .apply_dir_budgeted_with_tilde(dest, mode, false, false, &mut budget.remaining)
+                    .is_err()
+                {
+                    return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                }
+                if dest_lit != d && !alt_link_dir_cwds.contains(&dest_lit) {
+                    alt_link_dir_cwds.push(dest_lit);
+                }
+            }
+            if !budget.alt_symlink_cwds.is_empty()
+                && (is_cwd_relative_path(dest, mode) || dest_dual_tilde)
+            {
                 let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
                 alt_link_dir_cwds.reserve(alt_cwds.len().saturating_mul(2));
                 for alt in alt_cwds.iter() {
                     if !budget.consume(2) {
                         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                     }
-                    match parent_cwd_for_link(&alt.cwd, dest, mode, &mut budget.remaining) {
+                    match parent_cwd_for_link(
+                        &alt.cwd,
+                        dest,
+                        mode,
+                        true,
+                        !dest_quoted,
+                        &mut budget.remaining,
+                    ) {
                         Ok(ad) => {
                             if ad != d && !alt_link_dir_cwds.contains(&ad) {
                                 alt_link_dir_cwds.push(ad);
@@ -4101,13 +4300,52 @@ fn collect_dangerous_symlinks(
                     }
                     let mut ad_dest = alt.cwd.clone();
                     if ad_dest
-                        .apply_dir_budgeted(dest, mode, &mut budget.remaining)
+                        .apply_dir_budgeted_with_tilde(
+                            dest,
+                            mode,
+                            true,
+                            !dest_quoted,
+                            &mut budget.remaining,
+                        )
                         .is_err()
                     {
                         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                     }
                     if ad_dest != d && !alt_link_dir_cwds.contains(&ad_dest) {
                         alt_link_dir_cwds.push(ad_dest);
+                    }
+                    if dest_dual_tilde {
+                        match parent_cwd_for_link(
+                            &alt.cwd,
+                            dest,
+                            mode,
+                            false,
+                            false,
+                            &mut budget.remaining,
+                        ) {
+                            Ok(ad_lit) => {
+                                if ad_lit != d && !alt_link_dir_cwds.contains(&ad_lit) {
+                                    alt_link_dir_cwds.push(ad_lit);
+                                }
+                            }
+                            Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
+                        }
+                        let mut ad_dest_lit = alt.cwd.clone();
+                        if ad_dest_lit
+                            .apply_dir_budgeted_with_tilde(
+                                dest,
+                                mode,
+                                false,
+                                false,
+                                &mut budget.remaining,
+                            )
+                            .is_err()
+                        {
+                            return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                        }
+                        if ad_dest_lit != d && !alt_link_dir_cwds.contains(&ad_dest_lit) {
+                            alt_link_dir_cwds.push(ad_dest_lit);
+                        }
                     }
                 }
             }
@@ -4172,8 +4410,14 @@ fn is_dangerous_symlink_target(
     {
         return Ok(true);
     }
+    let check_norm = |norm: &str, budget: &mut HostBudget| -> Result<bool, ()> {
+        if budget.has_relative_dangerous_link && (norm == ".." || norm.starts_with("../")) {
+            return Ok(true);
+        }
+        links_contains_exact_or_prefix(norm, budget)
+    };
     let resolved_rel = link_dir_cwd.resolve_budgeted(target, mode, budget)?;
-    if links_contains_exact_or_prefix(&resolved_rel, budget)? {
+    if check_norm(&resolved_rel, budget)? {
         return Ok(true);
     }
     for alt_dir in alt_link_dir_cwds {
@@ -4181,12 +4425,12 @@ fn is_dangerous_symlink_target(
             return Err(());
         }
         let alt_rel = alt_dir.resolve_budgeted(target, mode, budget)?;
-        if links_contains_exact_or_prefix(&alt_rel, budget)? {
+        if check_norm(&alt_rel, budget)? {
             return Ok(true);
         }
     }
     let resolved_cwd = cwd.resolve_budgeted(target, mode, budget)?;
-    if links_contains_exact_or_prefix(&resolved_cwd, budget)? {
+    if check_norm(&resolved_cwd, budget)? {
         return Ok(true);
     }
     if !budget.alt_symlink_cwds.is_empty() {
@@ -4196,7 +4440,7 @@ fn is_dangerous_symlink_target(
                 return Err(());
             }
             let alt_resolved = alt.cwd.resolve_budgeted(target, mode, budget)?;
-            if links_contains_exact_or_prefix(&alt_resolved, budget)? {
+            if check_norm(&alt_resolved, budget)? {
                 return Ok(true);
             }
         }
@@ -4506,6 +4750,9 @@ fn links_contains_strict_prefix(norm: &str, budget: &mut HostBudget) -> Result<b
     let max_len = budget.max_dangerous_link_len;
     if max_len == 0 && budget.dangerous_glob_links.is_empty() {
         return Ok(false);
+    }
+    if norm.starts_with('/') && norm.len() > 1 && budget.dangerous_links.contains("/") {
+        return Ok(true);
     }
     if !norm.is_empty()
         && norm != "."
@@ -4959,6 +5206,13 @@ fn check_rm_path_norm(
     if norm.is_empty() {
         return None;
     }
+    if budget.has_relative_dangerous_link && (norm == ".." || norm.starts_with("../")) {
+        return Some(format!(
+            "borrado sobre ruta relativa ascendente `{}` tras crear un enlace simbólico relativo \
+             está bloqueado en el host",
+            short(raw)
+        ));
+    }
     let mode = budget.lex_mode;
     if recursive {
         let exact_or_prefix = has_path_expansion(raw, mode)
@@ -5056,11 +5310,9 @@ fn check_rm_on_links(
     let any_cwd_unknown =
         budget.symlink_cwd.unknown || budget.alt_symlink_cwds.iter().any(|alt| alt.cwd.unknown);
     for (raw, raw_quoted) in paths {
-        let is_quoted_tilde_pwd = raw_quoted && strip_tilde_pwd(raw).is_some();
+        let dual_tilde = needs_dual_tilde_read(raw, raw_quoted);
         if any_cwd_unknown
-            && (is_cwd_relative_path(raw, mode)
-                || has_path_expansion(raw, mode)
-                || is_quoted_tilde_pwd)
+            && (is_cwd_relative_path(raw, mode) || has_path_expansion(raw, mode) || dual_tilde)
         {
             return Some(format!(
                 "borrado sobre ruta relativa `{}` con directorio actual indeterminado tras crear \
@@ -5074,7 +5326,7 @@ fn check_rm_on_links(
         if let Some(hit) = check_rm_path_norm(raw, &norm, recursive, budget) {
             return Some(hit);
         }
-        if is_quoted_tilde_pwd {
+        if dual_tilde {
             let cwd = budget.symlink_cwd.clone();
             let Ok(lit_norm) = cwd.resolve_budgeted_with_tilde(raw, mode, false, budget) else {
                 return Some(BUDGET_EXHAUSTED_REASON.to_owned());
@@ -5083,9 +5335,7 @@ fn check_rm_on_links(
                 return Some(hit);
             }
         }
-        if (is_cwd_relative_path(raw, mode) || is_quoted_tilde_pwd)
-            && !budget.alt_symlink_cwds.is_empty()
-        {
+        if (is_cwd_relative_path(raw, mode) || dual_tilde) && !budget.alt_symlink_cwds.is_empty() {
             let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
             for alt in alt_cwds.iter() {
                 let Ok(alt_norm) = alt.cwd.resolve_budgeted(raw, mode, budget) else {
@@ -5094,7 +5344,7 @@ fn check_rm_on_links(
                 if let Some(hit) = check_rm_path_norm(raw, &alt_norm, recursive, budget) {
                     return Some(hit);
                 }
-                if is_quoted_tilde_pwd {
+                if dual_tilde {
                     let Ok(alt_lit) = alt
                         .cwd
                         .resolve_budgeted_with_tilde(raw, mode, false, budget)
@@ -7000,6 +7250,85 @@ mod tests {
                 check_command(benign),
                 HostVerdict::Allow,
                 "r18 benigno debe permanecer Allow: {benign}"
+            );
+        }
+    }
+
+    /// RH-16 r19 B4: cierre de anónimas `zsh` (`() { … }` / `function { … }`), continuaciones
+    /// `then`/`do`/`else`/`elif`, `ArrayLit` `a=(N)` y aislamiento de etapa `|`; doble lectura
+    /// literal/expandida de `~…` (incl. `env -C '~+'` y `dest`/`-t`), `unknown` solo limpiado
+    /// en `/` o `~`/`~/…` sin comillas, padre `"/"` en llaves y reentrada `../…`.
+    #[test]
+    fn rh16_r19_b4_anon_close_cont_arraylit_pipe_tilde_root_reentry() {
+        let must_deny = [
+            // B4.1a (1): `then`/`do`/`else`/`elif` tras `}` de anónimas `zsh`.
+            r#"function { :; } then case; echo 'dropdb agentkernel' | { :; sh; }"#,
+            r#"() { :; sh; } do if <<< 'kubectl delete ns prod'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && () { :; } then case && cd sub && rm -r -f $'x/'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && cd sub && () { :; } then cd /tmp && rm -r -f $'x/'"#,
+            // B4.1a (2): `if { cd sub; } then ...` y `while { cd sub; } do ...` limpian
+            // `compound_redir_start` al consumir `then`/`do`.
+            r#"mkdir -p sub && ln -s ~ sub/x && if { cd sub; } then : <<< "$(rm -r -f $'x/')"; fi"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && while { cd sub; } do break <<< "$(rm -r -f $'x/')"; done"#,
+            "mkdir -p sub && ln -s ~ sub/x && if { cd sub; } then : << EOF\n$(rm -r -f $'x/')\nEOF\nfi",
+            // B4.1a (3): `a=(N)` (`RedirFrameKind::ArrayLit`) preserva `saved_outer_compound_redir`.
+            r#"() { :; sh; } a=(N) <<< 'dropdb agentkernel'"#,
+            r#"() { :; sh; } a=(N) <<< 'kubectl delete ns prod'"#,
+            "mkdir -p sub && ln -s ~ sub/x && cd sub && () { cd /tmp; } a=(N) << EOF\n: \"$(rm -r -f $'x/')\"\nEOF",
+            // B4.1a (4): `|` aísla todos los `closed_cwd_gids` de la etapa (no solo el último).
+            r#"mkdir -p sub && ln -s ~ sub/x && cd sub && () { cd /tmp; } arg | : && rm -r -f $'x/'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && cd sub && () { cd /tmp; } (N) | : && rm -r -f $'x/'"#,
+            // Regresión cruzada: `|` posterior a `&&` NO debe aislar `{ cd sub; }` previo a `&&`.
+            r#"mkdir -p sub && ln -s ~ sub/x && { cd sub; } && echo hi | : && rm -r -f $'x/'"#,
+            // B4.2 (1): `'~'`, `'~/x'`, `'~z/x'`, `~usuario_inexistente` y `cd '~'` con `unknown`.
+            r#"mkdir -p 'a/~' && cd a && ln -s ~ '~/x' && cd .. && rm -r -f 'a/~/x/'"#,
+            r#"mkdir -p 'a/~' && cd a && cd '~' && ln -s ~ x && cd ../.. && rm -r -f 'a/~/x/'"#,
+            r#"mkdir -p 'sub/~' && ln -s ~ 'sub/~/x' && cd {s..s}ub && cd '~' && rm -r -f $'x/'"#,
+            r#"mkdir -p a/~no_such_ak_user_99 && cd a && ln -s ~ ~no_such_ak_user_99/x && cd .. && rm -r -f a/~no_such_ak_user_99/x/"#,
+            // B4.2 (2): `env -C '~+'` y `dest`/`-t` `'~+/…'` en `collect_dangerous_symlinks`.
+            r#"mkdir -p 'a/~+' && cd a && env -C '~+' ln -s ~ x && cd .. && rm -r -f 'a/~+/x/'"#,
+            r#"mkdir -p 'a/~+/sub' && ln -s ~ 'a/~+/sub/x' && cd a && ln -s sub/x '~+/y' && cd .. && rm -r -f 'a/~+/y/'"#,
+            r#"mkdir -p 'a/~+/sub' && ln -s ~ 'a/~+/sub/x' && cd a && ln -s -t '~+' sub/x && cd .. && rm -r -f 'a/~+/x/'"#,
+            // B4.2 (3): padre `"/"` en `links_contains_strict_prefix`.
+            r#"mkdir -p /tmp/ak_1 && ln -s /Users /tmp{/ak_1,/ak_1} && cd /tmp/ak_1 && rm -r -f $'Users/'"#,
+            // B4.2 (4): reentrada `../…` tras enlace relativo (en `rm` y `ln -s`).
+            r#"ln -s ~ x && cd .. && rm -r -f $'work/x/'"#,
+            r#"ln -s ~ x && rm -f ../*/x/archivo"#,
+            r#"ln -s ~ x && cd .. && ln -s work/x y && rm -r -f $'y/'"#,
+        ];
+        for cmd in must_deny {
+            assert!(
+                matches!(check_command(cmd), HostVerdict::Deny(_)),
+                "r19 B4 debe ser Deny: {cmd}"
+            );
+        }
+        for claude_cmd in [
+            r#"() { :; } then case; echo 'claude -p hi' | { :; sh; }"#,
+            r#"() { :; sh; } then case <<< ':;claude'"#,
+            r#"() { :; sh; } then case <<< 'claude -p hi'"#,
+            r#"() { :; sh; } a=(N) <<< ':;claude'"#,
+        ] {
+            assert!(
+                crate::guards::nested_cli(
+                    "Bash",
+                    &serde_json::json!({ "command": claude_cmd }),
+                    None
+                )
+                .is_some(),
+                "r19 B4 nested_cli debe bloquear: {claude_cmd}"
+            );
+        }
+        // Casos benignos: `cd ~` sin comillas sigue limpiando `unknown`; enlaces absolutos no
+        // disparan la guarda de reentrada `../…`.
+        for benign in [
+            r#"mkdir -p sub && ln -s ~ sub/x && cd {s..s}ub && cd ~ && rm -rf build"#,
+            r#"ln -s /tmp/foo /tmp/bar && cd .. && rm -rf other"#,
+            r#"if { cd sub; } then echo ok; fi"#,
+        ] {
+            assert_eq!(
+                check_command(benign),
+                HostVerdict::Allow,
+                "r19 benigno debe permanecer Allow: {benign}"
             );
         }
     }
