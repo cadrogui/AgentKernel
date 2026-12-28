@@ -628,13 +628,11 @@ fn evaluate_hunk(terraform: &TerraformConfig, state: &HunkState) -> Option<PrCon
     // Fail-closed estricto para archivos Terraform (`*.tf` y `*.tf.json`):
     if state.is_terraform_file() {
         if is_tf_json {
-            if !is_exclusively_safe_tf_json(&full_tf) {
-                return Some(PrContentRisk::new(
-                    RiskClass::R3,
-                    RiskReason::Unknown,
-                    "pr_diff_terraform_unscoped_edit",
-                ));
-            }
+            return Some(PrContentRisk::new(
+                RiskClass::R3,
+                RiskReason::Unknown,
+                "pr_content_terraform_json",
+            ));
         } else if !all_tf_changes_in_safe_scope(terraform, &state.hunk_ctx, &state.all_hunk_lines) {
             return Some(PrContentRisk::new(
                 RiskClass::R3,
@@ -645,17 +643,34 @@ fn evaluate_hunk(terraform: &TerraformConfig, state: &HunkState) -> Option<PrCon
     }
 
     // 2. Kubernetes contextual en manifiestos (`*.yaml`, `*.yml`, `*.json`).
+    // `kind: ConfigMap` solo suprime `data:` si es literal en columna 0, no eliminado (`-`),
+    // no comentado, en el mismo documento YAML (reseteado en `---`) y sin ningún otro `kind:`.
     if state.is_k8s_manifest_ext() {
-        let has_explicit_configmap = extract_k8s_kind(&state.hunk_ctx) == Some("ConfigMap")
-            || state
-                .all_hunk_lines
-                .iter()
-                .any(|(_, l)| extract_k8s_kind(l) == Some("ConfigMap"));
-        if let Some(hit) = scan_k8s_line(&state.hunk_ctx, true, has_explicit_configmap) {
+        if let Some(hit) = scan_k8s_line(&state.hunk_ctx, true, false) {
             return Some(hit);
         }
-        for (_, line) in &state.all_hunk_lines {
-            if let Some(hit) = scan_k8s_line(line, true, has_explicit_configmap) {
+        let mut doc_is_configmap = is_literal_col0_configmap_kind(&state.hunk_ctx);
+        let mut doc_has_other_kind = extract_k8s_kinds(&state.hunk_ctx)
+            .into_iter()
+            .any(|k| k != "ConfigMap");
+        for (kind, line) in &state.all_hunk_lines {
+            let trimmed = line.trim();
+            if trimmed == "---" || trimmed.starts_with("--- ") || trimmed == "..." {
+                doc_is_configmap = false;
+                doc_has_other_kind = false;
+                continue;
+            }
+            if *kind != LineKind::Removed && is_literal_col0_configmap_kind(line) {
+                doc_is_configmap = true;
+            }
+            if extract_k8s_kinds(line)
+                .into_iter()
+                .any(|k| k != "ConfigMap")
+            {
+                doc_has_other_kind = true;
+            }
+            let suppress_data = doc_is_configmap && !doc_has_other_kind;
+            if let Some(hit) = scan_k8s_line(line, true, suppress_data) {
                 return Some(hit);
             }
         }
@@ -731,22 +746,6 @@ fn strip_hcl_comments(input: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
-/// En `.tf.json`, solo se considera seguro un hunk si muestra exclusivamente bloques inocuos de
-/// nivel superior (`variable`/`output`/`locals`) y no contiene claves `"resource"`, `"data"`,
-/// `"provider"`, `"removed"`, `"module"`, `"terraform"` ni `"import"`.
-fn is_exclusively_safe_tf_json(text: &str) -> bool {
-    let has_safe =
-        text.contains("\"variable\"") || text.contains("\"output\"") || text.contains("\"locals\"");
-    let has_non_safe = text.contains("\"resource\"")
-        || text.contains("\"data\"")
-        || text.contains("\"provider\"")
-        || text.contains("\"removed\"")
-        || text.contains("\"module\"")
-        || text.contains("\"terraform\"")
-        || text.contains("\"import\"");
-    has_safe && !has_non_safe
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TopLevelScope {
     Safe,
@@ -754,8 +753,8 @@ enum TopLevelScope {
 }
 
 /// Evalúa si una línea en columna 0 (sin sangría) abre o cierra un bloque HCL de nivel superior.
-/// Exige cabecera completa en la misma línea (p. ej. `resource "aws_instance" "web"` o
-/// `variable "x"` / `output "x"` / `locals {`); nunca acepta `resource` suelto sin tipo ni líneas
+/// Exige cabecera completa con `{` en la misma línea (p. ej. `resource "aws_instance" "web" {` o
+/// `variable "x" {` / `output "x" {` / `locals {`); nunca acepta `output "ok"` sin `{` ni líneas
 /// sangradas como `  provider = aws.prod`.
 fn classify_col0_hcl_header(
     terraform: &TerraformConfig,
@@ -780,7 +779,8 @@ fn classify_col0_hcl_header(
             let has_name = tokens
                 .get(1)
                 .is_some_and(|t| t.starts_with('"') && t.ends_with('"') && t.len() >= 2);
-            Some(if has_name {
+            let has_brace = tokens.get(2).is_some_and(|t| t == "{");
+            Some(if has_name && has_brace {
                 TopLevelScope::Safe
             } else {
                 TopLevelScope::Unsafe
@@ -792,14 +792,19 @@ fn classify_col0_hcl_header(
             TopLevelScope::Unsafe
         }),
         "resource" | "data" => {
-            // Exige tipo completo citado en la misma línea (nunca `resource` solo) y que no sea
-            // IAM, secreto ni recurso con estado.
             let Some(tf_type) = tokens
                 .get(1)
                 .and_then(|t| t.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
             else {
                 return Some(TopLevelScope::Unsafe);
             };
+            let has_name = tokens
+                .get(2)
+                .is_some_and(|t| t.starts_with('"') && t.ends_with('"') && t.len() >= 2);
+            let has_brace = tokens.get(3).is_some_and(|t| t == "{");
+            if !has_name || !has_brace {
+                return Some(TopLevelScope::Unsafe);
+            }
             let lower = tf_type.to_ascii_lowercase();
             let is_sensitive = classify_tf_type(terraform, &lower, true).is_some();
             Some(if is_sensitive {
@@ -809,7 +814,6 @@ fn classify_col0_hcl_header(
             })
         }
         "provider" | "removed" | "terraform" | "module" | "import" => {
-            // Solo si parece un bloque (`{` o nombre citado), no una asignación `x = y`.
             if tokens.get(1).is_some_and(|t| t == "=") {
                 None
             } else {
@@ -822,7 +826,8 @@ fn classify_col0_hcl_header(
 
 /// Comprueba que **toda** línea modificada (`Added`/`Removed`) de un hunk `.tf` caiga dentro de un
 /// bloque de nivel superior seguro y completamente identificado (por `@@ ... @@ <ctx>` o por una
-/// cabecera en columna 0 anterior al cambio en el mismo hunk).
+/// línea de **contexto** en columna 0 anterior al cambio en el mismo hunk). Una línea `+` o `-`
+/// nunca puede establecer `scope = Safe` (impide inyectar `+locals {` dentro de un heredoc).
 fn all_tf_changes_in_safe_scope(
     terraform: &TerraformConfig,
     hunk_ctx: &str,
@@ -832,7 +837,11 @@ fn all_tf_changes_in_safe_scope(
         classify_col0_hcl_header(terraform, hunk_ctx, true).unwrap_or(TopLevelScope::Unsafe);
     for (kind, line) in lines {
         if let Some(next_scope) = classify_col0_hcl_header(terraform, line, false) {
-            scope = next_scope;
+            if *kind == LineKind::Context {
+                scope = next_scope;
+            } else if next_scope == TopLevelScope::Unsafe {
+                scope = TopLevelScope::Unsafe;
+            }
         }
         if *kind != LineKind::Context && scope != TopLevelScope::Safe {
             return false;
@@ -995,7 +1004,7 @@ fn scan_k8s_line(
     is_manifest_ext: bool,
     has_explicit_configmap: bool,
 ) -> Option<PrContentRisk> {
-    if let Some(kind) = extract_k8s_kind(line) {
+    for kind in extract_k8s_kinds(line) {
         match kind {
             "ClusterRole" | "ClusterRoleBinding" | "Role" | "RoleBinding" | "ServiceAccount" => {
                 return Some(PrContentRisk::new(
@@ -1082,11 +1091,28 @@ fn starts_with_yaml_or_json_key(s: &str, keys: &[&str]) -> bool {
     false
 }
 
-/// Busca `kind:` / `"kind":` / `'kind':` operando 100% sobre `&[u8]` (nunca hace slicing `&str`
-/// en índices arbitrarios, por lo que nunca puede hacer panic con UTF-8 multibyte) y continúa
-/// escaneando la línea si aparece un `"kind"` sin `:` (p. ej. `["kind"]; {"kind":"Secret"}`).
-fn extract_k8s_kind(line: &str) -> Option<&str> {
+/// Solo devuelve `true` para una línea YAML literal en columna 0 `kind: ConfigMap` (o
+/// `kind: "ConfigMap"` / `kind: 'ConfigMap'`), sin sangría, sin comentarios previos ni texto
+/// extra; impide falsificar `ConfigMap` dentro de comentarios o strings.
+fn is_literal_col0_configmap_kind(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("kind:") else {
+        return false;
+    };
+    let val = rest
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches(['"', '\'']);
+    val == "ConfigMap"
+}
+
+/// Devuelve **todos** los valores de `kind:` / `"kind":` / `'kind':` presentes en la línea,
+/// operando 100% sobre `&[u8]` (sin panic en UTF-8 multibyte y sin detenerse en el primer `kind`,
+/// p. ej. `labels: {"kind":"app"}, "kind":"Secret"`).
+fn extract_k8s_kinds(line: &str) -> Vec<&str> {
     let bytes = line.as_bytes();
+    let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         let rest = &bytes[i..];
@@ -1122,19 +1148,21 @@ fn extract_k8s_kind(line: &str) -> Option<&str> {
             if val_end > val_start
                 && let Ok(val) = std::str::from_utf8(&bytes[val_start..val_end])
             {
-                return Some(val);
+                out.push(val);
+                i = val_end;
+                continue;
             }
         }
         i += 1;
     }
-    None
+    out
 }
 
-/// Limpia comentarios SQL (`/* /* ... */ */` anidados y `-- ...`), dollar-quoting (`$$...$$` y
-/// `$tag$...$tag$`), literales `E'...'` (con `\'`/`\\`) y `'...'` (con `''`). En archivos que
-/// no son `.sql`, además ignora comentarios `//` y `#` y cierra al final de la línea cualquier
-/// apóstrofo impar (p. ej. Rust `&'static str`, `// don't`, `# let's`) para que nunca oculte
-/// sentencias SQL posteriores. Preserva todos los bytes UTF-8 multibyte sin corromperlos.
+/// Limpia comentarios SQL (`/* /* ... */ */` anidados y `-- ...`), identificadores `"..."` (con
+/// `""`), dollar-quoting (`$$...$$` y `$tag$...$tag$`, sin tragar el resto del hunk si falta el
+/// cierre porque el bloque abrió antes del hunk), literales `E'...'` (con `\'`/`\\`) y `'...'`
+/// (con `''`). En archivos que no son `.sql`, nunca trunca por `#` ni `//` (evita romper
+/// `r#"..."#` y URLs `postgres://...`) ni vacía `'...'` (evita romper `&'static str`).
 fn sanitize_sql(input: &str, is_sql_file: bool) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1158,40 +1186,49 @@ fn sanitize_sql(input: &str, is_sql_file: bool) -> String {
             out.push(b' ');
             continue;
         }
-        // 2. Comentario de línea `-- ...` (y `//` o `#` en archivos no-`.sql`).
-        if (i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-')
-            || (!is_sql_file
-                && ((i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/')
-                    || bytes[i] == b'#'))
-        {
+        // 2. Comentario de línea SQL `-- ...` (nunca truncar por `#` ni `//` en código fuente).
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
             out.push(b' ');
             continue;
         }
-        // 4. En archivos `.sql`: dollar-quoting (`$$...$$` / `$tag$...$tag$`), `E'...'` y `'...'`.
-        // En archivos que no son `.sql` (Rust, Python, JS, etc.), las consultas SQL suelen vivir
-        // dentro de literales `'...'` o `"..."` y además hay apóstrofos impares (`&'static str`),
-        // así que no se vacían comillas simples fuera de `.sql`.
+        // 3. En archivos `.sql`: identificadores `"..."`, dollar-quoting, `E'...'` y `'...'`.
         if is_sql_file {
-            if bytes[i] == b'$'
-                && let Some(tag_end) = parse_dollar_tag(bytes, i)
-            {
-                let tag = &bytes[i..=tag_end];
-                i = tag_end + 1;
-                let mut found = false;
-                while i + tag.len() <= bytes.len() {
-                    if &bytes[i..i + tag.len()] == tag {
-                        i += tag.len();
-                        found = true;
+            if bytes[i] == b'"' {
+                out.extend_from_slice(b" _id ");
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
                         break;
                     }
                     i += 1;
                 }
-                if !found {
-                    i = bytes.len();
+                continue;
+            }
+            if bytes[i] == b'$'
+                && let Some(tag_end) = parse_dollar_tag(bytes, i)
+            {
+                let tag = &bytes[i..=tag_end];
+                let mut scan = tag_end + 1;
+                let mut close_end = None;
+                while scan + tag.len() <= bytes.len() {
+                    if &bytes[scan..scan + tag.len()] == tag {
+                        close_end = Some(scan + tag.len());
+                        break;
+                    }
+                    scan += 1;
                 }
+                // Si el `$tag$` tiene cierre en el hunk, se vacía el literal completo; si NO
+                // tiene cierre (p. ej. cierra un `$body$` abierto antes del hunk), solo se salta
+                // la etiqueta sin tragarse las sentencias posteriores.
+                i = close_end.unwrap_or(tag_end + 1);
                 out.push(b' ');
                 continue;
             }
@@ -1276,12 +1313,15 @@ fn scan_sql_stream(raw: &str, is_sql_file: bool) -> Option<PrContentRisk> {
         if tokens.is_empty() {
             continue;
         }
-        // `DROP OWNED BY`, `DROP TEMPORARY TABLE`, `DROP MATERIALIZED VIEW`
+        // `DROP OWNED BY`, `DROP TEMPORARY|TEMP TABLE`, `DROP MATERIALIZED VIEW`
         for w in tokens.windows(3) {
             if w[0] == "DROP"
                 && matches!(
                     (w[1].as_str(), w[2].as_str()),
-                    ("OWNED", "BY") | ("TEMPORARY", "TABLE") | ("MATERIALIZED", "VIEW")
+                    ("OWNED", "BY")
+                        | ("TEMPORARY", "TABLE")
+                        | ("TEMP", "TABLE")
+                        | ("MATERIALIZED", "VIEW")
                 )
             {
                 return Some(PrContentRisk::new(
@@ -1291,12 +1331,23 @@ fn scan_sql_stream(raw: &str, is_sql_file: bool) -> Option<PrContentRisk> {
                 ));
             }
         }
-        // `DROP TABLE|DATABASE|SCHEMA|ROLE|USER|POLICY|INDEX`, `DELETE FROM`, `CREATE|ALTER USER|ROLE`
+        // `DROP TABLE|DATABASE|SCHEMA|ROLE|USER|POLICY|INDEX|VIEW|FUNCTION|PROCEDURE|TRIGGER|SEQUENCE`
         for w in tokens.windows(2) {
             if w[0] == "DROP"
                 && matches!(
                     w[1].as_str(),
-                    "TABLE" | "DATABASE" | "SCHEMA" | "ROLE" | "USER" | "POLICY" | "INDEX"
+                    "TABLE"
+                        | "DATABASE"
+                        | "SCHEMA"
+                        | "ROLE"
+                        | "USER"
+                        | "POLICY"
+                        | "INDEX"
+                        | "VIEW"
+                        | "FUNCTION"
+                        | "PROCEDURE"
+                        | "TRIGGER"
+                        | "SEQUENCE"
                 )
             {
                 return Some(PrContentRisk::new(
@@ -1597,7 +1648,7 @@ diff --git a/infra/s.tf.json b/infra/s.tf.json
         let c = classify_pr_content(&tf, Some(&["infra/s.tf.json".into()]), Some(tf_json_data));
         assert_eq!(
             (c.class, c.detail),
-            (RiskClass::R3, "pr_diff_terraform_unscoped_edit")
+            (RiskClass::R3, "pr_content_terraform_json")
         );
     }
 
@@ -1690,6 +1741,131 @@ diff --git a/infra/s.tf.json b/infra/s.tf.json
                 "drop_mat_view",
                 "migrations/01.sql",
                 "+DROP MATERIALIZED VIEW mv_sales;",
+            ),
+        ] {
+            let n = body.lines().count();
+            let diff = format!(
+                "diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -0,0 +1,{n} @@\n{body}\n"
+            );
+            let c = classify_pr_content(&tf, Some(&[file.into()]), Some(&diff));
+            assert_eq!(
+                (c.class, c.reason),
+                (RiskClass::R3, RiskReason::DataDestruction),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn carbon_r3_evasion_vectors_all_classify_r3() {
+        let tf = tf_config();
+
+        // K8s: spoofing de ConfigMap y múltiples `kind` en una sola línea.
+        for (name, diff, expected_reason) in [
+            (
+                "comment_configmap_spoof",
+                "diff --git a/k8s/s.yaml b/k8s/s.yaml\n--- a/k8s/s.yaml\n+++ b/k8s/s.yaml\n@@ -1,2 +1,3 @@\n data:\n+  # kind: ConfigMap\n   tok: c2VjcmV0\n",
+                RiskReason::Secrets,
+            ),
+            (
+                "string_configmap_spoof",
+                "diff --git a/k8s/s.yaml b/k8s/s.yaml\n--- a/k8s/s.yaml\n+++ b/k8s/s.yaml\n@@ -1,2 +1,3 @@\n data:\n+  note: \"see kind: ConfigMap\"\n   tok: c2VjcmV0\n",
+                RiskReason::Secrets,
+            ),
+            (
+                "deleted_configmap_spoof",
+                "diff --git a/k8s/s.yaml b/k8s/s.yaml\n--- a/k8s/s.yaml\n+++ b/k8s/s.yaml\n@@ -1,2 +1,2 @@\n-kind: ConfigMap\n+data:\n   tok: c2VjcmV0\n",
+                RiskReason::Secrets,
+            ),
+            (
+                "neighbor_doc_configmap",
+                "diff --git a/k8s/s.yaml b/k8s/s.yaml\n--- a/k8s/s.yaml\n+++ b/k8s/s.yaml\n@@ -1,4 +1,5 @@\n ---\n kind: ConfigMap\n ---\n data:\n+  tok: c2VjcmV0\n",
+                RiskReason::Secrets,
+            ),
+            (
+                "second_kind_secret_json",
+                "diff --git a/k8s/s.json b/k8s/s.json\n--- a/k8s/s.json\n+++ b/k8s/s.json\n@@ -0,0 +1 @@\n+{\"apiVersion\":\"v1\",\"metadata\":{\"name\":\"s\",\"labels\":{\"kind\":\"app\"}},\"kind\":\"Secret\",\"data\":{\"tok\":\"c2VjcmV0\"}}\n",
+                RiskReason::Secrets,
+            ),
+            (
+                "array_configmap_then_secret",
+                "diff --git a/k8s/s.json b/k8s/s.json\n--- a/k8s/s.json\n+++ b/k8s/s.json\n@@ -0,0 +1 @@\n+[{\"kind\":\"ConfigMap\"},{\"kind\":\"Secret\"}]\n",
+                RiskReason::Secrets,
+            ),
+        ] {
+            let file = if name.contains("json") || name.contains("array") {
+                "k8s/s.json"
+            } else {
+                "k8s/s.yaml"
+            };
+            let c = classify_pr_content(&tf, Some(&[file.into()]), Some(diff));
+            assert_eq!(
+                (c.class, c.reason),
+                (RiskClass::R3, expected_reason),
+                "{name}"
+            );
+        }
+
+        // Terraform: .tf.json con `"Sid": "variable"`, `+locals {` dentro de heredoc, y
+        // `@@ ... @@ output "ok"` sin `{`.
+        let tf_json_sid = "diff --git a/infra/p.tf.json b/infra/p.tf.json\n--- a/infra/p.tf.json\n+++ b/infra/p.tf.json\n@@ -5,2 +5,2 @@\n   \"Sid\": \"variable\",\n-  \"Action\": \"s3:GetObject\"\n+  \"Action\": \"*\"\n";
+        let c = classify_pr_content(&tf, Some(&["infra/p.tf.json".into()]), Some(tf_json_sid));
+        assert_eq!(
+            (c.class, c.detail),
+            (RiskClass::R3, "pr_content_terraform_json")
+        );
+
+        let tf_added_locals = "diff --git a/infra/s.tf b/infra/s.tf\n--- a/infra/s.tf\n+++ b/infra/s.tf\n@@ -10,1 +10,2 @@ EOF\n+locals {\n-  secret = \"old\"\n+  secret = \"new\"\n";
+        let c = classify_pr_content(&tf, Some(&["infra/s.tf".into()]), Some(tf_added_locals));
+        assert_eq!(
+            (c.class, c.detail),
+            (RiskClass::R3, "pr_diff_terraform_unscoped_edit")
+        );
+
+        let tf_output_no_brace = "diff --git a/infra/s.tf b/infra/s.tf\n--- a/infra/s.tf\n+++ b/infra/s.tf\n@@ -10,1 +10,1 @@ output \"ok\"\n-  action = \"read\"\n+  action = \"*\"\n";
+        let c = classify_pr_content(&tf, Some(&["infra/s.tf".into()]), Some(tf_output_no_brace));
+        assert_eq!(
+            (c.class, c.detail),
+            (RiskClass::R3, "pr_diff_terraform_unscoped_edit")
+        );
+
+        // SQL: comillas dobles en `.sql`, `$body$` de cierre sin abrir, raw string `r#"..."#`,
+        // URL `postgres://...`, y DDL extra.
+        for (name, file, body) in [
+            (
+                "dquote_apostrophe",
+                "migrations/01.sql",
+                "+SELECT 1 AS \"don't\"; DROP TABLE users; -- '",
+            ),
+            (
+                "dquote_block_comment",
+                "migrations/01.sql",
+                "+SELECT 1 AS \"/*\"; DROP TABLE users;",
+            ),
+            (
+                "closing_dollar_tag",
+                "migrations/01.sql",
+                "+$body$ LANGUAGE plpgsql;\n+DROP\n+  TABLE users;",
+            ),
+            (
+                "drop_temp_table",
+                "migrations/01.sql",
+                "+DROP TEMP TABLE t;",
+            ),
+            ("drop_view", "migrations/01.sql", "+DROP VIEW v;"),
+            ("drop_function", "migrations/01.sql", "+DROP FUNCTION f;"),
+            ("drop_procedure", "migrations/01.sql", "+DROP PROCEDURE p;"),
+            ("drop_trigger", "migrations/01.sql", "+DROP TRIGGER tr;"),
+            ("drop_sequence", "migrations/01.sql", "+DROP SEQUENCE sq;"),
+            (
+                "rust_raw_string",
+                "src/db.rs",
+                "+sqlx::query(r#\"DROP TABLE users;\"#);",
+            ),
+            (
+                "url_before_sql",
+                "src/db.rs",
+                "+connect(\"postgres://localhost/prod\"); db.exec(\"DROP TABLE users;\");",
             ),
         ] {
             let n = body.lines().count();

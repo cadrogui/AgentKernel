@@ -458,9 +458,33 @@ const PREFIX_RULES: &[PrefixRule] = &[
 /// Acota el retroceso a O(1) para que `find_secret` sea estrictamente O(N) incluso en líneas de 2 MiB.
 const MAX_URL_SCHEME_LEN: usize = 32;
 
-/// Primera regla que dispara el texto, si alguna. Determinista, sin estado y O(N).
+/// Estado lineal compartido durante un pase de [`find_secret`] para evitar re-escaneos `O(N^2)`
+/// sobre tramos repetidos (p. ej. `"-eyJ".repeat(...)` o `"&secret=abc".repeat(...)`).
+#[derive(Default)]
+struct ScanCache {
+    /// Fin del último tramo contiguo `is_b64url` ya medido.
+    b64_end: usize,
+    /// Fin del último tramo contiguo de valor (`password=`/`secret=`) ya inspeccionado.
+    val_end: usize,
+    val_has_digit: bool,
+    val_has_alpha: bool,
+}
+
+fn has_run_at_least(bytes: &[u8], start: usize, min: usize, pred: fn(u8) -> bool) -> bool {
+    if bytes.len().saturating_sub(start) < min {
+        return false;
+    }
+    bytes[start..start + min].iter().all(|&b| pred(b))
+}
+
+fn is_val_char(b: u8) -> bool {
+    !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b';')
+}
+
+/// Primera regla que dispara el texto, si alguna. Determinista, sin estado y estrictamente O(N).
 pub fn find_secret(text: &str) -> Option<SecretRule> {
     let bytes = text.as_bytes();
+    let mut cache = ScanCache::default();
     for start in 0..bytes.len() {
         let rest = &bytes[start..];
         if bytes[start] == b':' && rest.starts_with(b"://") && url_credentials_at(bytes, start) {
@@ -468,16 +492,18 @@ pub fn find_secret(text: &str) -> Option<SecretRule> {
         }
         let at_boundary = start == 0 || !is_alnum(bytes[start - 1]);
         if at_boundary {
-            for rule in PREFIX_RULES {
-                for prefix in rule.prefixes {
-                    if rest.starts_with(prefix.as_bytes())
-                        && run_len(bytes, start + prefix.len(), rule.class) >= rule.min
-                    {
-                        return Some(rule.rule);
+            if matches!(bytes[start], b'A' | b'g' | b'x' | b'h' | b's' | b'r') {
+                for rule in PREFIX_RULES {
+                    for prefix in rule.prefixes {
+                        if rest.starts_with(prefix.as_bytes())
+                            && has_run_at_least(bytes, start + prefix.len(), rule.min, rule.class)
+                        {
+                            return Some(rule.rule);
+                        }
                     }
                 }
             }
-            if let Some(rule) = structured_at(bytes, start) {
+            if let Some(rule) = structured_at(bytes, start, &mut cache) {
                 return Some(rule);
             }
         }
@@ -520,21 +546,31 @@ fn url_credentials_at(bytes: &[u8], colon_idx: usize) -> bool {
             .is_some_and(|colon| colon > 0 && userinfo_bytes.len() - colon > 3)
 }
 
-fn structured_at(bytes: &[u8], start: usize) -> Option<SecretRule> {
+fn structured_at(bytes: &[u8], start: usize, cache: &mut ScanCache) -> Option<SecretRule> {
     let rest = &bytes[start..];
     // JWT: tres segmentos base64url, los dos primeros empiezan con `eyJ` (`{"`).
+    // Usa `cache.b64_end` para no re-escanear el mismo tramo `is_b64url` en `"-eyJ".repeat(...)`.
     if rest.starts_with(b"eyJ") {
-        let first = run_len(bytes, start, is_b64url);
-        let second_at = start + first + 1;
+        let first_end = if start < cache.b64_end {
+            cache.b64_end
+        } else {
+            let end = start + run_len(bytes, start, is_b64url);
+            cache.b64_end = end;
+            end
+        };
+        let first = first_end - start;
+        let second_at = first_end + 1;
         if first >= 10
-            && bytes.get(start + first) == Some(&b'.')
-            && bytes[second_at..].starts_with(b"eyJ")
+            && bytes.get(first_end) == Some(&b'.')
+            && bytes
+                .get(second_at..)
+                .is_some_and(|s| s.starts_with(b"eyJ"))
         {
             let second = run_len(bytes, second_at, is_b64url);
             let third_at = second_at + second + 1;
             if second >= 10
                 && bytes.get(second_at + second) == Some(&b'.')
-                && run_len(bytes, third_at.min(bytes.len()), is_b64url) >= 10
+                && has_run_at_least(bytes, third_at, 10, is_b64url)
             {
                 return Some(SecretRule::Jwt);
             }
@@ -546,17 +582,30 @@ fn structured_at(bytes: &[u8], start: usize) -> Option<SecretRule> {
         let secret_at = start + 3 + prefix + 1;
         if prefix >= 8
             && bytes.get(start + 3 + prefix) == Some(&b'_')
-            && run_len(bytes, secret_at.min(bytes.len()), is_hex) >= 32
+            && has_run_at_least(bytes, secret_at, 32, is_hex)
         {
             return Some(SecretRule::AgentKernelKey);
         }
     }
     // `password = <valor>`: el valor tiene 12+ caracteres sin espacios, con letras y dígitos.
-    let lower: Vec<u8> = rest
-        .iter()
-        .take(16)
-        .map(|b| b.to_ascii_lowercase())
-        .collect();
+    // Usa `cache.val_end`, filtro rápido por los 2 primeros bytes y buffer en stack `[u8; 16]`
+    // (cero alocaciones) para O(N) en pocos milisegundos sobre 2 MiB.
+    if rest.len() < 6 {
+        return None;
+    }
+    match (
+        bytes[start].to_ascii_lowercase(),
+        bytes[start + 1].to_ascii_lowercase(),
+    ) {
+        (b'p', b'a') | (b's', b'e') | (b'a', b'p' | b'c' | b'u') | (b'c', b'l') => {}
+        _ => return None,
+    }
+    let n = rest.len().min(16);
+    let mut lower = [0u8; 16];
+    for idx in 0..n {
+        lower[idx] = rest[idx].to_ascii_lowercase();
+    }
+    let lower = &lower[..n];
     for key in [
         &b"password"[..],
         b"passwd",
@@ -577,14 +626,29 @@ fn structured_at(bytes: &[u8], start: usize) -> Option<SecretRule> {
                 while i < bytes.len() && matches!(bytes[i], b' ' | b'"' | b'\'') {
                     i += 1;
                 }
-                let value_len = run_len(bytes, i, |b| {
-                    !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b';')
-                });
-                let value = &bytes[i..i + value_len];
-                if value_len >= 12
-                    && value.iter().any(u8::is_ascii_digit)
-                    && value.iter().any(u8::is_ascii_alphabetic)
-                {
+                let (val_end, has_digit, has_alpha) = if i < cache.val_end {
+                    if !cache.val_has_digit || !cache.val_has_alpha {
+                        // Ningún sufijo de un tramo sin dígitos/letras puede tenerlos.
+                        return None;
+                    }
+                    let slice = &bytes[i..cache.val_end];
+                    (
+                        cache.val_end,
+                        slice.iter().any(u8::is_ascii_digit),
+                        slice.iter().any(u8::is_ascii_alphabetic),
+                    )
+                } else {
+                    let len = run_len(bytes, i, is_val_char);
+                    let end = i + len;
+                    let slice = &bytes[i..end];
+                    let d = slice.iter().any(u8::is_ascii_digit);
+                    let a = slice.iter().any(u8::is_ascii_alphabetic);
+                    cache.val_end = end;
+                    cache.val_has_digit = d;
+                    cache.val_has_alpha = a;
+                    (end, d, a)
+                };
+                if val_end - i >= 12 && has_digit && has_alpha {
                     return Some(SecretRule::GenericAssignment);
                 }
             }
@@ -768,14 +832,28 @@ mod tests {
     }
 
     #[test]
-    fn find_secret_is_linear_on_two_megabyte_plus_repeated_line() {
-        let big = "a+".repeat(1_000_000);
-        let start = std::time::Instant::now();
-        assert_eq!(find_secret(&big), None);
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(2),
-            "find_secret tardó {:?} en 2 MiB (posible regresión O(N^2))",
-            start.elapsed()
-        );
+    fn find_secret_is_linear_on_two_megabyte_adversarial_lines() {
+        let cases: &[(&str, String)] = &[
+            ("a+_2m", "a+".repeat(1_000_000)),
+            ("-eyJ_2m", "-eyJ".repeat(500_000)),
+            ("&secret=abc_2m", "&secret=abc".repeat(180_000)),
+            ("://_2m", "://".repeat(500_000)),
+            ("a_2m", "a".repeat(2_000_000)),
+        ];
+        for (name, input) in cases {
+            let start = std::time::Instant::now();
+            assert_eq!(find_secret(input), None, "{name}");
+            let elapsed = start.elapsed();
+            #[cfg(not(debug_assertions))]
+            assert!(
+                elapsed < std::time::Duration::from_millis(50),
+                "{name}: find_secret tardó {elapsed:?} en 2 MiB (--release exige < 50 ms)"
+            );
+            #[cfg(debug_assertions)]
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "{name}: find_secret tardó {elapsed:?} en 2 MiB (posible regresión O(N^2))"
+            );
+        }
     }
 }
