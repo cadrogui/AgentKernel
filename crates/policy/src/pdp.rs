@@ -217,6 +217,16 @@ impl PolicyEngine {
         &self.classifier
     }
 
+    /// Clasifica el riesgo R3 a partir del contenido real del PR (archivos y diff de la forja;
+    /// RH-17). Falla cerrado a R3 si no se pudo leer el diff completo o los archivos se truncaron.
+    pub fn classify_pr_content(
+        &self,
+        files: Option<&[String]>,
+        diff: Option<&str>,
+    ) -> crate::PrContentRisk {
+        self.classifier.classify_pr_content(files, diff)
+    }
+
     /// Ids de las políticas cargadas, ordenados.
     pub fn policy_ids(&self) -> Vec<String> {
         let ids: BTreeSet<String> = self.set.policies().map(|p| p.id().to_string()).collect();

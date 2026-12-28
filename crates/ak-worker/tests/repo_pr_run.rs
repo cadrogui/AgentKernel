@@ -1382,7 +1382,7 @@ async fn akctl_issue_links_pr_routes_pr_review_to_same_issue_and_second_wake_reu
     let repos_dir = tmp.path().join("repos");
     let policies = temp_policies_granting("gh-publish");
     register_publish_catalog(&pool, "gh-publish", "acme/api").await;
-    register_publish_catalog(&pool, "github-dev", "acme/api").await;
+    register_publish_catalog(&pool, "github-merge", "acme/api").await;
 
     // Rol con `[merge]` (como `merge.rs`) para que el issue siga activo (`merging`) tras abrir
     // el PR y reciba eventos del PR.
@@ -1398,7 +1398,7 @@ async fn akctl_issue_links_pr_routes_pr_review_to_same_issue_and_second_wake_reu
              timeout_secs = 5\n\
              required_checks = [{{ name = \"build\", app_id = {CI_APP} }}]\n\
              [merge]\n\
-             credential = \"github-dev\"\n\
+             credential = \"github-merge\"\n\
              method = \"squash\"\n\
              [[profiles]]\n\
              name = \"dev-subscription\"\n\
@@ -1427,7 +1427,7 @@ async fn akctl_issue_links_pr_routes_pr_review_to_same_issue_and_second_wake_reu
         .set("AK_CRED_GH_PUBLISH", "ghs_E2ePlanToken0123456789abcdef");
     s.config
         .static_credentials
-        .set("AK_CRED_GITHUB_DEV", "ghs_MergeToken0123456789abcdef");
+        .set("AK_CRED_GITHUB_MERGE", "ghs_MergeToken0123456789abcdef");
 
     // Emitimos webhooks de push propio mientras corre el verificador `github_checks` (E8-S7).
     let push_pool = app.clone();

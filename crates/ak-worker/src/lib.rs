@@ -746,6 +746,13 @@ impl Worker {
             &merge_specs,
             &config.repos,
         )?;
+        check_merge_credentials(
+            &config.roles_dir,
+            &roles,
+            &variants,
+            &merge_specs,
+            &config.repos,
+        )?;
         check_verifier_repo_casing(&config.roles_dir, &verifier_specs, &config.repos)?;
         check_publish_forge_hosts(&config.github_api_url, &config.repos)?;
         if let Some(spec) = config
@@ -827,6 +834,11 @@ impl Worker {
                         path: config.policies_dir.display().to_string(),
                         message: format!("rutas de revisión humana del merge: {message}"),
                     })?;
+                let publish_credentials = config
+                    .repos
+                    .iter()
+                    .filter_map(|r| r.publish_credential.clone())
+                    .collect();
                 tracing::info!(roles = ?merge_specs.keys().collect::<Vec<_>>(), "merge autónomo habilitado");
                 Some(merge::Merger {
                     specs: merge_specs,
@@ -836,9 +848,11 @@ impl Worker {
                     broker: Arc::clone(broker),
                     read_token: config.github_token.clone(),
                     self_logins: config.github_self_logins.clone(),
+                    publish_credentials,
                     timing: ak_scheduler::merges::MergeTiming {
                         poll: config.merge_poll_interval,
                         confirm_timeout: config.merge_confirm_timeout,
+                        review_timeout: config.merge_review_timeout,
                     },
                 })
             }
@@ -7375,6 +7389,66 @@ fn check_publish_credentials(
                     ),
                 });
             }
+        }
+    }
+    Ok(())
+}
+
+/// RH-17 (criterio 5): la operación de merge exige la credencial dedicada `github-merge`,
+/// distinta de `publish_credential` y nunca declarada en los roles/sandbox del agente.
+fn check_merge_credentials(
+    roles_dir: &Path,
+    roles: &BTreeMap<String, Arc<Role>>,
+    variants: &BTreeMap<(String, String), Variant>,
+    merge_specs: &BTreeMap<String, ak_verifiers::merge::MergeSpec>,
+    repos: &ak_policy::repos::RepoRegistry,
+) -> Result<(), WorkerError> {
+    let merge_cred = ak_verifiers::merge::MERGE_CREDENTIAL_NAME;
+    for (role_name, spec) in merge_specs {
+        if spec.credential != merge_cred {
+            return Err(WorkerError::Roles {
+                path: roles_dir.display().to_string(),
+                message: format!(
+                    "el rol {role_name:?} declara [merge] credential = {:?}, pero el merge exige \
+                     la credencial dedicada {merge_cred:?} (RH-17)",
+                    spec.credential
+                ),
+            });
+        }
+    }
+    for repo in repos.iter() {
+        if repo.publish_credential.as_deref() == Some(merge_cred) {
+            return Err(WorkerError::Roles {
+                path: roles_dir.display().to_string(),
+                message: format!(
+                    "el repo {:?} declara publish_credential = {merge_cred:?}, pero {merge_cred:?} \
+                     está reservada exclusivamente para [merge] (RH-17)",
+                    repo.name
+                ),
+            });
+        }
+    }
+    for role in roles.values() {
+        if role_credentials(role).contains(merge_cred) {
+            return Err(WorkerError::Roles {
+                path: roles_dir.display().to_string(),
+                message: format!(
+                    "el rol {:?} declara la credencial {merge_cred:?}, reservada exclusivamente \
+                     para [merge] (RH-17)",
+                    role.name
+                ),
+            });
+        }
+    }
+    for ((role_name, arm), variant) in variants {
+        if role_credentials(&variant.role).contains(merge_cred) {
+            return Err(WorkerError::Roles {
+                path: roles_dir.display().to_string(),
+                message: format!(
+                    "el rol {role_name:?} (brazo {arm:?}) declara la credencial {merge_cred:?}, \
+                     reservada exclusivamente para [merge] (RH-17)",
+                ),
+            });
         }
     }
     Ok(())

@@ -15,6 +15,7 @@ pub mod host_guard;
 pub mod long_tools;
 mod pdp;
 pub mod pep;
+mod pr_risk;
 pub mod repos;
 mod rules;
 mod shell;
@@ -28,6 +29,7 @@ pub use pdp::{
     MergeRequest, PolicyDecision, PolicyEngine, PolicyFiles, PolicyRequest, RISK_FILE, SCHEMA_FILE,
     ToolCaller, Verdict,
 };
+pub use pr_risk::PrContentRisk;
 pub use shell::simple_commands;
 pub use tools::{canonical_env, canonical_tool};
 
@@ -318,6 +320,16 @@ impl Classifier {
     /// Un `terraform plan` en JSON (`terraform show -json plan`).
     pub fn classify_terraform_plan(&self, plan: &serde_json::Value) -> Classification {
         terraform::classify_plan(&self.config.terraform, plan)
+    }
+
+    /// Clasifica el riesgo R3 del contenido real de un PR (archivos y diff unificado de la
+    /// forja; RH-17). Falla cerrado a R3 si faltan archivos o diff completo.
+    pub fn classify_pr_content(
+        &self,
+        files: Option<&[String]>,
+        diff: Option<&str>,
+    ) -> PrContentRisk {
+        pr_risk::classify_pr_content(&self.config.terraform, files, diff)
     }
 }
 

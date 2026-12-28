@@ -5,13 +5,14 @@
 //! no participa: ni elige el PR ni el commit ni ve la credencial.
 
 use ak_broker::{Broker, BrokerError};
+use ak_domain::RiskClass;
 use ak_policy::{MergeRequest as PdpMerge, Verdict as PdpVerdict};
 use ak_scheduler::merges::{MergeResolution, MergeTiming};
 use ak_store::merges::{self, MergeRequest};
 use ak_store::{PgPool, issues, policies};
 use ak_verifiers::forge::{GithubForge, MergeOutcome};
-use ak_verifiers::merge::{MergeRules, MergeSpec};
-use std::collections::BTreeMap;
+use ak_verifiers::merge::{MERGE_CREDENTIAL_NAME, MergeRules, MergeSpec};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub(crate) struct Merger {
@@ -22,7 +23,32 @@ pub(crate) struct Merger {
     /// Token de lectura de la forja (`AK_GITHUB_TOKEN`), el mismo de `github_checks`.
     pub(crate) read_token: Option<String>,
     pub(crate) self_logins: Vec<String>,
+    /// Credenciales `publish_credential` registradas en `repos.toml`: nunca pueden usarse para
+    /// merge (RH-17).
+    pub(crate) publish_credentials: BTreeSet<String>,
     pub(crate) timing: MergeTiming,
+}
+
+fn risk_rank(r: RiskClass) -> u8 {
+    match r {
+        RiskClass::R0 => 0,
+        RiskClass::R1 => 1,
+        RiskClass::R2 => 2,
+        RiskClass::R3 => 3,
+    }
+}
+
+fn risk_str(r: RiskClass) -> &'static str {
+    match r {
+        RiskClass::R0 => "R0",
+        RiskClass::R1 => "R1",
+        RiskClass::R2 => "R2",
+        RiskClass::R3 => "R3",
+    }
+}
+
+fn max_risk(a: RiskClass, b: RiskClass) -> RiskClass {
+    if risk_rank(a) >= risk_rank(b) { a } else { b }
 }
 
 fn block(pr: Option<i64>, reason: &str, decision: serde_json::Value) -> MergeResolution {
@@ -106,8 +132,24 @@ impl Merger {
             ));
         }
 
-        // Revisión humana: archivos y aprobaciones según la forja, nunca el workspace.
+        // RH-17 (criterio 1): ramas base permitidas por repo (falla cerrado si no está listada).
+        if !self
+            .rules
+            .base_branch_allowed(&mr.repo, &current.base.git_ref)
+        {
+            return Ok(block(
+                Some(pr),
+                "disallowed_base_branch",
+                serde_json::json!({
+                    "base_branch": current.base.git_ref.chars().take(128).collect::<String>(),
+                    "merge_rules_digest": self.rules.digest(),
+                }),
+            ));
+        }
+
+        // Revisión humana y riesgo R3: archivos, diff y aprobaciones según la forja, nunca el workspace.
         let files = self.forge.files(&mr.repo, number, token).await?;
+        let pr_diff = self.forge.pr_diff(&mr.repo, number, token).await?;
         let (human_review, marked, files_listed, patterns) = match &files {
             Some(files) => {
                 let marked = self.rules.review_count(&mr.repo, files);
@@ -116,22 +158,39 @@ impl Merger {
             }
             None => (true, 0, None, Vec::new()),
         };
-        let human_approved = if human_review {
+
+        // RH-17 (criterio 2): aprobador humano por identidad explícita en `merge.toml`
+        // (falla cerrado si la lista está vacía o el aprobador no está listado).
+        let allowed_approvers = self.rules.approvers(&mr.repo);
+        let approved_by = if human_review {
             self.forge
-                .human_approved(&mr.repo, number, &mr.head_sha, &self.self_logins, token)
+                .human_approved(
+                    &mr.repo,
+                    number,
+                    &mr.head_sha,
+                    &self.self_logins,
+                    &allowed_approvers,
+                    token,
+                )
                 .await?
         } else {
-            false
+            None
         };
+        let human_approved = approved_by.is_some();
 
+        // RH-17 (criterio 4): R3 se decide también con el contenido real del PR (archivos y diff),
+        // fallando cerrado si los archivos o el diff completo no se pudieron leer.
         let engine = self.broker.engine();
+        let pr_content_risk = engine.classify_pr_content(files.as_deref(), pr_diff.as_deref());
+        let effective_risk = max_risk(issue.risk_class, pr_content_risk.class);
+
         let tenant = mr.tenant_id.as_uuid().to_string();
         let decision = engine.decide_merge(&PdpMerge {
             role: &issue.role,
             env: self.broker.env(),
             tenant: &tenant,
             repo: &mr.repo,
-            risk: issue.risk_class,
+            risk: effective_risk,
             human_review,
             human_approved,
         });
@@ -141,14 +200,21 @@ impl Merger {
             "env": self.broker.env(),
             "repo": mr.repo,
             "pr": pr,
+            "base_branch": current.base.git_ref.chars().take(128).collect::<String>(),
             "head_sha": mr.head_sha,
             "merge_request_id": mr.id,
             "decision": decision.decision.as_str(),
             "reason": decision.reason,
             "policies": decision.policies,
             "policy_digest": engine.digest(),
+            "issue_risk": risk_str(issue.risk_class),
+            "pr_content_risk": risk_str(pr_content_risk.class),
+            "pr_content_reason": pr_content_risk.reason.as_str(),
+            "pr_content_detail": pr_content_risk.detail,
+            "effective_risk": risk_str(effective_risk),
             "human_review": human_review,
             "human_approved": human_approved,
+            "approved_by": approved_by,
             "review_patterns": patterns,
             "review_files": marked,
             "files_listed": files_listed,
@@ -190,6 +256,18 @@ impl Merger {
             PdpVerdict::Deny => {
                 return Ok(block(Some(pr), "policy_denied", payload));
             }
+        }
+
+        // RH-17 (criterio 5): credencial dedicada `github-merge`, nunca `publish_credential`.
+        if spec.credential != MERGE_CREDENTIAL_NAME {
+            let mut decision = payload;
+            decision["credential_denied"] = serde_json::Value::from("invalid_merge_credential");
+            return Ok(block(Some(pr), "invalid_merge_credential", decision));
+        }
+        if self.publish_credentials.contains(&spec.credential) {
+            let mut decision = payload;
+            decision["credential_denied"] = serde_json::Value::from("merge_credential_is_publish");
+            return Ok(block(Some(pr), "merge_credential_is_publish", decision));
         }
 
         let credential = match self

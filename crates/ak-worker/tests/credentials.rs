@@ -562,7 +562,7 @@ async fn worker_starts_when_credential_ttl_matches_or_exceeds_run_timeout(pool: 
     // credencial tenga ttl_secs menor que `run_timeout_secs` del rol.
     set_catalog_entry(
         &pool,
-        "github-merge-short",
+        "github-merge",
         "github_installation_token",
         "GH_MERGE_TOKEN",
         300,
@@ -585,7 +585,7 @@ async fn worker_starts_when_credential_ttl_matches_or_exceeds_run_timeout(pool: 
              kind = \"github_checks\"\n\
              repo = \"acme/api\"\n\
              [merge]\n\
-             credential = \"github-merge-short\"\n\
+             credential = \"github-merge\"\n\
              method = \"squash\"\n",
             common::ROLE
         ),

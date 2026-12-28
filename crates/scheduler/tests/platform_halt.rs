@@ -775,6 +775,7 @@ async fn merge_step_holds_pending_and_awaiting_review_but_confirms_requested_dur
     let timing = MergeTiming {
         poll: Duration::from_secs(15),
         confirm_timeout: Duration::from_secs(600),
+        review_timeout: ak_scheduler::merges::DEFAULT_MERGE_REVIEW_TIMEOUT,
     };
 
     let make_merging = |sha: &str| {

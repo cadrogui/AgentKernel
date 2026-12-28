@@ -161,6 +161,7 @@ fn title(event: &Event) -> (Tone, &'static str) {
         "issue.blocked" => (Tone::Blocked, "Issue bloqueado"),
         "cache.degraded" => (Tone::Alarm, "Cache del rol degradado"),
         "pr_watch.stale" => (Tone::Waiting, "PR esperando revisión"),
+        "merge.review_timeout" => (Tone::Blocked, "Revisión de merge vencida"),
         _ if kind.starts_with("breaker.") => (Tone::Breaker, "Breaker"),
         _ if kind.starts_with("incident.") => (Tone::Incident, "Incidente"),
         _ if kind.starts_with("approval.") => (Tone::Approval, "Aprobación"),

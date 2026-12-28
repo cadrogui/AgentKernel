@@ -65,6 +65,11 @@ const MAX_REPO_GIT_TIMEOUT_SECS: u64 = 3600;
 /// ADR-0077 §4.5).
 pub const DEFAULT_PR_REVIEW_MIN_INTERVAL_SECS: u64 = 300;
 pub const MAX_PR_REVIEW_MIN_INTERVAL_SECS: u64 = 3600;
+/// Plazo por defecto para esperar revisión humana en `awaiting_review`
+/// (`AK_MERGE_REVIEW_TIMEOUT_SECS`, 24 horas; RH-17, ADR-0052).
+pub const DEFAULT_MERGE_REVIEW_TIMEOUT_SECS: u64 = 24 * 3600;
+/// Techo de `AK_MERGE_REVIEW_TIMEOUT_SECS` (90 días).
+pub const MAX_MERGE_REVIEW_TIMEOUT_SECS: u64 = 90 * 24 * 3600;
 /// Plazo por defecto para emitir el aviso único `pr_watch.stale` (`AK_PR_STALE_NOTIFY_SECS`,
 /// 3 días; `0` apaga el aviso; ADR-0077 §4.6).
 pub const DEFAULT_PR_STALE_NOTIFY_SECS: u64 = 259_200;
@@ -203,6 +208,10 @@ pub struct WorkerConfig {
     /// Tope para que llegue el webhook del merge una vez que la forja lo aceptó
     /// (`AK_MERGE_CONFIRM_TIMEOUT_SECS`, 1800); vencido, el issue queda bloqueado.
     pub merge_confirm_timeout: Duration,
+    /// Tope para esperar revisión humana en `awaiting_review` (`AK_MERGE_REVIEW_TIMEOUT_SECS`,
+    /// 86400 = 24 h, techo 90 días; RH-17). Al vencer emite `merge.review_timeout` y bloquea el
+    /// issue con motivo `review_timeout` sin mergear.
+    pub merge_review_timeout: Duration,
     /// Cada cuánto se revisa un merge en espera (`AK_MERGE_POLL_SECS`, 15; solo base).
     pub merge_poll_interval: Duration,
     /// Intervalo mínimo entre wakes de revisión y ventana de agrupación para PRs en espera
@@ -811,6 +820,19 @@ impl WorkerConfig {
                 "AK_MERGE_CONFIRM_TIMEOUT_SECS",
                 1800,
             )?),
+            merge_review_timeout: {
+                let secs = positive(
+                    "AK_MERGE_REVIEW_TIMEOUT_SECS",
+                    DEFAULT_MERGE_REVIEW_TIMEOUT_SECS,
+                )?;
+                if secs > MAX_MERGE_REVIEW_TIMEOUT_SECS {
+                    return Err(ConfigError::Invalid {
+                        name: "AK_MERGE_REVIEW_TIMEOUT_SECS",
+                        value: secs.to_string(),
+                    });
+                }
+                Duration::from_secs(secs)
+            },
             merge_poll_interval: Duration::from_secs(positive("AK_MERGE_POLL_SECS", 15)?),
             pr_review_min_interval,
             pr_stale_notify,

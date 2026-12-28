@@ -156,13 +156,27 @@ pub fn merge_target(spec: &MergeSpec, verdict: &Verdict) -> Option<(String, Stri
     (repo == spec.repo && sha_ok).then(|| (repo.to_owned(), sha.to_owned()))
 }
 
-/// Archivo de rutas `human_review` (`policies/merge.toml`).
+/// Archivo de rutas `human_review`, ramas base permitidas y aprobadores (`policies/merge.toml`).
 pub const MERGE_RULES_FILE: &str = "merge.toml";
+
+/// Nombre reservado en el catálogo para la credencial dedicada de merge (RH-17, D14).
+/// Nunca puede coincidir con la `publish_credential` de un repo ni entregarse al agente.
+pub const MERGE_CREDENTIAL_NAME: &str = "github-merge";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RepoMergeRules {
+    human_review: Vec<String>,
+    allowed_base_branches: Vec<String>,
+    /// Logins de GitHub normalizados en minúsculas.
+    approvers: Vec<String>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MergeRules {
-    default: Vec<String>,
-    repos: BTreeMap<String, Vec<String>>,
+    default_human_review: Vec<String>,
+    /// Logins de GitHub normalizados en minúsculas que aplican a todos los repos.
+    default_approvers: Vec<String>,
+    repos: BTreeMap<String, RepoMergeRules>,
     /// sha256 del archivo: va en cada decisión de merge (el digest del PDP no lo incluye).
     digest: String,
 }
@@ -171,48 +185,112 @@ pub struct MergeRules {
 #[serde(deny_unknown_fields)]
 struct RawRules {
     #[serde(default)]
-    default: Option<RawPaths>,
+    default: Option<RawDefault>,
     #[serde(default)]
     repo: Vec<RawRepo>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawPaths {
+struct RawDefault {
+    #[serde(default)]
     human_review: Vec<String>,
+    #[serde(default)]
+    approvers: Vec<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRepo {
     name: String,
+    #[serde(default)]
     human_review: Vec<String>,
+    #[serde(default)]
+    allowed_base_branches: Vec<String>,
+    #[serde(default)]
+    approvers: Vec<String>,
+}
+
+fn check_branch_name(branch: &str) -> Result<(), String> {
+    if branch.is_empty()
+        || branch.len() > 200
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.starts_with("refs/")
+        || branch.contains("..")
+        || branch.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '*' | '?' | '[' | '\\' | '~' | '^' | ':')
+        })
+    {
+        return Err(format!("rama base inválida {branch:?}"));
+    }
+    Ok(())
+}
+
+fn normalize_approver(login: &str) -> Result<String, String> {
+    let trimmed = login.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 100
+        || trimmed.to_ascii_lowercase().ends_with("[bot]")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!("aprobador inválido {login:?}"));
+    }
+    Ok(trimmed.to_ascii_lowercase())
 }
 
 impl MergeRules {
     pub fn parse(text: &str) -> Result<Self, String> {
         let raw: RawRules = toml::from_str(text).map_err(|e| e.to_string())?;
-        let check = |p: &String| -> Result<(), String> {
+        let check_pattern = |p: &String| -> Result<(), String> {
             if p.is_empty() || p.len() > 300 || p.starts_with('/') || p.contains("..") {
                 return Err(format!("patrón inválido {p:?}"));
             }
             Ok(())
         };
-        let default = raw.default.map(|d| d.human_review).unwrap_or_default();
-        default.iter().try_for_each(check)?;
+        let (default_human_review, default_approvers) = match raw.default {
+            Some(d) => {
+                d.human_review.iter().try_for_each(check_pattern)?;
+                let approvers = d
+                    .approvers
+                    .iter()
+                    .map(|a| normalize_approver(a))
+                    .collect::<Result<Vec<_>, _>>()?;
+                (d.human_review, approvers)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
         let mut repos = BTreeMap::new();
         for r in raw.repo {
             if !is_repo(&r.name) {
                 return Err(format!("repo inválido {:?}", r.name));
             }
-            r.human_review.iter().try_for_each(check)?;
-            if repos.insert(r.name.clone(), r.human_review).is_some() {
+            r.human_review.iter().try_for_each(check_pattern)?;
+            r.allowed_base_branches
+                .iter()
+                .try_for_each(|b| check_branch_name(b))?;
+            let approvers = r
+                .approvers
+                .iter()
+                .map(|a| normalize_approver(a))
+                .collect::<Result<Vec<_>, _>>()?;
+            let entry = RepoMergeRules {
+                human_review: r.human_review,
+                allowed_base_branches: r.allowed_base_branches,
+                approvers,
+            };
+            if repos.insert(r.name.clone(), entry).is_some() {
                 return Err(format!("repo repetido {:?}", r.name));
             }
         }
         use sha2::Digest as _;
         Ok(Self {
-            default,
+            default_human_review,
+            default_approvers,
             repos,
             digest: hex::encode(sha2::Sha256::digest(text.as_bytes())),
         })
@@ -231,13 +309,43 @@ impl MergeRules {
         Self::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// ¿Está permitida la rama base `base_branch` para `repo`? (RH-17).
+    /// Falla cerrado: si el repo no figura en `merge.toml` o su lista `allowed_base_branches`
+    /// está vacía, devuelve `false`.
+    pub fn base_branch_allowed(&self, repo: &str, base_branch: &str) -> bool {
+        self.repos
+            .get(repo)
+            .is_some_and(|r| r.allowed_base_branches.iter().any(|b| b == base_branch))
+    }
+
+    /// Identidades humanas (logins de GitHub en minúsculas) habilitadas para aprobar PRs de
+    /// `repo` (RH-17). Suma `[default].approvers` y `[[repo]].approvers`. Vacío = nadie puede
+    /// aprobar (falla cerrado).
+    pub fn approvers(&self, repo: &str) -> Vec<&str> {
+        self.default_approvers
+            .iter()
+            .chain(
+                self.repos
+                    .get(repo)
+                    .into_iter()
+                    .flat_map(|r| r.approvers.iter()),
+            )
+            .map(String::as_str)
+            .collect()
+    }
+
     /// Patrones de `merge.toml` que tocan los archivos del PR (vacío: nada exige revisión).
     /// Se devuelven los patrones (texto revisado por humanos) y no las rutas: los nombres de
     /// archivo los elige el agente y no deben llegar a la base ni a los eventos (L-364, L-471).
     pub fn review_patterns(&self, repo: &str, files: &[String]) -> Vec<&str> {
-        self.default
+        self.default_human_review
             .iter()
-            .chain(self.repos.get(repo).into_iter().flatten())
+            .chain(
+                self.repos
+                    .get(repo)
+                    .into_iter()
+                    .flat_map(|r| r.human_review.iter()),
+            )
             .filter(|p| files.iter().any(|f| glob_match(p, f)))
             .map(String::as_str)
             .collect()
@@ -246,9 +354,14 @@ impl MergeRules {
     /// Cuántos archivos del PR tocan algún patrón.
     pub fn review_count(&self, repo: &str, files: &[String]) -> usize {
         let patterns: Vec<&String> = self
-            .default
+            .default_human_review
             .iter()
-            .chain(self.repos.get(repo).into_iter().flatten())
+            .chain(
+                self.repos
+                    .get(repo)
+                    .into_iter()
+                    .flat_map(|r| r.human_review.iter()),
+            )
             .collect();
         files
             .iter()
@@ -303,5 +416,48 @@ mod tests {
         assert!(!glob_match("CODEOWNERS", "docs/CODEOWNERS"));
         assert!(glob_match(".github/**", ".github/workflows/ci.yml"));
         assert!(!glob_match("src/*.rs", "src/a/b.rs"));
+    }
+
+    #[test]
+    fn allowed_base_branches_and_approvers_fail_closed() {
+        let rules = MergeRules::parse(
+            r#"
+[default]
+human_review = ["policies/**"]
+approvers = ["Mikel"]
+
+[[repo]]
+name = "acme/api"
+allowed_base_branches = ["main", "release/v1"]
+approvers = ["Ana"]
+human_review = ["infra/**"]
+"#,
+        )
+        .unwrap();
+        assert!(rules.base_branch_allowed("acme/api", "main"));
+        assert!(rules.base_branch_allowed("acme/api", "release/v1"));
+        assert!(!rules.base_branch_allowed("acme/api", "develop"));
+        assert!(!rules.base_branch_allowed("other/repo", "main"));
+        assert_eq!(rules.approvers("acme/api"), vec!["mikel", "ana"]);
+        assert_eq!(rules.approvers("other/repo"), vec!["mikel"]);
+
+        let empty = MergeRules::parse("[default]\nhuman_review = []\n").unwrap();
+        assert!(!empty.base_branch_allowed("acme/api", "main"));
+        assert!(empty.approvers("acme/api").is_empty());
+
+        // Ramas y aprobadores inválidos se rechazan al parsear.
+        assert!(
+            MergeRules::parse(
+                "[[repo]]\nname = \"acme/api\"\nallowed_base_branches = [\"release/*\"]\n"
+            )
+            .is_err()
+        );
+        assert!(
+            MergeRules::parse(
+                "[[repo]]\nname = \"acme/api\"\nallowed_base_branches = [\"refs/heads/main\"]\n"
+            )
+            .is_err()
+        );
+        assert!(MergeRules::parse("[default]\napprovers = [\"dependabot[bot]\"]\n").is_err());
     }
 }

@@ -16,6 +16,7 @@ use ak_store::merges::{self, MergeState};
 use ak_store::{PgPool, events, issues};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use common::{ROLE, app_pool, count, issue, load_credential_catalog, setup, worker, write_role};
 use serde_json::{Value, json};
@@ -32,7 +33,13 @@ struct ForgeState {
     state: String,
     merged: bool,
     head: String,
+    /// Rama base del PR (por defecto `"main"`).
+    base_branch: String,
     files: Vec<String>,
+    /// Diff unificado del PR (si es `None`, usa un diff limpio por defecto).
+    diff: Option<String>,
+    /// Status HTTP para `Accept: application/vnd.github.diff` (200 por defecto; 406 = truncado).
+    diff_status: u16,
     /// Renombrados (ruta nueva, ruta anterior).
     renames: Vec<(String, String)>,
     reviews: Vec<Value>,
@@ -47,13 +54,30 @@ struct ForgeState {
 type Forge = Arc<Mutex<ForgeState>>;
 
 fn pr_json(f: &ForgeState) -> Value {
+    let base = if f.base_branch.is_empty() {
+        "main"
+    } else {
+        f.base_branch.as_str()
+    };
     json!({
         "number": PR,
         "state": f.state,
         "merged": f.merged,
         "head": {"ref": "agente/fix", "sha": f.head, "repo": {"full_name": "acme/api"}},
-        "base": {"ref": "main", "sha": OTHER_SHA},
+        "base": {"ref": base, "sha": OTHER_SHA},
     })
+}
+
+fn default_clean_diff(files: &[String]) -> String {
+    let target = files.first().map(String::as_str).unwrap_or("src/lib.rs");
+    format!("--- a/{target}\n+++ b/{target}\n@@ -1 +1 @@\n-old\n+new\n")
+}
+
+fn wants_diff(headers: &HeaderMap) -> bool {
+    headers
+        .get("accept")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("application/vnd.github.diff"))
 }
 
 async fn fake_forge(forge: Forge) -> String {
@@ -78,8 +102,24 @@ async fn fake_forge(forge: Forge) -> String {
         items.extend(f.extra_commit_prs.iter().cloned());
         axum::Json(Value::Array(items))
     }
-    async fn pull(State(f): State<Forge>) -> axum::Json<Value> {
-        axum::Json(pr_json(&f.lock().unwrap()))
+    async fn pull(State(f): State<Forge>, headers: HeaderMap) -> Response {
+        let f = f.lock().unwrap();
+        if wants_diff(&headers) {
+            let status = if f.diff_status == 0 {
+                200
+            } else {
+                f.diff_status
+            };
+            if status != 200 {
+                return (StatusCode::from_u16(status).unwrap(), "diff unavailable").into_response();
+            }
+            let diff = f
+                .diff
+                .clone()
+                .unwrap_or_else(|| default_clean_diff(&f.files));
+            return (StatusCode::OK, diff).into_response();
+        }
+        axum::Json(pr_json(&f)).into_response()
     }
     async fn files(State(f): State<Forge>) -> axum::Json<Value> {
         let f = f.lock().unwrap();
@@ -160,7 +200,129 @@ fn merge_role(merge: &str) -> String {
 /// atados a su app).
 const CI_APP: u64 = 15368;
 
-const MERGE: &str = "[merge]\ncredential = \"github-dev\"\nmethod = \"squash\"\n";
+const MERGE: &str = "[merge]\ncredential = \"github-merge\"\nmethod = \"squash\"\n";
+
+const TEST_MERGE_CEDAR: &str = r#"
+@id("auto-merge")
+permit (
+    principal,
+    action == AgentKernel::Action::"merge",
+    resource
+)
+when {
+    context.risk <= 2 &&
+    [
+        AgentKernel::Role::"dev",
+        AgentKernel::Role::"sre",
+        AgentKernel::Role::"demo"
+    ].contains(principal) &&
+    ["acme/api"].contains(resource.name)
+};
+
+@id("human-review-paths")
+@reason("human_review_required")
+forbid (
+    principal,
+    action == AgentKernel::Action::"merge",
+    resource
+)
+when { context.human_review && !context.human_approved };
+
+@id("merge-r3-requires-approval")
+@reason("approval_required")
+forbid (
+    principal,
+    action == AgentKernel::Action::"merge",
+    resource
+)
+when { context.risk >= 3 };
+"#;
+
+const TEST_MERGE_TOML: &str = r#"
+[default]
+human_review = [
+    ".github/**",
+    "policies/**",
+    "roles/**",
+    "migrations/**",
+    "infra/prod/**",
+    "**/*.pem",
+    "**/.env*",
+    "**/CODEOWNERS",
+]
+
+[[repo]]
+name = "acme/api"
+allowed_base_branches = ["main"]
+approvers = ["ana"]
+human_review = ["infra/**", "deploy/**"]
+"#;
+
+/// Directorio temporal de políticas de prueba: habilita `acme/api` en `merge.cedar`,
+/// configura `allowed_base_branches = ["main"]` y `approvers = ["ana"]` en `merge.toml`,
+/// y otorga `github-merge` (más `extra_creds`) al rol `dev` en `credentials.cedar`.
+fn test_merge_policies(extra_creds: &[&str], merge_toml: Option<&str>) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_policies = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies");
+    for entry in std::fs::read_dir(&repo_policies).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().is_file() {
+            std::fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
+        }
+    }
+    std::fs::write(dir.path().join("merge.cedar"), TEST_MERGE_CEDAR).unwrap();
+    std::fs::write(
+        dir.path().join("merge.toml"),
+        merge_toml.unwrap_or(TEST_MERGE_TOML),
+    )
+    .unwrap();
+    let cedar_path = dir.path().join("credentials.cedar");
+    let cedar = std::fs::read_to_string(&cedar_path).unwrap();
+    let mut granted = vec![
+        "\"credential:github-dev\"".to_owned(),
+        "\"credential:github-merge\"".to_owned(),
+    ];
+    for c in extra_creds {
+        granted.push(format!("\"credential:{c}\""));
+    }
+    let updated = cedar.replace(
+        r#"["credential:github-dev"].contains(resource.tool)"#,
+        &format!("[{}].contains(resource.tool)", granted.join(", ")),
+    );
+    assert_ne!(cedar, updated);
+    std::fs::write(&cedar_path, updated).unwrap();
+    dir
+}
+
+/// Registra la credencial dedicada `github-merge` en el catálogo de pruebas.
+async fn register_merge_credential(pool: &PgPool) {
+    let admin = ak_store::connect_with(
+        ak_store::admin_options_for(&pool.connect_options()).unwrap(),
+        1,
+    )
+    .await
+    .unwrap();
+    let mut conn = admin.acquire().await.unwrap();
+    ak_store::credentials::catalog_set(
+        &mut conn,
+        &ak_store::credentials::CatalogEntry {
+            name: "github-merge".to_owned(),
+            kind: "github_installation_token".to_owned(),
+            provider: "static".to_owned(),
+            risk: 1,
+            reason: "reversible".to_owned(),
+            ttl_secs: 600,
+            env_var: "GH_MERGE_TOKEN".to_owned(),
+            scope: json!({
+                "repositories": ["acme/api"],
+                "permissions": { "contents": "write", "pull_requests": "write" }
+            }),
+        },
+        "ana",
+    )
+    .await
+    .unwrap();
+}
 
 fn github_event(kind: &str, subject: Subject, payload: Value, self_actor: bool) -> CanonicalEvent {
     CanonicalEvent {
@@ -271,26 +433,37 @@ fn agent_pushes(app: PgPool) -> AgentPushes {
 struct Ctx {
     /// Mantiene vivos los directorios temporales.
     _s: common::Setup,
+    _policies: tempfile::TempDir,
     _pushes: AgentPushes,
     forge: Forge,
     config: ak_worker::WorkerConfig,
 }
 
-async fn ctx(pool: &PgPool, files: &[&str]) -> Ctx {
+async fn ctx_with_merge_toml(pool: &PgPool, files: &[&str], merge_toml: Option<&str>) -> Ctx {
     let s = setup("success", None);
+    let policies = test_merge_policies(&[], merge_toml);
     write_role(&s.roles, &merge_role(MERGE));
     load_credential_catalog(pool).await;
+    register_merge_credential(pool).await;
     let forge = open_forge(files);
     let mut config = s.config.clone();
+    config.policies_dir = policies.path().to_path_buf();
     config.github_api_url = fake_forge(Arc::clone(&forge)).await;
-    config.static_credentials.set("AK_CRED_GITHUB_DEV", SECRET);
+    config
+        .static_credentials
+        .set("AK_CRED_GITHUB_MERGE", SECRET);
     config.github_self_logins = vec!["ak-bot".into()];
     Ctx {
         _pushes: agent_pushes(app_pool(pool).await),
+        _policies: policies,
         _s: s,
         forge,
         config,
     }
+}
+
+async fn ctx(pool: &PgPool, files: &[&str]) -> Ctx {
+    ctx_with_merge_toml(pool, files, None).await
 }
 
 async fn merge_request(pool: &PgPool, id: IssueId) -> merges::MergeRequest {
@@ -1132,26 +1305,12 @@ async fn managed_repo_publishes_opens_pr_verifies_ci_merges_and_closes_done_with
     .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Políticas temporales que habilitan `github-publish` junto a `github-dev`.
-    let policies = TempDir::new().unwrap();
-    let repo_policies = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../policies");
-    for entry in std::fs::read_dir(&repo_policies).unwrap() {
-        let entry = entry.unwrap();
-        if entry.path().is_file() {
-            std::fs::copy(entry.path(), policies.path().join(entry.file_name())).unwrap();
-        }
-    }
-    let cedar_path = policies.path().join("credentials.cedar");
-    let cedar = std::fs::read_to_string(&cedar_path).unwrap();
-    let updated = cedar.replace(
-        r#"["credential:github-dev"].contains(resource.tool)"#,
-        r#"["credential:github-dev", "credential:github-publish"].contains(resource.tool)"#,
-    );
-    assert_ne!(cedar, updated);
-    std::fs::write(&cedar_path, updated).unwrap();
+    // Políticas temporales que habilitan `github-publish` junto a `github-merge`.
+    let policies = test_merge_policies(&[PUBLISH_CRED], None);
 
-    // Catálogo de credenciales: `github-dev` (merge) y `github-publish` (publicación).
+    // Catálogo de credenciales: `github-merge` (merge) y `github-publish` (publicación).
     load_credential_catalog(&pool).await;
+    register_merge_credential(&pool).await;
     {
         let admin = ak_store::connect_with(
             ak_store::admin_options_for(&pool.connect_options()).unwrap(),
@@ -1305,7 +1464,14 @@ async fn managed_repo_publishes_opens_pr_verifies_ci_merges_and_closes_done_with
         }
         axum::Json(json!([]))
     }
-    async fn m_pull(State(f): State<ManagedForge>) -> axum::Json<Value> {
+    async fn m_pull(State(f): State<ManagedForge>, headers: HeaderMap) -> Response {
+        if wants_diff(&headers) {
+            return (
+                StatusCode::OK,
+                "--- /dev/null\n+++ b/src/cambio.txt\n@@ -0,0 +1 @@\n+hola\n",
+            )
+                .into_response();
+        }
         let st = f.lock().unwrap();
         axum::Json(json!({
             "number": st.pr_number.unwrap_or(1),
@@ -1318,6 +1484,7 @@ async fn managed_repo_publishes_opens_pr_verifies_ci_merges_and_closes_done_with
             },
             "base": { "ref": "main", "sha": OTHER_SHA },
         }))
+        .into_response()
     }
     async fn m_files() -> axum::Json<Value> {
         axum::Json(json!([{ "filename": "src/cambio.txt", "status": "added" }]))
@@ -1400,7 +1567,7 @@ async fn managed_repo_publishes_opens_pr_verifies_ci_merges_and_closes_done_with
     cfg.repos_dir = Some(repos_dir);
     cfg.github_api_url = forge_url;
     cfg.github_self_logins = vec!["ak-bot".into()];
-    cfg.static_credentials.set("AK_CRED_GITHUB_DEV", SECRET);
+    cfg.static_credentials.set("AK_CRED_GITHUB_MERGE", SECRET);
     cfg.static_credentials
         .set("AK_CRED_GITHUB_PUBLISH", "ghs_publish_merge_t18b_token");
     cfg.allowed_env.push("FAKE_EVAL_PATH".to_owned());
@@ -1688,23 +1855,10 @@ async fn managed_merge_blocks_when_platform_pr_is_closed_even_if_another_pr_has_
     .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let policies = TempDir::new().unwrap();
-    let repo_policies = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../policies");
-    for entry in std::fs::read_dir(&repo_policies).unwrap() {
-        let entry = entry.unwrap();
-        if entry.path().is_file() {
-            std::fs::copy(entry.path(), policies.path().join(entry.file_name())).unwrap();
-        }
-    }
-    let cedar_path = policies.path().join("credentials.cedar");
-    let cedar = std::fs::read_to_string(&cedar_path).unwrap();
-    let updated = cedar.replace(
-        r#"["credential:github-dev"].contains(resource.tool)"#,
-        r#"["credential:github-dev", "credential:github-publish"].contains(resource.tool)"#,
-    );
-    std::fs::write(&cedar_path, updated).unwrap();
+    let policies = test_merge_policies(&[PUBLISH_CRED], None);
 
     load_credential_catalog(&pool).await;
+    register_merge_credential(&pool).await;
     {
         let admin = ak_store::connect_with(
             ak_store::admin_options_for(&pool.connect_options()).unwrap(),
@@ -1850,10 +2004,18 @@ async fn managed_merge_blocks_when_platform_pr_is_closed_even_if_another_pr_has_
     async fn cf_pull(
         State(f): State<ClosedForge>,
         Path((_, _, n)): Path<(String, String, u64)>,
-    ) -> axum::Json<Value> {
+        headers: HeaderMap,
+    ) -> Response {
+        if wants_diff(&headers) {
+            return (
+                StatusCode::OK,
+                "--- /dev/null\n+++ b/src/cambio.txt\n@@ -0,0 +1 @@\n+hola\n",
+            )
+                .into_response();
+        }
         let st = f.lock().unwrap();
         let pr = st.prs.iter().find(|p| p.number == n).expect("PR existente");
-        axum::Json(pr_value(pr))
+        axum::Json(pr_value(pr)).into_response()
     }
     async fn cf_files() -> axum::Json<Value> {
         axum::Json(json!([{ "filename": "src/cambio.txt", "status": "added" }]))
@@ -1929,7 +2091,7 @@ async fn managed_merge_blocks_when_platform_pr_is_closed_even_if_another_pr_has_
     cfg.repos_dir = Some(repos_dir);
     cfg.github_api_url = forge_url;
     cfg.github_self_logins = vec!["ak-bot".into()];
-    cfg.static_credentials.set("AK_CRED_GITHUB_DEV", SECRET);
+    cfg.static_credentials.set("AK_CRED_GITHUB_MERGE", SECRET);
     cfg.static_credentials
         .set("AK_CRED_GITHUB_PUBLISH", "ghs_publish_closed_pr_h3_token");
     cfg.allowed_env.push("FAKE_EVAL_PATH".to_owned());
@@ -2011,4 +2173,307 @@ async fn managed_merge_blocks_when_platform_pr_is_closed_even_if_another_pr_has_
         st.commit_pulls_calls, 0,
         "con pr_number fijado al nacer, el merger no busca PRs por commit"
     );
+}
+
+// ============================================================================
+// RH-17 · Condiciones para encender el merge autónomo (criterios 1..5)
+// ============================================================================
+
+/// RH-17 criterio 1: un PR hacia una rama base no permitida por `merge.toml` falla cerrado
+/// (`disallowed_base_branch`) sin pedir credencial ni mergear.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn rh17_disallowed_base_branch_blocks_the_merge(pool: PgPool) {
+    let c = ctx(&pool, &["src/lib.rs"]).await;
+    c.forge.lock().unwrap().base_branch = "release/prod".into();
+    let id = issue_from_pr(&pool, RiskClass::R1).await;
+    let mut w = worker(&pool, c.config.clone()).await;
+    w.tick().await.unwrap();
+    w.tick().await.unwrap();
+
+    let mr = merge_request(&pool, id).await;
+    assert_eq!(
+        (mr.state, mr.reason.as_deref()),
+        (MergeState::Blocked, Some("disallowed_base_branch"))
+    );
+    assert_eq!(mr.decision.as_ref().unwrap()["base_branch"], "release/prod");
+    assert_eq!(issue(&pool, id).await.state, IssueState::Blocked);
+    assert!(c.forge.lock().unwrap().merges.is_empty());
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM credentials_issued").await,
+        0
+    );
+}
+
+/// RH-17 criterio 2a: con `approvers = []` vacía en `merge.toml`, falla cerrado incluso si
+/// aprueba una persona humana (`ana`).
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn rh17_empty_approvers_list_fails_closed(pool: PgPool) {
+    let empty_approvers = r#"
+[default]
+human_review = ["infra/**"]
+
+[[repo]]
+name = "acme/api"
+allowed_base_branches = ["main"]
+approvers = []
+human_review = ["infra/**"]
+"#;
+    let c = ctx_with_merge_toml(&pool, &["infra/prod/main.tf"], Some(empty_approvers)).await;
+    c.forge.lock().unwrap().reviews.push(json!({
+        "user": {"login": "ana"},
+        "state": "APPROVED",
+        "commit_id": SHA,
+    }));
+    let id = issue_from_pr(&pool, RiskClass::R1).await;
+    let mut w = worker(&pool, c.config.clone()).await;
+    w.tick().await.unwrap();
+    w.tick().await.unwrap();
+
+    assert_eq!(
+        merge_request(&pool, id).await.state,
+        MergeState::AwaitingReview
+    );
+    assert!(c.forge.lock().unwrap().merges.is_empty());
+}
+
+/// RH-17 criterio 2b: `human_approved` exige una identidad explícitamente listada en `approvers`
+/// de `merge.toml`. Una cuenta humana no listada (`stranger`) no aprueba; solo una identidad
+/// listada (`ana`, sin distinguir mayúsculas) destraba el merge.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn rh17_human_approver_must_be_in_explicit_allowlist(pool: PgPool) {
+    let c = ctx(&pool, &["infra/prod/main.tf"]).await;
+    let id = issue_from_pr(&pool, RiskClass::R1).await;
+    let mut w = worker(&pool, c.config.clone()).await;
+    w.tick().await.unwrap();
+    w.tick().await.unwrap();
+    assert_eq!(
+        merge_request(&pool, id).await.state,
+        MergeState::AwaitingReview
+    );
+
+    // Un humano que no es el agente pero no está en `approvers`: rechazado.
+    c.forge.lock().unwrap().reviews.push(json!({
+        "user": {"login": "stranger"},
+        "state": "APPROVED",
+        "commit_id": SHA,
+    }));
+    webhook(
+        &pool,
+        github_event(
+            "pr_review.submitted",
+            pr_subject(),
+            json!({"state": "approved", "author": "stranger"}),
+            false,
+        ),
+    )
+    .await;
+    w.tick().await.unwrap();
+    assert_eq!(
+        merge_request(&pool, id).await.state,
+        MergeState::AwaitingReview
+    );
+    assert!(c.forge.lock().unwrap().merges.is_empty());
+
+    // Aprobador explícitamente listado (`ana`): ahora sí mergea.
+    c.forge.lock().unwrap().reviews.push(json!({
+        "user": {"login": "Ana"},
+        "state": "APPROVED",
+        "commit_id": SHA,
+    }));
+    webhook(
+        &pool,
+        github_event(
+            "pr_review.submitted",
+            pr_subject(),
+            json!({"state": "approved", "author": "Ana"}),
+            false,
+        ),
+    )
+    .await;
+    w.tick().await.unwrap();
+    assert_eq!(merge_request(&pool, id).await.state, MergeState::Requested);
+    assert_eq!(c.forge.lock().unwrap().merges.len(), 1);
+}
+
+/// RH-17 criterio 3: `awaiting_review` vence al superar `merge_review_timeout`, emite el evento
+/// explícito `merge.review_timeout` y bloquea el issue (`review_timeout`) sin mergear.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn rh17_awaiting_review_expires_and_emits_review_timeout_event(pool: PgPool) {
+    let mut c = ctx(&pool, &["infra/prod/main.tf"]).await;
+    c.config.merge_review_timeout = std::time::Duration::from_millis(300);
+    let id = issue_from_pr(&pool, RiskClass::R1).await;
+    let mut w = worker(&pool, c.config.clone()).await;
+    w.tick().await.unwrap();
+    w.tick().await.unwrap();
+    assert_eq!(
+        merge_request(&pool, id).await.state,
+        MergeState::AwaitingReview
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let report = w.tick().await.unwrap();
+    assert_eq!(report.merges_settled, 1);
+
+    let mr = merge_request(&pool, id).await;
+    assert_eq!(
+        (mr.state, mr.reason.as_deref()),
+        (MergeState::Blocked, Some("review_timeout"))
+    );
+    assert_eq!(issue(&pool, id).await.state, IssueState::Blocked);
+    assert_eq!(
+        issue(&pool, id).await.block_reason,
+        Some(BlockReason::MergeBlocked)
+    );
+    assert!(c.forge.lock().unwrap().merges.is_empty());
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM events WHERE source = 'internal' AND kind = 'merge.review_timeout'"
+        )
+        .await,
+        1
+    );
+}
+
+/// RH-17 criterio 4a: R3 se decide con el contenido real del PR (archivos y diff), elevando un
+/// issue R1 a R3 cuando el diff agrega un recurso IAM de Terraform.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn rh17_r3_is_decided_from_pr_diff_content(pool: PgPool) {
+    let c = ctx(&pool, &["src/main.tf"]).await;
+    c.forge.lock().unwrap().diff = Some(
+        "--- a/src/main.tf\n+++ b/src/main.tf\n@@ -1 +1,3 @@\n+resource \"aws_iam_role\" \"admin\" {\n+  name = \"admin\"\n+}\n"
+            .into(),
+    );
+    let id = issue_from_pr(&pool, RiskClass::R1).await;
+    let mut w = worker(&pool, c.config.clone()).await;
+    w.tick().await.unwrap();
+    w.tick().await.unwrap();
+
+    let mr = merge_request(&pool, id).await;
+    assert_eq!(
+        (mr.state, mr.reason.as_deref()),
+        (MergeState::Blocked, Some("approval_required"))
+    );
+    let d = mr.decision.as_ref().unwrap();
+    assert_eq!(d["issue_risk"], "R1");
+    assert_eq!(d["pr_content_risk"], "R3");
+    assert_eq!(d["effective_risk"], "R3");
+    assert_eq!(d["pr_content_detail"], "pr_diff_terraform_iam");
+    assert!(c.forge.lock().unwrap().merges.is_empty());
+}
+
+/// RH-17 criterio 4b: si la forja responde 406 (diff demasiado grande / no disponible), la
+/// evaluación falla cerrado a R3 (`approval_required`) sin mergear.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn rh17_r3_fails_closed_when_pr_diff_is_unavailable(pool: PgPool) {
+    let c = ctx(&pool, &["src/lib.rs"]).await;
+    c.forge.lock().unwrap().diff_status = 406;
+    let id = issue_from_pr(&pool, RiskClass::R1).await;
+    let mut w = worker(&pool, c.config.clone()).await;
+    w.tick().await.unwrap();
+    w.tick().await.unwrap();
+
+    let mr = merge_request(&pool, id).await;
+    assert_eq!(
+        (mr.state, mr.reason.as_deref()),
+        (MergeState::Blocked, Some("approval_required"))
+    );
+    let d = mr.decision.as_ref().unwrap();
+    assert_eq!(d["effective_risk"], "R3");
+    assert_eq!(d["pr_content_detail"], "pr_diff_unavailable");
+    assert!(c.forge.lock().unwrap().merges.is_empty());
+}
+
+/// RH-17 criterio 5: el merge exige la credencial dedicada `github-merge`, distinta de
+/// `publish_credential` y nunca entregada al agente; si no está en el catálogo, falla cerrado.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn rh17_merge_requires_dedicated_github_merge_credential(pool: PgPool) {
+    // 1. El worker rechaza arrancar si `[merge]` intenta usar `github-dev` en lugar de `github-merge`.
+    {
+        let s = setup("success", None);
+        let policies = test_merge_policies(&[], None);
+        write_role(
+            &s.roles,
+            &merge_role("[merge]\ncredential = \"github-dev\"\nmethod = \"squash\"\n"),
+        );
+        let mut cfg = s.config.clone();
+        cfg.policies_dir = policies.path().to_path_buf();
+        cfg.github_self_logins = vec!["ak-bot".into()];
+        let err = match ak_worker::Worker::new(
+            cfg,
+            app_pool(&pool).await,
+            ak_scheduler::Metrics::new().unwrap(),
+        )
+        .await
+        {
+            Ok(_) => panic!("el worker no debe arrancar con [merge] credential != github-merge"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("github-merge"),
+            "error inesperado: {err}"
+        );
+    }
+
+    // 2. El worker rechaza arrancar si un rol intenta pedir `github-merge` como credencial del agente.
+    {
+        let s = setup("success", None);
+        let policies = test_merge_policies(&[], None);
+        write_role(
+            &s.roles,
+            &format!(
+                "name = \"{ROLE}\"\n\
+                 tools = [\"Bash\", \"Read\"]\n\
+                 credentials = [\"github-merge\"]\n\
+                 [[profiles]]\n\
+                 name = \"dev-subscription\"\n\
+                 harness = \"claude_code_cli\"\n\
+                 provider = \"subscription\"\n\
+                 model = \"claude-sonnet-5-5\"\n\
+                 max_turns = 30\n"
+            ),
+        );
+        let mut cfg = s.config.clone();
+        cfg.policies_dir = policies.path().to_path_buf();
+        let err = match ak_worker::Worker::new(
+            cfg,
+            app_pool(&pool).await,
+            ak_scheduler::Metrics::new().unwrap(),
+        )
+        .await
+        {
+            Ok(_) => panic!("ningún rol puede declarar github-merge en credentials del agente"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("github-merge"),
+            "error inesperado: {err}"
+        );
+    }
+
+    // 3. Si `github-merge` no está en el catálogo de la base, el merge falla cerrado (`credential_denied`).
+    {
+        let s = setup("success", None);
+        let policies = test_merge_policies(&[], None);
+        write_role(&s.roles, &merge_role(MERGE));
+        load_credential_catalog(&pool).await; // Sin `github-merge`.
+        let forge = open_forge(&["src/lib.rs"]);
+        let mut cfg = s.config.clone();
+        cfg.policies_dir = policies.path().to_path_buf();
+        cfg.github_api_url = fake_forge(Arc::clone(&forge)).await;
+        cfg.github_self_logins = vec!["ak-bot".into()];
+        let _pushes = agent_pushes(app_pool(&pool).await);
+
+        let id = issue_from_pr(&pool, RiskClass::R1).await;
+        let mut w = worker(&pool, cfg).await;
+        w.tick().await.unwrap();
+        w.tick().await.unwrap();
+
+        let mr = merge_request(&pool, id).await;
+        assert_eq!(
+            (mr.state, mr.reason.as_deref()),
+            (MergeState::Blocked, Some("credential_denied"))
+        );
+        assert!(forge.lock().unwrap().merges.is_empty());
+    }
 }

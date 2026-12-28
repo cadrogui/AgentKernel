@@ -358,3 +358,99 @@ fn deferred_and_mcp_tools_still_go_through_the_pdp() {
         }
     }
 }
+
+/// RH-17 (criterio 4): clasificación R3 por contenido real del PR (archivos y diff).
+#[test]
+fn pr_content_classifier_elevates_r3_and_fails_closed() {
+    let engine = engine();
+    let files = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let clean_diff = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
+
+    // Limpio -> R1.
+    let c = engine.classify_pr_content(Some(&files(&["src/lib.rs"])), Some(clean_diff));
+    assert_eq!(c.class, RiskClass::R1);
+    assert_eq!(c.detail, "pr_content_clean");
+
+    // Falla cerrado si faltan archivos o diff o el diff viene vacío con archivos tocados.
+    let c = engine.classify_pr_content(None, Some(clean_diff));
+    assert_eq!((c.class, c.detail), (RiskClass::R3, "pr_files_truncated"));
+    let c = engine.classify_pr_content(Some(&files(&["src/lib.rs"])), None);
+    assert_eq!((c.class, c.detail), (RiskClass::R3, "pr_diff_unavailable"));
+    let c = engine.classify_pr_content(Some(&files(&["src/lib.rs"])), Some("   \n"));
+    assert_eq!((c.class, c.detail), (RiskClass::R3, "pr_diff_empty"));
+
+    // Rutas sensibles -> R3 aunque el diff parezca inocente.
+    for path in [
+        ".env.production",
+        "certs/server.pem",
+        ".github/workflows/ci.yml",
+    ] {
+        let c = engine.classify_pr_content(Some(&files(&[path])), Some(clean_diff));
+        assert_eq!(c.class, RiskClass::R3, "{path}");
+        assert_eq!(c.detail, "pr_sensitive_path", "{path}");
+    }
+
+    // Diff con llave privada -> R3 Secrets.
+    let pem_diff = "+++ b/src/key.txt\n+-----BEGIN RSA PRIVATE KEY-----\n";
+    let c = engine.classify_pr_content(Some(&files(&["src/key.txt"])), Some(pem_diff));
+    assert_eq!(
+        (c.class, c.reason, c.detail),
+        (RiskClass::R3, RiskReason::Secrets, "pr_diff_private_key")
+    );
+
+    // Diff con token secreto -> R3 Secrets.
+    let tok_diff = "+++ b/src/cfg.rs\n+const T: &str = \"ghp_0123456789abcdef0123\";\n";
+    let c = engine.classify_pr_content(Some(&files(&["src/cfg.rs"])), Some(tok_diff));
+    assert_eq!(
+        (c.class, c.reason, c.detail),
+        (RiskClass::R3, RiskReason::Secrets, "pr_diff_secret_token")
+    );
+
+    // Diff Terraform IAM / Secrets / borrado stateful -> R3.
+    let tf_iam = "+++ b/infra/main.tf\n+resource \"aws_iam_policy\" \"p\" {}\n";
+    let c = engine.classify_pr_content(Some(&files(&["infra/main.tf"])), Some(tf_iam));
+    assert_eq!(
+        (c.class, c.reason, c.detail),
+        (RiskClass::R3, RiskReason::Iam, "pr_diff_terraform_iam")
+    );
+    let tf_sec = "+++ b/infra/main.tf\n+resource \"aws_secretsmanager_secret\" \"s\" {}\n";
+    let c = engine.classify_pr_content(Some(&files(&["infra/main.tf"])), Some(tf_sec));
+    assert_eq!(
+        (c.class, c.reason, c.detail),
+        (
+            RiskClass::R3,
+            RiskReason::Secrets,
+            "pr_diff_terraform_secret"
+        )
+    );
+    let tf_del = "--- a/infra/main.tf\n-resource \"aws_db_instance\" \"prod\" {\n";
+    let c = engine.classify_pr_content(Some(&files(&["infra/main.tf"])), Some(tf_del));
+    assert_eq!(
+        (c.class, c.reason, c.detail),
+        (
+            RiskClass::R3,
+            RiskReason::DataDestruction,
+            "pr_diff_terraform_stateful_delete"
+        )
+    );
+
+    // Diff Kubernetes RBAC / Secret -> R3.
+    let k8s_rbac = "+++ b/k8s/rbac.yaml\n+kind: ClusterRoleBinding\n";
+    let c = engine.classify_pr_content(Some(&files(&["k8s/rbac.yaml"])), Some(k8s_rbac));
+    assert_eq!(
+        (c.class, c.reason, c.detail),
+        (RiskClass::R3, RiskReason::Iam, "pr_diff_k8s_rbac")
+    );
+
+    // Diff SQL destructivo -> R3 DataDestruction.
+    let sql_drop = "+++ b/migrations/01.sql\n+DROP TABLE users;\n";
+    let c = engine.classify_pr_content(Some(&files(&["migrations/01.sql"])), Some(sql_drop));
+    assert_eq!(
+        (c.class, c.reason, c.detail),
+        (
+            RiskClass::R3,
+            RiskReason::DataDestruction,
+            "pr_diff_destructive_sql"
+        )
+    );
+}

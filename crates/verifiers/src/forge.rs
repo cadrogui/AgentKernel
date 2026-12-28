@@ -470,16 +470,76 @@ impl GithubForge {
         Ok(None)
     }
 
-    /// ¿Aprobó el PR en `head_sha` una persona que no es la identidad del agente? Vale la
-    /// última revisión de cada autor (una `changes_requested` posterior anula su aprobación).
+    /// Diff unificado del PR (`GET /repos/{repo}/pulls/{number}` con `Accept: application/vnd.github.diff`).
+    /// Devuelve `Ok(None)` si la forja indica que el diff supera el tope (406) o excede
+    /// `MAX_BODY_BYTES`, o si no es UTF-8 válido: quien llama debe fallar cerrado a R3 (RH-17).
+    /// Errores transitorios (red, 429, 5xx) devuelven `Err` para reintento con backoff.
+    pub async fn pr_diff(
+        &self,
+        repo: &str,
+        number: u64,
+        token: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let url = format!("{}/repos/{repo}/pulls/{number}", self.base_url);
+        let mut request = self
+            .client
+            .get(url)
+            .header("accept", "application/vnd.github.diff")
+            .header("x-github-api-version", "2022-11-28");
+        if let Some(value) = auth(token)? {
+            request = request.header(AUTHORIZATION, value);
+        }
+        let mut response = request
+            .send()
+            .await
+            .map_err(|e| e.without_url().to_string())?;
+        let status = response.status().as_u16();
+        if status == 406 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "la forja respondió {status} al pedir el diff del PR"
+            ));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| e.without_url().to_string())?
+        {
+            if body.len() + chunk.len() > MAX_BODY_BYTES {
+                return Ok(None);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        match String::from_utf8(body) {
+            Ok(text) => Ok(Some(text)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// ¿Aprobó el PR en `head_sha` una identidad humana explícitamente permitida en
+    /// `allowed_approvers` (RH-17)? Falla cerrado:
+    /// - si `allowed_approvers` está vacía, devuelve `Ok(None)` sin aceptar ninguna revisión;
+    /// - descarta siempre a `self_logins` y cuentas `[bot]` aunque aparezcan por error;
+    /// - vale la última revisión de cada autor (una `CHANGES_REQUESTED` posterior anula su
+    ///   aprobación);
+    /// - si las revisiones superan `MAX_REVIEW_PAGES`, falla cerrado (`Ok(None)`).
+    ///
+    /// Devuelve `Ok(Some(login))` con el login normalizado del aprobador autorizado.
     pub async fn human_approved(
         &self,
         repo: &str,
         number: u64,
         head_sha: &str,
         self_logins: &[String],
+        allowed_approvers: &[&str],
         token: Option<&str>,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<String>, String> {
+        if allowed_approvers.is_empty() {
+            return Ok(None);
+        }
         let mut last: std::collections::BTreeMap<String, (String, Option<String>)> =
             std::collections::BTreeMap::new();
         for page in 1..=MAX_REVIEW_PAGES {
@@ -498,16 +558,24 @@ impl GithubForge {
                 last.insert(user.login.to_ascii_lowercase(), (r.state, r.commit_id));
             }
             if n < 100 {
-                break;
+                let own: Vec<String> = self_logins.iter().map(|l| l.to_ascii_lowercase()).collect();
+                let allowed: Vec<String> = allowed_approvers
+                    .iter()
+                    .map(|l| l.to_ascii_lowercase())
+                    .collect();
+                return Ok(last.into_iter().find_map(|(login, (state, commit))| {
+                    (!own.contains(&login)
+                        && !login.ends_with("[bot]")
+                        && allowed.contains(&login)
+                        && state == "APPROVED"
+                        && commit.as_deref() == Some(head_sha))
+                    .then_some(login)
+                }));
             }
         }
-        let own: Vec<String> = self_logins.iter().map(|l| l.to_ascii_lowercase()).collect();
-        Ok(last.iter().any(|(login, (state, commit))| {
-            !own.contains(login)
-                && !login.ends_with("[bot]")
-                && state == "APPROVED"
-                && commit.as_deref() == Some(head_sha)
-        }))
+        // Más de MAX_REVIEW_PAGES * 100 revisiones: no vimos el final (una anulación podría
+        // quedar fuera de ventana) → falla cerrado.
+        Ok(None)
     }
 
     /// `PUT /repos/{repo}/pulls/{n}/merge` fijando `sha`: si la cabeza se movió, la forja

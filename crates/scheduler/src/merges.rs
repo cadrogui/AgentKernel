@@ -27,6 +27,9 @@ pub const DEFAULT_MERGE_POLL: Duration = Duration::from_secs(15);
 pub struct MergeTiming {
     pub poll: Duration,
     pub confirm_timeout: Duration,
+    /// Tope de espera en `awaiting_review` antes de vencer, emitir `merge.review_timeout` y
+    /// bloquear el issue sin mergear (RH-17, ADR-0052).
+    pub review_timeout: Duration,
 }
 
 impl Default for MergeTiming {
@@ -34,6 +37,7 @@ impl Default for MergeTiming {
         Self {
             poll: DEFAULT_MERGE_POLL,
             confirm_timeout: DEFAULT_MERGE_CONFIRM_TIMEOUT,
+            review_timeout: DEFAULT_MERGE_REVIEW_TIMEOUT,
         }
     }
 }
@@ -41,6 +45,8 @@ const MERGE_BACKOFF_BASE: Duration = Duration::from_secs(30);
 const MERGE_BACKOFF_MAX: Duration = Duration::from_secs(15 * 60);
 /// Tope por defecto para que llegue el webhook después de que la forja aceptó el merge.
 pub const DEFAULT_MERGE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Tope por defecto para esperar revisión humana en `awaiting_review` (24 horas; RH-17).
+pub const DEFAULT_MERGE_REVIEW_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 
 /// Qué hacer con un pedido vencido.
 #[derive(Debug, Clone, PartialEq)]
@@ -287,6 +293,24 @@ impl Scheduler {
         if mr.state == MergeState::AwaitingReview {
             let last = merges::last_pr_event_seq(&mut tx, &mr).await?;
             if last <= mr.event_cursor {
+                let deadline = mr.created_at + self.delta(timing.review_timeout)?;
+                if now >= deadline {
+                    merges::emit(
+                        &mut tx,
+                        &mr,
+                        "review_timeout",
+                        serde_json::json!({
+                            "reason": "review_timeout",
+                            "timeout_secs": timing.review_timeout.as_secs(),
+                        }),
+                    )
+                    .await?;
+                    let state = self
+                        .block_in(&mut tx, &mr, "review_timeout", None, None)
+                        .await?;
+                    tx.commit().await?;
+                    return Ok(MergeStep::Settled(mr.issue_id, state));
+                }
                 self.wait_in(&mut tx, id, poll, None).await?;
                 tx.commit().await?;
                 return Ok(MergeStep::Idle);

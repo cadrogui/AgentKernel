@@ -1309,9 +1309,9 @@ async fn untrusted_author_bot_and_approval_only_annotate_with_zero_extra_wakes(p
 #[sqlx::test(migrator = "ak_store::MIGRATOR")]
 async fn regression_local_origin_no_publish_cred_and_merge_role_preserve_behavior(pool: PgPool) {
     let app = app_pool(&pool).await;
-    let policies = temp_policies_granting(&[PUBLISH_CRED, "gh-merge"]);
+    let policies = temp_policies_granting(&[PUBLISH_CRED, "github-merge"]);
     register_catalog(&pool, PUBLISH_CRED, "acme/api").await;
-    register_catalog(&pool, "gh-merge", "acme/api").await;
+    register_catalog(&pool, "github-merge", "acme/api").await;
 
     // A. Origen local con `publish_credential` → `done`, `SkippedLocalOrigin`, 0 `pr_watches`.
     {
@@ -1400,7 +1400,7 @@ async fn regression_local_origin_no_publish_cred_and_merge_role_preserve_behavio
                  name = \"build\"\n\
                  app_id = {CI_APP}\n\
                  [merge]\n\
-                 credential = \"gh-merge\"\n\
+                 credential = \"github-merge\"\n\
                  method = \"squash\"\n"
             ),
         );
@@ -1412,9 +1412,10 @@ async fn regression_local_origin_no_publish_cred_and_merge_role_preserve_behavio
         s.config
             .static_credentials
             .set("AK_CRED_GH_PUBLISH", PUBLISH_TOKEN);
-        s.config
-            .static_credentials
-            .set("AK_CRED_GH_MERGE", "ghs_MergeTokenFalso0123456789abcdef");
+        s.config.static_credentials.set(
+            "AK_CRED_GITHUB_MERGE",
+            "ghs_MergeTokenFalso0123456789abcdef",
+        );
         s.config.agent_env.set("FAKE_EVAL_PATH", "merge.txt");
         s.config.agent_env.set("FAKE_EVAL_TEXT", "ok\n");
 
