@@ -146,18 +146,15 @@ docker run --rm --network none -v "$hook:/tmp/ak-rtk-hook.sh:ro" "$tag_a" bash -
       | /bin/bash /tmp/ak-rtk-hook.sh
   }
   for tf_cmd in "terraform plan" "terraform show -json plan.out" "/usr/local/bin/terraform plan" "TF_LOG=DEBUG terraform plan"; do
-    out="$(run_hook "$tf_cmd")"
-    if [ -n "$out" ]; then
+    if ! out="$(run_hook "$tf_cmd")" || [ -n "$out" ]; then
       echo "FAIL terraform reescrito o denegado ($tf_cmd): $out"
     fi
   done
-  git_out="$(run_hook "git status")"
-  if ! printf "%s" "$git_out" | grep -q "\"command\":\"rtk git status\""; then
+  if ! git_out="$(run_hook "git status")" || ! printf "%s" "$git_out" | grep -q "\"command\":\"rtk git status\""; then
     echo "FAIL git status no fue reescrito por RTK: $git_out"
   fi
   for bad_cmd in "HOME=/tmp terraform plan" "RTK_NO_TOML=1 terraform plan"; do
-    bad_out="$(run_hook "$bad_cmd")"
-    if ! printf "%s" "$bad_out" | grep -q "\"permissionDecision\":\"deny\""; then
+    if ! bad_out="$(run_hook "$bad_cmd")" || ! printf "%s" "$bad_out" | grep -q "\"permissionDecision\":\"deny\""; then
       echo "FAIL override no denegado ($bad_cmd): $bad_out"
     fi
   done
