@@ -2751,6 +2751,9 @@ impl ScopeCmdMeta {
         isolated_cwd: bool,
         arena: &mut PipeArena,
     ) {
+        if kind != RedirFrameKind::ArrayLit {
+            self.clear_compound_redir();
+        }
         let parent_cwd = self.current_cwd_group();
         let in_enclosing_pipe_rhs = self.is_in_pipe_rhs();
         let cwd_group = if kind == RedirFrameKind::ArrayLit {
@@ -2785,6 +2788,7 @@ impl ScopeCmdMeta {
         isolated_cwd: bool,
         arena: &mut PipeArena,
     ) {
+        self.clear_compound_redir();
         let Some(slot) = redir_weak_slot(kind) else {
             return;
         };
@@ -3691,7 +3695,9 @@ impl<'a> Lexer<'a> {
                                     words_quoted,
                                     redirects,
                                     true,
-                                ) {
+                                ) && !group_cmd_pos.after_func_header
+                                {
+                                    compound_redir_start.clear_compound_redir();
                                     compound_redir_start.double_bracket_start =
                                         Some(scope_cmds_len);
                                 }
@@ -3703,9 +3709,9 @@ impl<'a> Lexer<'a> {
                                     words_quoted,
                                     redirects,
                                     true,
-                                ) {
-                                    let is_func_body = compound_redir_start.redir_pending_func_def
-                                        || group_cmd_pos.after_func_header;
+                                ) && !group_cmd_pos.after_func_header
+                                {
+                                    let is_func_body = compound_redir_start.redir_pending_func_def;
                                     let isolated_cwd =
                                         is_func_body || has_coproc_header_tail(words, words_quoted);
                                     compound_redir_start.open_redir_flow(
@@ -3723,8 +3729,9 @@ impl<'a> Lexer<'a> {
                                     words_quoted,
                                     redirects,
                                     false,
-                                ) && let Some(&ridx) =
-                                    compound_redir_start.redir_flow_stack.last()
+                                ) && !group_cmd_pos.after_func_header
+                                    && let Some(&ridx) =
+                                        compound_redir_start.redir_flow_stack.last()
                                     && matches!(
                                         compound_redir_start.redir_frames[ridx].kind,
                                         RedirFrameKind::Case(_)
@@ -3775,8 +3782,9 @@ impl<'a> Lexer<'a> {
                                     words_quoted,
                                     redirects,
                                     false,
-                                ) && let Some((start, gid)) = compound_redir_start
-                                    .close_redir_weak(RedirFrameKind::Brace, arena)
+                                ) && !group_cmd_pos.after_func_header
+                                    && let Some((start, gid)) = compound_redir_start
+                                        .close_redir_weak(RedirFrameKind::Brace, arena)
                                 {
                                     compound_redir_start.set_compound_redir(start);
                                     compound_redir_start.last_closed_redir_gid = gid;
@@ -3790,9 +3798,9 @@ impl<'a> Lexer<'a> {
                                     words_quoted,
                                     redirects,
                                     true,
-                                ) {
-                                    let is_func_body = compound_redir_start.redir_pending_func_def
-                                        || group_cmd_pos.after_func_header;
+                                ) && !group_cmd_pos.after_func_header
+                                {
+                                    let is_func_body = compound_redir_start.redir_pending_func_def;
                                     let isolated_cwd =
                                         is_func_body || has_coproc_header_tail(words, words_quoted);
                                     compound_redir_start.open_redir_weak(
@@ -3810,8 +3818,9 @@ impl<'a> Lexer<'a> {
                                     words_quoted,
                                     redirects,
                                     false,
-                                ) && let Some((start, gid)) =
-                                    compound_redir_start.close_redir_weak(RedirFrameKind::Fi, arena)
+                                ) && !group_cmd_pos.after_func_header
+                                    && let Some((start, gid)) = compound_redir_start
+                                        .close_redir_weak(RedirFrameKind::Fi, arena)
                                 {
                                     compound_redir_start.set_compound_redir(start);
                                     compound_redir_start.last_closed_redir_gid = gid;
@@ -3827,9 +3836,9 @@ impl<'a> Lexer<'a> {
                                     words_quoted,
                                     redirects,
                                     true,
-                                ) {
-                                    let is_func_body = compound_redir_start.redir_pending_func_def
-                                        || group_cmd_pos.after_func_header;
+                                ) && !group_cmd_pos.after_func_header
+                                {
+                                    let is_func_body = compound_redir_start.redir_pending_func_def;
                                     let isolated_cwd =
                                         is_func_body || has_coproc_header_tail(words, words_quoted);
                                     compound_redir_start.open_redir_weak(
@@ -3847,8 +3856,9 @@ impl<'a> Lexer<'a> {
                                     words_quoted,
                                     redirects,
                                     false,
-                                ) && let Some((start, gid)) = compound_redir_start
-                                    .close_redir_weak(RedirFrameKind::Done, arena)
+                                ) && !group_cmd_pos.after_func_header
+                                    && let Some((start, gid)) = compound_redir_start
+                                        .close_redir_weak(RedirFrameKind::Done, arena)
                                 {
                                     compound_redir_start.set_compound_redir(start);
                                     compound_redir_start.last_closed_redir_gid = gid;
@@ -3910,7 +3920,9 @@ impl<'a> Lexer<'a> {
                     // cuando `w` es una palabra clave candidata.
                     match w.as_bytes().first().copied() {
                         Some(b'[') if w == "[[" => {
-                            if flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects) {
+                            if flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects)
+                                && !flow_cmd_pos.after_func_header
+                            {
                                 *in_double_bracket = true;
                             }
                             *pending_func_def = false;
@@ -3923,15 +3935,12 @@ impl<'a> Lexer<'a> {
                         }
                         Some(b'c') if w == "case" => {
                             // Flujo idéntico a T-22c-2b-1 (`is_at_cmd_pos` de partida, incluso
-                            // dentro de `[[ … ]]`).
-                            if flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects) {
-                                let is_func_body = !*in_double_bracket
-                                    && (*pending_func_def
-                                        || group_cmd_pos.is_after_function_header(
-                                            words,
-                                            words_quoted,
-                                            redirects,
-                                        ));
+                            // dentro de `[[ … ]]`), pero en la misma línea tras `function <nombre>`
+                            // sin `()` ni `\n` solo `{` abre cuerpo (RH-16 r17 B4.1a).
+                            if flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects)
+                                && !flow_cmd_pos.after_func_header
+                            {
+                                let is_func_body = !*in_double_bracket && *pending_func_def;
                                 let kind = if is_func_body {
                                     GroupKind::Function
                                 } else {
@@ -3951,6 +3960,7 @@ impl<'a> Lexer<'a> {
                         }
                         Some(b'e') if w == "esac" => {
                             if flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects)
+                                && !flow_cmd_pos.after_func_header
                                 && let Some(flow_idx) = top_flow_idx
                                 && frames[flow_idx].close == CloseKind::Esac
                             {
@@ -4021,6 +4031,7 @@ impl<'a> Lexer<'a> {
                                     redirects,
                                     false,
                                 )
+                                && !group_cmd_pos.after_func_header
                             {
                                 let _ = close_weak_frame(
                                     frames,
@@ -4032,6 +4043,7 @@ impl<'a> Lexer<'a> {
                                 );
                             }
                             if flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects)
+                                && !flow_cmd_pos.after_func_header
                                 && let Some(start_idx) = brace_starts.pop()
                             {
                                 *last_closed_group = Some(start_idx);
@@ -4047,10 +4059,9 @@ impl<'a> Lexer<'a> {
                                     redirects,
                                     true,
                                 )
+                                && !group_cmd_pos.after_func_header
                             {
-                                let is_func_body =
-                                    *pending_func_def || group_cmd_pos.after_func_header;
-                                let kind = if is_func_body {
+                                let kind = if *pending_func_def {
                                     GroupKind::Function
                                 } else {
                                     GroupKind::If
@@ -4074,6 +4085,7 @@ impl<'a> Lexer<'a> {
                                     redirects,
                                     false,
                                 )
+                                && !group_cmd_pos.after_func_header
                             {
                                 let _ = close_weak_frame(
                                     frames,
@@ -4096,10 +4108,9 @@ impl<'a> Lexer<'a> {
                                     redirects,
                                     true,
                                 )
+                                && !group_cmd_pos.after_func_header
                             {
-                                let is_func_body =
-                                    *pending_func_def || group_cmd_pos.after_func_header;
-                                let kind = if is_func_body {
+                                let kind = if *pending_func_def {
                                     GroupKind::Function
                                 } else {
                                     GroupKind::Loop
@@ -4123,6 +4134,7 @@ impl<'a> Lexer<'a> {
                                     redirects,
                                     false,
                                 )
+                                && !group_cmd_pos.after_func_header
                             {
                                 let _ = close_weak_frame(
                                     frames,
@@ -4147,7 +4159,6 @@ impl<'a> Lexer<'a> {
                     *last_closed_group = None;
                 }
                 if !closed_compound {
-                    compound_redir_start.clear_compound_redir();
                     compound_redir_start.last_closed_redir_gid = None;
                 }
                 words.push(w);
@@ -4286,11 +4297,10 @@ impl<'a> Lexer<'a> {
                 });
                 if let Some((start_idx, _)) = compound_redir_start.compound_redir_start
                     && start_idx < idx
-                    && scope_cmds[idx].redirects.iter().any(|r| {
-                        r.op == RedirectOp::HereString
-                            && !r.synthetic
-                            && r.fd.as_deref().is_none_or(|f| f == "0")
-                    })
+                    && scope_cmds[idx]
+                        .redirects
+                        .iter()
+                        .any(|r| r.op == RedirectOp::HereString && !r.synthetic)
                 {
                     compound_redir_start
                         .compound_herestring_spans
@@ -5574,11 +5584,7 @@ impl<'a> Lexer<'a> {
             let here_strings: Vec<String> = scope_cmds[close_idx]
                 .redirects
                 .iter()
-                .filter(|r| {
-                    r.op == RedirectOp::HereString
-                        && !r.synthetic
-                        && r.fd.as_deref().is_none_or(|f| f == "0")
-                })
+                .filter(|r| r.op == RedirectOp::HereString && !r.synthetic)
                 .map(|r| r.target.clone())
                 .collect();
             if here_strings.is_empty() {

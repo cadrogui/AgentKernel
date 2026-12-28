@@ -8744,4 +8744,25 @@ mod tests {
             assert_eq!(c.class, R3, "r16 debe ser R3 en LexMode::New: {cmd}");
         }
     }
+
+    #[test]
+    fn rh16_r17_b4_func_reserved_and_compound_herestring_classification() {
+        for cmd in [
+            r#"function f case { :; }; echo 'kubectl delete ns prod' | { :; sh; }"#,
+            r#"{ :; sh; } 00<<< 'kubectl delete ns prod'"#,
+            r#"() { :; sh; } arg1 <<< 'kubectl delete ns prod'"#,
+        ] {
+            let c = crate::Classifier::classify_text(cmd);
+            assert_eq!(c.class, R3, "r17 debe ser R3 en LexMode::New: {cmd}");
+        }
+        for cmd in [
+            r#"function f case { :; }; echo 'dropdb agentkernel' | { :; sh; }"#,
+            r#"function { :; sh; } 00<<< 'dropdb agentkernel'"#,
+            r#"function { :; sh <&3; } 3<<< 'dropdb agentkernel'"#,
+            r#"function { :; sh; } arg1 <<< 'dropdb agentkernel'"#,
+        ] {
+            let c = crate::Classifier::classify_text(cmd);
+            assert_ne!(c.class, R1, "r17 no debe bajar a R1: {cmd}");
+        }
+    }
 }

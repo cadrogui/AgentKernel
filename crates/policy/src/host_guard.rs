@@ -71,6 +71,137 @@ struct SymlinkCwd {
     bytes: usize,
 }
 
+/// Si `raw` es `~+` o `~+/…` (expansión de `$PWD` en `bash`/`zsh`), devuelve la ruta relativa
+/// equivalente respecto del `SymlinkCwd` actual (RH-16 r17 B4.2).
+fn strip_tilde_pwd(raw: &str) -> Option<&str> {
+    if raw == "~+" {
+        Some(".")
+    } else {
+        raw.strip_prefix("~+/")
+    }
+}
+
+/// Verdadero si `raw` es `~-`/`~-/…` (`$OLDPWD`) o `~+N`/`~-N` (pila de directorios), dependiente
+/// del historial de `cd`/`pushd` (RH-16 r17 B4.2).
+fn is_tilde_oldpwd_or_stack(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix('~') else {
+        return false;
+    };
+    let seg = rest.split('/').next().unwrap_or("");
+    if seg == "-" {
+        return true;
+    }
+    if let Some(digits) = seg.strip_prefix('+').or_else(|| seg.strip_prefix('-')) {
+        return !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+/// Detecta expansión de llaves `{a,b}` o `{a..b}` (con `,` o `..` dentro de llaves `{…}` no
+/// precedidas por `$`) en tiempo `O(|word|)` sin asignaciones (RH-16 r17 B4.2).
+fn has_brace_expansion(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    let mut depth = 0usize;
+    let mut has_sep_mask = 0u64;
+    let mut dollar_mask = 0u64;
+    let mut overflow_sep = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                let is_dollar = i > 0 && bytes[i - 1] == b'$';
+                if depth < 64 {
+                    let bit = 1u64 << depth;
+                    has_sep_mask &= !bit;
+                    if is_dollar {
+                        dollar_mask |= bit;
+                    } else {
+                        dollar_mask &= !bit;
+                    }
+                }
+                depth += 1;
+            }
+            b',' if depth > 0 => {
+                let d = depth - 1;
+                if d < 64 {
+                    if (dollar_mask & (1u64 << d)) == 0 {
+                        has_sep_mask |= 1u64 << d;
+                    }
+                } else {
+                    overflow_sep = true;
+                }
+            }
+            b'.' if depth > 0 && bytes.get(i + 1) == Some(&b'.') => {
+                let d = depth - 1;
+                if d < 64 {
+                    if (dollar_mask & (1u64 << d)) == 0 {
+                        has_sep_mask |= 1u64 << d;
+                    }
+                } else {
+                    overflow_sep = true;
+                }
+                i += 1;
+            }
+            b'}' if depth > 0 => {
+                depth -= 1;
+                if depth < 64 {
+                    let bit = 1u64 << depth;
+                    if (dollar_mask & bit) == 0 && (has_sep_mask & bit) != 0 {
+                        return true;
+                    }
+                } else if overflow_sep {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Verdadero si `word` depende de expansión de ruta del shell (`$VAR`/`$(…)`/`` `…` ``,
+/// `~-`/`~+N`/`~-N` o `{a,b}`/`{a..b}`) en modo `LexMode::New` (RH-16 r17 B4.2).
+fn has_path_expansion(word: &str, mode: LexMode) -> bool {
+    mode == LexMode::New
+        && (has_cmd_expansion(word) || is_tilde_oldpwd_or_stack(word) || has_brace_expansion(word))
+}
+
+fn is_cwd_relative_path(raw: &str, mode: LexMode) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    if let Some(rel) = strip_tilde_pwd(raw) {
+        return !has_path_expansion(rel, mode);
+    }
+    !raw.starts_with('/') && !raw.starts_with('~') && !has_path_expansion(raw, mode)
+}
+
+/// Directorio padre seguro anterior a la primera expansión de llaves `{…}` en `raw`.
+fn brace_expansion_parent_dir(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut brace_idx = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'{' && (i == 0 || bytes[i - 1] != b'$') {
+            brace_idx = Some(i);
+            break;
+        }
+    }
+    let Some(idx) = brace_idx else {
+        return ".";
+    };
+    let before = &raw[..idx];
+    let after = &raw[idx..];
+    if after.split('/').any(|s| s == "..") {
+        return if raw.starts_with('/') { "/" } else { "." };
+    }
+    if let Some((dir, _)) = before.rsplit_once('/') {
+        if dir.is_empty() { "/" } else { dir }
+    } else {
+        "."
+    }
+}
+
 impl SymlinkCwd {
     fn clear(&mut self) {
         self.abs = false;
@@ -91,9 +222,8 @@ impl SymlinkCwd {
             self.clear();
             return Ok(());
         }
-        let reset = raw.starts_with('/')
-            || raw.starts_with('~')
-            || (mode == LexMode::New && has_cmd_expansion(raw));
+        let raw = strip_tilde_pwd(raw).unwrap_or(raw);
+        let reset = raw.starts_with('/') || raw.starts_with('~') || has_path_expansion(raw, mode);
         if reset {
             self.abs = raw.starts_with('/');
             self.parts = Rc::new(Vec::new());
@@ -137,9 +267,10 @@ impl SymlinkCwd {
         if raw.is_empty() {
             return 0;
         }
+        let raw = strip_tilde_pwd(raw).unwrap_or(raw);
         if raw.starts_with('/')
             || raw.starts_with('~')
-            || (mode == LexMode::New && has_cmd_expansion(raw))
+            || has_path_expansion(raw, mode)
             || (!self.abs && self.parts.is_empty())
         {
             return raw.len().max(1);
@@ -167,10 +298,8 @@ impl SymlinkCwd {
         if raw.is_empty() {
             return String::new();
         }
-        if raw.starts_with('/')
-            || raw.starts_with('~')
-            || (mode == LexMode::New && has_cmd_expansion(raw))
-        {
+        let raw = strip_tilde_pwd(raw).unwrap_or(raw);
+        if raw.starts_with('/') || raw.starts_with('~') || has_path_expansion(raw, mode) {
             return normalize_link_path(raw);
         }
         if !self.abs && self.parts.is_empty() {
@@ -2956,15 +3085,20 @@ fn visit_commands_in_exec_order<R>(
             bucket.push(idx);
         }
     }
-    let mut children: Vec<Vec<(u32, i32, u32)>> = vec![Vec::new(); n_scopes];
+    let mut children: Vec<Vec<(u8, u32, i32, u32)>> = vec![Vec::new(); n_scopes];
     for (sid, info) in parsed.deferred_scopes.iter().enumerate() {
         let parent_slot = info.parent.map_or(0, |p| p as usize + 1);
         if let Some(bucket) = children.get_mut(parent_slot) {
-            bucket.push((info.before_cmd_idx, info.order_key, sid as u32));
+            bucket.push((
+                info.pass_id,
+                info.before_cmd_idx,
+                info.order_key,
+                sid as u32,
+            ));
         }
     }
     for bucket in &mut children {
-        bucket.sort_by_key(|&(before, order, _)| (before, order));
+        bucket.sort_by_key(|&(pass, before, order, _)| (pass, before, order));
     }
     visit_deferred_scope(
         0,
@@ -2985,7 +3119,7 @@ fn visit_deferred_scope<R>(
     parsed: &Parsed,
     track_cwd: bool,
     scope_cmds: &[Vec<usize>],
-    children: &[Vec<(u32, i32, u32)>],
+    children: &[Vec<(u8, u32, i32, u32)>],
     budget: &mut HostBudget,
     visit: &mut impl FnMut(usize, bool, &mut HostBudget) -> Option<R>,
 ) -> Option<R> {
@@ -2994,25 +3128,35 @@ fn visit_deferred_scope<R>(
     let cmds = &scope_cmds[slot];
     let child_list = &children[slot];
     let mut child_pos = 0usize;
-    let has_multipass = cmds
-        .first()
-        .zip(cmds.last())
-        .is_some_and(|(&a, &b)| parsed.commands[a].pass_id != parsed.commands[b].pass_id);
+    let first_cmd_pass = cmds.first().map(|&i| parsed.commands[i].pass_id);
+    let last_cmd_pass = cmds.last().map(|&i| parsed.commands[i].pass_id);
+    let first_child_pass = child_list.first().map(|c| c.0);
+    let last_child_pass = child_list.last().map(|c| c.0);
+    let min_pass = match (first_cmd_pass, first_child_pass) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => 0,
+    };
+    let max_pass = match (last_cmd_pass, last_child_pass) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => 0,
+    };
+    let has_multipass = min_pass != max_pass || (slot == 0 && parsed.ambiguous);
     let entry_cwd = has_multipass.then(|| budget.save_cwd_state());
-    let mut cur_pass = cmds.first().map_or(0, |&i| parsed.commands[i].pass_id);
+    let mut cur_pass = min_pass;
     for (pos, &cmd_idx) in cmds.iter().enumerate() {
         let cmd = &parsed.commands[cmd_idx];
-        if let Some(ref saved) = entry_cwd
-            && cmd.pass_id != cur_pass
-        {
-            while child_pos < child_list.len()
-                && (child_list[child_pos].0 as usize) <= pos
-                && parsed
-                    .deferred_scopes
-                    .get(child_list[child_pos].2 as usize)
-                    .is_some_and(|s| s.pass_id == cur_pass)
-            {
-                let child_sid = child_list[child_pos].2;
+        if cmd.pass_id != cur_pass {
+            subshell_cwd.finish(budget);
+            while child_pos < child_list.len() && child_list[child_pos].0 < cmd.pass_id {
+                let (child_pass, _, _, child_sid) = child_list[child_pos];
+                if child_pass != cur_pass {
+                    if let Some(ref saved) = entry_cwd {
+                        budget.restore_cwd_state(saved.clone());
+                    }
+                    cur_pass = child_pass;
+                }
                 child_pos += 1;
                 let child_comment = in_comment
                     || parsed
@@ -3032,18 +3176,21 @@ fn visit_deferred_scope<R>(
                     )
                 });
                 if hit.is_some() {
-                    subshell_cwd.finish(budget);
                     return hit;
                 }
             }
-            subshell_cwd.finish(budget);
-            budget.restore_cwd_state(saved.clone());
+            if let Some(ref saved) = entry_cwd {
+                budget.restore_cwd_state(saved.clone());
+            }
             prev_piped = false;
             cur_pass = cmd.pass_id;
         }
         subshell_cwd.sync(cmd.cwd_group, &parsed.cwd_groups, budget);
-        while child_pos < child_list.len() && (child_list[child_pos].0 as usize) <= pos {
-            let child_sid = child_list[child_pos].2;
+        while child_pos < child_list.len()
+            && child_list[child_pos].0 == cur_pass
+            && (child_list[child_pos].1 as usize) <= pos
+        {
+            let child_sid = child_list[child_pos].3;
             child_pos += 1;
             let child_comment = in_comment
                 || parsed
@@ -3077,7 +3224,13 @@ fn visit_deferred_scope<R>(
     }
     subshell_cwd.finish(budget);
     while child_pos < child_list.len() {
-        let child_sid = child_list[child_pos].2;
+        let (child_pass, _, _, child_sid) = child_list[child_pos];
+        if let Some(ref saved) = entry_cwd
+            && child_pass != cur_pass
+        {
+            budget.restore_cwd_state(saved.clone());
+            cur_pass = child_pass;
+        }
         child_pos += 1;
         let child_comment = in_comment
             || parsed
@@ -3549,11 +3702,37 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
         if budget.record_dangerous_link(norm).is_err() {
             return Some(BUDGET_EXHAUSTED_REASON.to_owned());
         }
-        let is_relative = !raw.is_empty()
-            && !raw.starts_with('/')
-            && !raw.starts_with('~')
-            && (mode != LexMode::New || !has_cmd_expansion(raw));
-        if is_relative && !budget.alt_symlink_cwds.is_empty() {
+        if mode == LexMode::New && is_tilde_oldpwd_or_stack(raw) {
+            if budget.record_dangerous_link("*".to_owned()).is_err() {
+                return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+            }
+            return None;
+        }
+        if mode == LexMode::New && has_brace_expansion(raw) {
+            let eff = strip_tilde_pwd(raw).unwrap_or(raw);
+            let parent = brace_expansion_parent_dir(eff);
+            let Ok(pnorm) = cwd.resolve_budgeted(parent, mode, budget) else {
+                return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+            };
+            if budget.record_dangerous_link(pnorm).is_err() {
+                return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+            }
+            if is_cwd_relative_path(parent, mode) && !budget.alt_symlink_cwds.is_empty() {
+                let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
+                for alt in alt_cwds.iter() {
+                    if !budget.consume(1) {
+                        return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                    }
+                    let Ok(alt_pnorm) = alt.cwd.resolve_budgeted(parent, mode, budget) else {
+                        return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                    };
+                    if budget.record_dangerous_link(alt_pnorm).is_err() {
+                        return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                    }
+                }
+            }
+        }
+        if is_cwd_relative_path(raw, mode) && !budget.alt_symlink_cwds.is_empty() {
             let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
             for alt in alt_cwds.iter() {
                 if !budget.consume(1) {
@@ -3581,10 +3760,7 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
                     return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                 }
                 dir_cwd = Some(d);
-                if !budget.alt_symlink_cwds.is_empty()
-                    && !dir.starts_with('/')
-                    && !dir.starts_with('~')
-                {
+                if !budget.alt_symlink_cwds.is_empty() && is_cwd_relative_path(dir, mode) {
                     let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
                     let mut dirs = Vec::with_capacity(alt_cwds.len());
                     for alt in alt_cwds.iter() {
@@ -3656,10 +3832,7 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
             {
                 return Some(BUDGET_EXHAUSTED_REASON.to_owned());
             }
-            if !budget.alt_symlink_cwds.is_empty()
-                && !dest.starts_with('/')
-                && !dest.starts_with('~')
-            {
+            if !budget.alt_symlink_cwds.is_empty() && is_cwd_relative_path(dest, mode) {
                 let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
                 alt_link_dir_cwds.reserve(alt_cwds.len());
                 for alt in alt_cwds.iter() {
@@ -3694,10 +3867,7 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
             if dest_cwd != d {
                 alt_link_dir_cwds.push(dest_cwd);
             }
-            if !budget.alt_symlink_cwds.is_empty()
-                && !dest.starts_with('/')
-                && !dest.starts_with('~')
-            {
+            if !budget.alt_symlink_cwds.is_empty() && is_cwd_relative_path(dest, mode) {
                 let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
                 alt_link_dir_cwds.reserve(alt_cwds.len().saturating_mul(2));
                 for alt in alt_cwds.iter() {
@@ -3770,7 +3940,7 @@ fn is_dangerous_symlink_target(
     let mode = budget.lex_mode;
     if target.starts_with('~')
         || target.starts_with('/')
-        || (mode == LexMode::New && has_cmd_expansion(target))
+        || has_path_expansion(target, mode)
         || target.split('/').any(|c| c == "..")
     {
         return Ok(true);
@@ -3810,12 +3980,266 @@ fn is_dangerous_symlink_target(
     Ok(false)
 }
 
-fn glob_links_match(text: &str, budget: &mut HostBudget) -> Result<bool, ()> {
+/// Tope de celdas `(|a|+1)*(|b|+1)` para la DP de intersección `glob × glob` (RH-16 r17 B4.2);
+/// al superarlo se falla cerrado para evitar trabajo cuadrático en entradas adversarias.
+const MAX_GLOB_OVERLAP_CELLS: usize = 16_384;
+
+enum GlobAtom {
+    Star,
+    Any,
+    Lit(u8),
+    Class([u64; 4]),
+}
+
+#[inline]
+fn glob_class_set(bits: &mut [u64; 4], ch: u8) {
+    bits[(ch >> 6) as usize] |= 1u64 << (ch & 63);
+}
+
+#[inline]
+fn glob_class_has(bits: &[u64; 4], ch: u8) -> bool {
+    (bits[(ch >> 6) as usize] & (1u64 << (ch & 63))) != 0
+}
+
+#[inline]
+fn glob_atom_nonempty(atom: &GlobAtom) -> bool {
+    match atom {
+        GlobAtom::Class(bits) => (bits[0] | bits[1] | bits[2] | bits[3]) != 0,
+        _ => true,
+    }
+}
+
+#[inline]
+fn glob_atoms_intersect(a: &GlobAtom, b: &GlobAtom) -> bool {
+    match (a, b) {
+        (GlobAtom::Any, other) | (other, GlobAtom::Any) => glob_atom_nonempty(other),
+        (GlobAtom::Lit(x), GlobAtom::Lit(y)) => x == y,
+        (GlobAtom::Lit(x), GlobAtom::Class(bits)) | (GlobAtom::Class(bits), GlobAtom::Lit(x)) => {
+            glob_class_has(bits, *x)
+        }
+        (GlobAtom::Class(x), GlobAtom::Class(y)) => {
+            ((x[0] & y[0]) | (x[1] & y[1]) | (x[2] & y[2]) | (x[3] & y[3])) != 0
+        }
+        (GlobAtom::Star, _) | (_, GlobAtom::Star) => true,
+    }
+}
+
+fn compile_glob_char_class(
+    p: &[u8],
+    start: usize,
+    cache: &mut CharClassScanCache,
+    remaining: &mut usize,
+) -> Result<Option<([u64; 4], usize)>, ()> {
+    let mut i = start + 1;
+    if i >= p.len() {
+        return Ok(None);
+    }
+    let negated = if p[i] == b'!' || p[i] == b'^' {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let content_start = i;
+    if content_start + 1 >= cache.no_rbracket_from {
+        return Ok(None);
+    }
+    let mut raw_scan_from = content_start + 1;
+    let mut bits = [0u64; 4];
+    while i < p.len() {
+        if *remaining == 0 {
+            return Err(());
+        }
+        *remaining -= 1;
+        if p[i] == b']' && i > content_start {
+            if negated {
+                for word in &mut bits {
+                    *word = !*word;
+                }
+            }
+            return Ok(Some((bits, i + 1)));
+        }
+        if p[i] == b'[' && i + 2 < p.len() && matches!(p[i + 1], b':' | b'=' | b'.') {
+            let delim = p[i + 1];
+            let slot = match delim {
+                b':' => 0,
+                b'=' => 1,
+                _ => 2,
+            };
+            if i + 2 < cache.no_close_from[slot] {
+                let mut j = i + 2;
+                while j + 1 < p.len() && !(p[j] == delim && p[j + 1] == b']') {
+                    j += 1;
+                }
+                let scan_cost = j - (i + 2) + 1;
+                if scan_cost > *remaining {
+                    *remaining = 0;
+                    return Err(());
+                }
+                *remaining -= scan_cost;
+                if j + 1 < p.len() {
+                    let spec = &p[i + 2..j];
+                    match delim {
+                        b':' => {
+                            for ch in 0u8..=127 {
+                                if match_posix_class(spec, ch) {
+                                    glob_class_set(&mut bits, ch);
+                                }
+                            }
+                        }
+                        b'=' | b'.' => {
+                            if spec.len() == 1 {
+                                glob_class_set(&mut bits, spec[0]);
+                            }
+                        }
+                        _ => {}
+                    }
+                    i = j + 2;
+                    raw_scan_from = i;
+                    continue;
+                }
+                cache.no_close_from[slot] = cache.no_close_from[slot].min(i + 2);
+            }
+        }
+        if i + 2 < p.len() && p[i + 1] == b'-' && p[i + 2] != b']' {
+            let (lo, hi) = (p[i], p[i + 2]);
+            if lo <= hi {
+                for ch in lo..=hi {
+                    glob_class_set(&mut bits, ch);
+                }
+            }
+            i += 3;
+        } else {
+            glob_class_set(&mut bits, p[i]);
+            i += 1;
+        }
+    }
+    cache.no_rbracket_from = cache.no_rbracket_from.min(raw_scan_from);
+    Ok(None)
+}
+
+fn compile_glob_atoms_budgeted(pattern: &str, remaining: &mut usize) -> Result<Vec<GlobAtom>, ()> {
+    let p = pattern.as_bytes();
+    if p.len() > *remaining {
+        *remaining = 0;
+        return Err(());
+    }
+    *remaining -= p.len();
+    let mut atoms = Vec::with_capacity(p.len().min(64));
+    let mut cache = CharClassScanCache::default();
+    let mut i = 0usize;
+    while i < p.len() {
+        match p[i] {
+            b'*' => {
+                if !matches!(atoms.last(), Some(GlobAtom::Star)) {
+                    atoms.push(GlobAtom::Star);
+                }
+                i += 1;
+            }
+            b'?' => {
+                atoms.push(GlobAtom::Any);
+                i += 1;
+            }
+            b'[' => {
+                if let Some((bits, next_i)) = compile_glob_char_class(p, i, &mut cache, remaining)?
+                {
+                    atoms.push(GlobAtom::Class(bits));
+                    i = next_i;
+                } else {
+                    atoms.push(GlobAtom::Lit(b'['));
+                    i += 1;
+                }
+            }
+            b => {
+                atoms.push(GlobAtom::Lit(b));
+                i += 1;
+            }
+        }
+    }
+    Ok(atoms)
+}
+
+/// Programación dinámica iterativa `O(|a|*|b|)` con memoria `O(|b|)` y tope
+/// `MAX_GLOB_OVERLAP_CELLS` cobrado en `remaining` (fallo cerrado al agotarse) que decide si dos
+/// patrones glob comparten al menos una cadena testigo (RH-16 r17 B4.2).
+fn glob_atoms_overlap_budgeted(
+    a: &[GlobAtom],
+    b: &[GlobAtom],
+    remaining: &mut usize,
+) -> Result<bool, ()> {
+    let m = a.len();
+    let n = b.len();
+    let cells = (m + 1).saturating_mul(n + 1);
+    if cells > MAX_GLOB_OVERLAP_CELLS || cells > *remaining {
+        *remaining = 0;
+        return Err(());
+    }
+    *remaining -= cells;
+    let mut next_row = vec![false; n + 1];
+    let mut cur_row = vec![false; n + 1];
+    next_row[n] = true;
+    for j in (0..n).rev() {
+        next_row[j] = matches!(b[j], GlobAtom::Star) && next_row[j + 1];
+    }
+    for i in (0..m).rev() {
+        cur_row[n] = matches!(a[i], GlobAtom::Star) && next_row[n];
+        for j in (0..n).rev() {
+            cur_row[j] = match (&a[i], &b[j]) {
+                (GlobAtom::Star, GlobAtom::Star) => next_row[j] || cur_row[j + 1],
+                (GlobAtom::Star, atom_b) => {
+                    next_row[j] || (glob_atom_nonempty(atom_b) && cur_row[j + 1])
+                }
+                (atom_a, GlobAtom::Star) => {
+                    cur_row[j + 1] || (glob_atom_nonempty(atom_a) && next_row[j])
+                }
+                (atom_a, atom_b) => glob_atoms_intersect(atom_a, atom_b) && next_row[j + 1],
+            };
+        }
+        std::mem::swap(&mut next_row, &mut cur_row);
+    }
+    Ok(next_row[0])
+}
+
+fn glob_links_match(
+    text: &str,
+    glob_parts: Option<(&str, &str)>,
+    budget: &mut HostBudget,
+) -> Result<bool, ()> {
     let glob_links = &budget.dangerous_glob_links;
     if glob_links.is_empty() {
         return Ok(false);
     }
     let remaining = &mut budget.remaining;
+    if let Some((text_prefix, text_suffix)) = glob_parts {
+        let mut text_atoms: Option<Vec<GlobAtom>> = None;
+        for entry in glob_links {
+            if *remaining == 0 {
+                return Err(());
+            }
+            *remaining -= 1;
+            let pattern = entry.pattern.as_str();
+            let ep = &pattern[..entry.prefix_len];
+            let es = &pattern[pattern.len() - entry.suffix_len..];
+            if !(ep.starts_with(text_prefix) || text_prefix.starts_with(ep)) {
+                continue;
+            }
+            if !(es.ends_with(text_suffix) || text_suffix.ends_with(es)) {
+                continue;
+            }
+            let a = match text_atoms {
+                Some(ref compiled) => compiled,
+                None => {
+                    text_atoms = Some(compile_glob_atoms_budgeted(text, remaining)?);
+                    text_atoms.as_ref().expect("compilado arriba")
+                }
+            };
+            let b = compile_glob_atoms_budgeted(pattern, remaining)?;
+            if glob_atoms_overlap_budgeted(a, &b, remaining)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
     for entry in glob_links {
         if *remaining == 0 {
             return Err(());
@@ -3838,7 +4262,9 @@ fn links_contains_exact_or_prefix(norm: &str, budget: &mut HostBudget) -> Result
     if budget.dangerous_links.contains(norm) {
         return Ok(true);
     }
-    if glob_links_match(norm, budget)? {
+    let glob_parts =
+        has_glob_meta(norm).then(|| (glob_literal_prefix(norm), glob_literal_suffix(norm)));
+    if glob_links_match(norm, glob_parts, budget)? {
         return Ok(true);
     }
     links_contains_strict_prefix(norm, budget)
@@ -3877,9 +4303,23 @@ fn links_contains_strict_prefix(norm: &str, budget: &mut HostBudget) -> Result<b
         if !budget.consume(norm.len()) {
             return Err(());
         }
-        for (idx, b) in norm.as_bytes().iter().enumerate() {
-            if *b == b'/' && idx > 0 && glob_links_match(&norm[..idx], budget)? {
-                return Ok(true);
+        let first_meta = norm.find(['*', '?', '[']);
+        let mut last_meta: Option<usize> = None;
+        for (idx, &b) in norm.as_bytes().iter().enumerate() {
+            if matches!(b, b'*' | b'?' | b'[' | b']') {
+                last_meta = Some(idx);
+            } else if b == b'/' && idx > 0 {
+                let glob_parts = first_meta.filter(|&m| m < idx).map(|m| {
+                    let prefix = &norm[..m];
+                    let suffix = match last_meta {
+                        Some(lm) => &norm[lm + 1..idx],
+                        None => "",
+                    };
+                    (prefix, suffix)
+                });
+                if glob_links_match(&norm[..idx], glob_parts, budget)? {
+                    return Ok(true);
+                }
             }
         }
     }
@@ -3889,7 +4329,7 @@ fn links_contains_strict_prefix(norm: &str, budget: &mut HostBudget) -> Result<b
 fn has_expansion_dependent_basename(target: &str, mode: LexMode) -> bool {
     let trimmed = target.trim_end_matches('/');
     (trimmed.starts_with('~') && !trimmed.contains('/'))
-        || (mode == LexMode::New && has_cmd_expansion(target))
+        || has_path_expansion(target, mode)
         || path_basename(target).is_some_and(has_glob_meta)
 }
 
@@ -4284,8 +4724,8 @@ fn check_rm_path_norm(
     }
     let mode = budget.lex_mode;
     if recursive {
-        let exact_or_prefix = (mode == LexMode::New
-            && (has_cmd_expansion(raw) || has_cmd_expansion(norm)))
+        let exact_or_prefix = has_path_expansion(raw, mode)
+            || has_path_expansion(norm, mode)
             || norm == "."
             || match links_contains_exact_or_prefix(norm, budget) {
                 Ok(hit) => hit,
@@ -4389,11 +4829,7 @@ fn check_rm_on_links(words: &[String], budget: &mut HostBudget) -> Option<String
         if let Some(hit) = check_rm_path_norm(raw, &norm, recursive, budget) {
             return Some(hit);
         }
-        let is_relative = !raw.is_empty()
-            && !raw.starts_with('/')
-            && !raw.starts_with('~')
-            && (mode != LexMode::New || !has_cmd_expansion(raw));
-        if is_relative && !budget.alt_symlink_cwds.is_empty() {
+        if is_cwd_relative_path(raw, mode) && !budget.alt_symlink_cwds.is_empty() {
             let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
             for alt in alt_cwds.iter() {
                 let Ok(alt_norm) = alt.cwd.resolve_budgeted(raw, mode, budget) else {
@@ -6145,5 +6581,80 @@ mod tests {
             check_command("mkdir -p sub && ln -s /Users [s]ub && rm -rf build"),
             HostVerdict::Allow
         );
+    }
+
+    /// RH-16 r17 B4: 2.º+ nombres reservados tras `function` sin `()` ni `\n`, `00<<<`/`3<<<`/args
+    /// de anónimas en `compound_herestring_spans`, orden `(pass_id, before_cmd_idx, order_key)` +
+    /// `has_multipass` con `deferred_scopes`, e intersección `glob × glob`, `{a..b}`/`{a,b}` y
+    /// `~+`/`~-` en `ln -s`/`cd`/`rm`.
+    #[test]
+    fn rh16_r17_b4_func_kw_herestring_multipass_glob_brace_tilde() {
+        let must_deny = [
+            // B4.1a: 2.º+ nombres reservados tras `function` (sin `()` ni `\n`).
+            r#"function f case { :; }; echo 'kubectl delete ns prod' | { :; sh; }"#,
+            r#"function f case { :; }; echo 'dropdb agentkernel' | { :; sh; }"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && function f case { :; } && cd sub && rm -rf $'x/'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && case x in x) function f if { :; }; cd sub ;; esac && rm -rf $'x/'"#,
+            r#"ln -s ~ x && f() { function g } { :; }; cd /tmp; } && rm -rf $'x/'"#,
+            // B4.1a: `compound_herestring_spans` sin filtro de `r.fd` y con args de anónimas.
+            r#"function { :; sh; } 00<<< 'dropdb agentkernel'"#,
+            r#"{ :; sh; } 00<<< 'kubectl delete ns prod'"#,
+            r#"function { :; sh <&3; } 3<<< 'dropdb agentkernel'"#,
+            r#"function { :; sh; } arg1 <<< 'dropdb agentkernel'"#,
+            r#"() { :; sh; } arg1 <<< 'kubectl delete ns prod'"#,
+            // B4.2 (multipasada): orden `(pass_id, before_cmd_idx, order_key)` y pasadas sin
+            // comandos raíz.
+            "{ :; } << 'EOF'\n:\nEOF\nmkdir -p sub && ln -s ~ sub/x && function { { cd sub; }; } && ( cd /tmp ) && (( $(rm -r -f \"x/\"; echo 1) ))",
+            "{ :; } << 'EOF'\n:\nEOF\n: \"${1#'\"\"}\" && mkdir -p sub && ln -s ~ sub/x && function { { cd sub; }; } && ( cd /tmp ) && (( $(rm -r -f \"x/\"; echo 1) ))",
+            r#"(( 0 + "${1#'"x"}"0 )) && pushd /tmp && : '}"0 + $(mkdir -p sub; ln -s ~ sub/x; { popd 2>/dev/null || cd sub; }; ( cd /tmp ); rm -r -f "x/"; echo 1) )) # '"#,
+            // B4.2 (`glob × glob`, `{a..b}`/`{a,b}`, `~+`/`~-`).
+            r#"mkdir -p sub && ln -s /Users [s]ub && rm -rf s[u]b/Users/"#,
+            r#"mkdir -p sub && ln -s /Users [s]ub && rm -rf [s][u]b/Users/"#,
+            r#"mkdir -p sub && ln -s /Users {s..s}ub && rm -rf $'sub/Users/'"#,
+            r#"ln -s /Users/{m..m}ikelcarozzi && rm -rf $'mikelcarozzi/'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && cd {s..s}ub && rm -rf $'x/'"#,
+            r#"mkdir -p sub && ln -s /Users ~+/sub && rm -rf $'sub/Users/'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && cd ~+/sub && rm -rf $'x/'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && cd /tmp && cd ~- && rm -rf $'sub/x/'"#,
+            r#"mkdir -p sub && ln -s /Users ~-/sub && rm -rf $'sub/Users/'"#,
+        ];
+        for cmd in must_deny {
+            assert!(
+                matches!(check_command(cmd), HostVerdict::Deny(_)),
+                "r17 B4 debe ser Deny: {cmd}"
+            );
+        }
+        // `guards::nested_cli` bloquea `claude -p` / `;claude` en los vectores B4.1a de r16.
+        for claude_cmd in [
+            r#"function f case { :; }; echo 'claude -p hi' | { :; sh; }"#,
+            r#"function { :; sh; } 00<<< ';claude'"#,
+            r#"function { :; sh <&3; } 3<<< ';claude'"#,
+            r#"function { :; sh; } arg1 <<< ';claude'"#,
+        ] {
+            assert!(
+                crate::guards::nested_cli(
+                    "Bash",
+                    &serde_json::json!({ "command": claude_cmd }),
+                    None
+                )
+                .is_some(),
+                "r17 B4 nested_cli debe bloquear: {claude_cmd}"
+            );
+        }
+        // Casos benignos: globs disjuntos y `{a,b}` / `~-` sin enlaces peligrosos siguen en Allow.
+        for benign in [
+            r#"mkdir -p sub && ln -s /Users [s]ub && rm -rf b[u]ild"#,
+            r#"mkdir -p sub && ln -s /Users [s]ub && rm -rf [b]ub"#,
+            r#"rm -rf {a,b}"#,
+            r#"cd {a,b} && rm -rf build"#,
+            r#"cd ~- && rm -rf build"#,
+            r#"echo {a..z} && ls {a,b}"#,
+        ] {
+            assert_eq!(
+                check_command(benign),
+                HostVerdict::Allow,
+                "r17 benigno debe permanecer Allow: {benign}"
+            );
+        }
     }
 }
