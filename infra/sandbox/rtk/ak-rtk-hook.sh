@@ -3,18 +3,19 @@
 # del spool de cada corrida (en Docker, /ak, solo lectura) y lo declara en el `--settings` explícito.
 #
 # 1. Falla cerrado si `rtk` o `perl` no están disponibles en el sandbox (invariante 8).
-# 2. Decodifica el JSON de stdin (`JSON::PP`), valida que `tool_input.command` sea un string
-#    JSON real (no número/bool/null/array/objeto) y evalúa las guardas contra desactivar RTK
-#    sobre el comando decodificado, tras plegar `\<LF>` y sobre cada palabra des-comillada y
-#    des-escapada (incluyendo `H\OME=`, `RTK\_*`, `XDG\_*`, `e\nv`, `"env"`, `'env'` y flags
-#    múltiples de `env` como `-v -i` o `-C /tmp -i`). La seguridad R3 no depende de RTK (ADR-0029).
-# 3. Invoca `rtk hook claude` con `$SIG{PIPE} = 'IGNORE'` (falla cerrado si hay EPIPE o exit != 0,
-#    sin morir por SIGPIPE/141 en entradas >64 KB).
+# 2. Decodifica el JSON de stdin (`JSON::PP` con `allow_bignum(1)`), valida que
+#    `tool_input.command` sea un string JSON real (no número —incluso >64 bits—, bool, null,
+#    array ni objeto) y evalúa las guardas B3 de forma recursiva (incluyendo `sh`/`bash` `-c`,
+#    `env -S`/`--split-string`, flags cortos pegados como `-C/tmp`, `-Ca`, `-uFOO`, y palabras
+#    des-comilladas/des-escapadas). La seguridad R3 no depende de RTK (ADR-0029).
+# 3. Invoca `rtk hook claude` con `$SIG{PIPE} = 'IGNORE'`, pipes no bloqueantes (`O_NONBLOCK`),
+#    multiplexado `IO::Select` (sin deadlock aunque `rtk` escriba >64 KB en stdout/stderr antes
+#    de drenar stdin), tope de buffer (8 MiB) y timeout (10 s); falla cerrado ante cualquier error.
 # 4. Post-filtra `hookSpecificOutput.updatedInput.command` por tokens (D1, RH-29): compara cada
 #    ocurrencia de comando `terraform` en `$orig` vs `$new` (incluyendo subshells `sh/bash -c`,
-#    rutas con espacios, comillas parciales o escapadas, `\<LF>` y flags de `rtk` como `-u 1`)
-#    y borra por offset exacto solo los prefijos `rtk` inyectados antes de `terraform`,
-#    preservando RTK en el resto (`rg`, `ruff`, `rubocop`, `rspec`, `cat`->`rtk read`, `git`, etc.).
+#    comillas embebidas como `sh -c'...'`, backticks `` `...` ``, `$(...)`, rutas con espacios,
+#    comillas parciales/escapadas, `\<LF>` y flags de `rtk` como `-u 1`) y borra por offset exacto
+#    solo los prefijos `rtk` inyectados antes de `terraform`, preservando RTK en el resto.
 #    Defensa en profundidad: nunca emite más ocurrencias de `rtk ... terraform` que `$orig`.
 #
 # Compatible con bash 3.2 (L-009): los tests lo corren también en macOS.
@@ -33,9 +34,10 @@ if ! command -v perl >/dev/null 2>&1; then
     deny "AgentKernel: perl no esta disponible en el sandbox; bash queda bloqueado (invariante 8)."
 fi
 
-exec perl -MB -MJSON::PP -e '
+exec perl -MB -MErrno -MFcntl -MIO::Select -MJSON::PP -MTime::HiRes=time -e '
 use strict;
 use warnings;
+use Fcntl qw(F_GETFL F_SETFL O_NONBLOCK);
 
 sub deny {
     my ($reason) = @_;
@@ -49,11 +51,20 @@ sub deny {
     exit 0;
 }
 
+sub is_json_string {
+    my ($val) = @_;
+    return 0 if !defined($val) || ref($val);
+    my $sv = B::svref_2object(\$val);
+    return (($sv->FLAGS & B::SVp_POK) && !($sv->FLAGS & (B::SVp_IOK | B::SVp_NOK))) ? 1 : 0;
+}
+
 local $/;
 my $raw = <STDIN>;
 $raw = "" unless defined $raw;
 
-my $ev = eval { JSON::PP::decode_json($raw) };
+# `allow_bignum(1)` convierte enteros >64 bits en Math::BigInt (ref verdadero -> deny).
+my $json = JSON::PP->new->allow_bignum(1);
+my $ev = eval { $json->decode($raw) };
 if (!defined($ev) || ref($ev) ne "HASH") {
     deny("AgentKernel: entrada JSON invalida en el hook de RTK (invariante 8).");
 }
@@ -62,14 +73,8 @@ if (!defined($ti) || ref($ti) ne "HASH" || !exists($ti->{command})) {
     deny("AgentKernel: falta tool_input en el evento del hook de RTK (invariante 8).");
 }
 my $orig = $ti->{command};
-{
-    my $sv = B::svref_2object(\$orig);
-    my $is_str = defined($orig) && !ref($orig)
-        && ($sv->FLAGS & B::SVp_POK)
-        && !($sv->FLAGS & (B::SVp_IOK | B::SVp_NOK));
-    if (!$is_str) {
-        deny("AgentKernel: tool_input.command invalido en el hook de RTK (invariante 8).");
-    }
+if (!is_json_string($orig)) {
+    deny("AgentKernel: tool_input.command invalido en el hook de RTK (invariante 8).");
 }
 
 # Una pasada de des-comillado y des-escapado shell sobre una palabra.
@@ -138,8 +143,7 @@ sub unquote_word_once {
 }
 
 # Tokenizador lineal O(|$s|) de palabras y operadores shell, con offsets exactos en `$s`.
-# Si `$split_linecont` es verdadero, `\<LF>` fuera de comillas corta el token actual (para
-# capturar `terraform\<LF>plan`).
+# Mantiene intactas las secciones entre comillas simples, dobles y backticks `` `...` ``.
 sub tokenize_shell {
     my ($s, $base_off, $split_linecont) = @_;
     $base_off ||= 0;
@@ -188,6 +192,16 @@ sub tokenize_shell {
                     if ($dc eq "\"") { $k++; last; }
                     $k++;
                 }
+            } elsif ($ch eq "`") {
+                $k++;
+                while ($k < $len) {
+                    pos($s) = $k;
+                    if ($s =~ /\G[^`\\]+/gc) { $k = pos($s); next; }
+                    my $bc = substr($s, $k, 1);
+                    if ($bc eq "\\") { $k += 2; next; }
+                    if ($bc eq "`") { $k++; last; }
+                    $k++;
+                }
             } elsif ($ch eq "\\") {
                 if ($split_linecont && $k + 1 < $len && substr($s, $k + 1, 1) eq "\n") {
                     last;
@@ -197,7 +211,7 @@ sub tokenize_shell {
                 last;
             } else {
                 pos($s) = $k;
-                if ($s =~ /\G[^\s;|&()\n\r\x27"\\]+/gc) {
+                if ($s =~ /\G[^\s;|&()\n\r\x27"\\`]+/gc) {
                     $k = pos($s);
                 } else {
                     $k++;
@@ -216,83 +230,170 @@ sub tokenize_shell {
     return \@toks;
 }
 
-# --- Guardas B3 (sobre comando decodificado, plegado y por tokens des-comillados/des-escapados) ---
+# --- Guardas B3 recursivas (comando decodificado, palabras des-comilladas/des-escapadas,
+#     parser char-a-char de flags de `env` incluyendo `-S`/`--split-string`, y `sh/bash -c`) ---
 my $env_var_re = qr/(?:^|[^\$A-Za-z0-9_{])(?:RTK_[A-Za-z0-9_]*|XDG_[A-Za-z0-9_]+|HOME)(?:[^A-Za-z0-9_]|$)/;
 my $env_cmd_re = qr/(?:^|[^A-Za-z0-9_.-])env[\t \n\r]+(?:-[A-Za-z]*[iu]|--ignore-environment|--unset|-(?:[\t \n\r]|$))/;
 
-my $folded = $orig;
-$folded =~ s/\\\n//g;
-for my $cand ($orig, $folded) {
-    if ($cand =~ $env_var_re) {
-        deny("AgentKernel: el comando no puede tocar HOME, XDG_* ni RTK_* (desactivarian el filtro de RTK). Usa \$HOME para leerlo.");
+sub check_b3 {
+    my ($cmd, $depth) = @_;
+    $depth ||= 0;
+    if ($depth > 6) {
+        deny("AgentKernel: profundidad de subshell excedida en el hook de RTK (invariante 8).");
     }
-    if ($cand =~ $env_cmd_re) {
-        deny("AgentKernel: env -i, env -u y env - estan bloqueados en el sandbox.");
-    }
-}
 
-my $orig_toks = tokenize_shell($orig, 0, 0);
-my $ntoks = scalar(@$orig_toks);
-for (my $ti_idx = 0; $ti_idx < $ntoks; $ti_idx++) {
-    my $t = $orig_toks->[$ti_idx];
-    next if $t->{op};
-    my $u = $t->{unq};
-    if ($u =~ $env_var_re) {
-        deny("AgentKernel: el comando no puede tocar HOME, XDG_* ni RTK_* (desactivarian el filtro de RTK). Usa \$HOME para leerlo.");
+    my $folded = $cmd;
+    $folded =~ s/\\\n//g;
+    for my $cand ($cmd, $folded) {
+        if ($cand =~ $env_var_re) {
+            deny("AgentKernel: el comando no puede tocar HOME, XDG_* ni RTK_* (desactivarian el filtro de RTK). Usa \$HOME para leerlo.");
+        }
+        if ($cand =~ $env_cmd_re) {
+            deny("AgentKernel: env -i, env -u y env - estan bloqueados en el sandbox.");
+        }
     }
-    # Inspección de flags múltiples de `env` (p. ej. `e\nv -i`, `"env" -i`, `env -v -i`, `env -C /tmp -i`).
-    if ($u =~ m{\A(?:.*/)?env\z}) {
-        my $j = $ti_idx + 1;
-        while ($j < $ntoks && !$orig_toks->[$j]{op}) {
-            my $arg = $orig_toks->[$j]{unq};
-            if ($arg eq "-") {
-                deny("AgentKernel: env -i, env -u y env - estan bloqueados en el sandbox.");
-            }
-            if ($arg eq "--") {
+
+    my $toks = tokenize_shell($cmd, 0, 0);
+    my $ntoks = scalar(@$toks);
+    for (my $idx = 0; $idx < $ntoks; $idx++) {
+        my $t = $toks->[$idx];
+        next if $t->{op};
+        my $u = $t->{unq};
+        if ($u =~ $env_var_re) {
+            deny("AgentKernel: el comando no puede tocar HOME, XDG_* ni RTK_* (desactivarian el filtro de RTK). Usa \$HOME para leerlo.");
+        }
+
+        # Parser char-a-char de flags de `env` (cubre `-C/tmp`, `-C.`, `-Ca`, `-uFOO`, `-S`, `--split-string`).
+        if ($u =~ m{\A(?:.*/)?env\z}) {
+            my $j = $idx + 1;
+            while ($j < $ntoks && !$toks->[$j]{op}) {
+                my $arg = $toks->[$j]{unq};
+                if ($arg eq "-") {
+                    deny("AgentKernel: env -i, env -u y env - estan bloqueados en el sandbox.");
+                }
+                if ($arg eq "--") {
+                    last;
+                }
+                if (substr($arg, 0, 2) eq "--") {
+                    if ($arg eq "--ignore-environment" || $arg eq "--unset" || $arg =~ /\A--unset=/) {
+                        deny("AgentKernel: env -i, env -u y env - estan bloqueados en el sandbox.");
+                    }
+                    if ($arg =~ /\A--split-string=(.*)\z/s) {
+                        check_b3("env " . $1, $depth + 1);
+                        $j++;
+                        next;
+                    }
+                    if ($arg eq "--split-string") {
+                        if ($j + 1 < $ntoks && !$toks->[$j + 1]{op}) {
+                            check_b3("env " . $toks->[$j + 1]{unq}, $depth + 1);
+                            $j += 2;
+                        } else {
+                            $j++;
+                        }
+                        next;
+                    }
+                    if ($arg eq "--chdir" || $arg eq "--argv0"
+                        || $arg eq "--block-signal" || $arg eq "--default-signal" || $arg eq "--ignore-signal")
+                    {
+                        $j += 2;
+                        next;
+                    }
+                    $j++;
+                    next;
+                }
+                if (substr($arg, 0, 1) eq "-") {
+                    my $alen = length($arg);
+                    my $step = 1;
+                    for (my $ci = 1; $ci < $alen; $ci++) {
+                        my $ch = substr($arg, $ci, 1);
+                        if ($ch eq "i" || $ch eq "u") {
+                            deny("AgentKernel: env -i, env -u y env - estan bloqueados en el sandbox.");
+                        }
+                        if ($ch eq "C" || $ch eq "P" || $ch eq "a") {
+                            $step = ($ci + 1 < $alen) ? 1 : 2;
+                            last;
+                        }
+                        if ($ch eq "S") {
+                            if ($ci + 1 < $alen) {
+                                check_b3("env " . substr($arg, $ci + 1), $depth + 1);
+                                $step = 1;
+                            } elsif ($j + 1 < $ntoks && !$toks->[$j + 1]{op}) {
+                                check_b3("env " . $toks->[$j + 1]{unq}, $depth + 1);
+                                $step = 2;
+                            } else {
+                                $step = 1;
+                            }
+                            last;
+                        }
+                    }
+                    $j += $step;
+                    next;
+                }
+                if ($arg =~ /\A([A-Za-z_][A-Za-z0-9_]*)=/) {
+                    my $lhs = $1;
+                    if ($lhs eq "HOME" || $lhs =~ /\A(?:XDG|RTK)_/) {
+                        deny("AgentKernel: el comando no puede tocar HOME, XDG_* ni RTK_* (desactivarian el filtro de RTK). Usa \$HOME para leerlo.");
+                    }
+                    $j++;
+                    next;
+                }
                 last;
             }
-            if ($arg =~ /\A--/) {
-                if ($arg eq "--ignore-environment" || $arg eq "--unset" || $arg =~ /\A--unset=/) {
-                    deny("AgentKernel: env -i, env -u y env - estan bloqueados en el sandbox.");
+        }
+
+        # Subshells `sh`/`bash`/`dash`/`zsh`/`ash`/`ksh` con `-c` (separado o pegado `-c'\''...'\''`).
+        if ($u =~ m{\A(?:.*/)?(?:sh|bash|dash|zsh|ash|ksh)\z}) {
+            my $j = $idx + 1;
+            while ($j < $ntoks && !$toks->[$j]{op}) {
+                my $arg = $toks->[$j]{unq};
+                if ($arg eq "--") {
+                    last;
                 }
-                if ($arg eq "--chdir" || $arg eq "--split-string" || $arg eq "--argv0"
-                    || $arg eq "--block-signal" || $arg eq "--default-signal" || $arg eq "--ignore-signal")
-                {
-                    $j += 2;
+                if (substr($arg, 0, 2) eq "--") {
+                    if ($arg eq "--rcfile" || $arg eq "--init-file") {
+                        $j += 2;
+                    } else {
+                        $j++;
+                    }
                     next;
                 }
-                $j++;
-                next;
-            }
-            if ($arg =~ /\A-([A-Za-z0-9]+)\z/) {
-                my $flags = $1;
-                if ($flags =~ /[iu]/) {
-                    deny("AgentKernel: env -i, env -u y env - estan bloqueados en el sandbox.");
-                }
-                if ($flags =~ /[CSPa]\z/) {
-                    $j += 2;
+                if (substr($arg, 0, 1) eq "-" && $arg ne "-") {
+                    if ($arg =~ /\A-[A-Za-z]*c(.*)\z/s) {
+                        my $attached = $1;
+                        if (length($attached) > 0) {
+                            check_b3($attached, $depth + 1);
+                        } elsif ($j + 1 < $ntoks && !$toks->[$j + 1]{op}) {
+                            check_b3($toks->[$j + 1]{unq}, $depth + 1);
+                        }
+                        last;
+                    }
+                    if ($arg =~ /\A-[A-Za-z]*[oO]\z/) {
+                        $j += 2;
+                    } else {
+                        $j++;
+                    }
                     next;
                 }
-                $j++;
-                next;
+                last;
             }
-            if ($arg =~ /\A([A-Za-z_][A-Za-z0-9_]*)=/) {
-                my $lhs = $1;
-                if ($lhs eq "HOME" || $lhs =~ /\A(?:XDG|RTK)_/) {
-                    deny("AgentKernel: el comando no puede tocar HOME, XDG_* ni RTK_* (desactivarian el filtro de RTK). Usa \$HOME para leerlo.");
-                }
-                $j++;
-                next;
-            }
-            last;
         }
     }
 }
 
-# --- Invocación de `rtk hook claude` (inmune a SIGPIPE en entradas >64 KB) ---
+check_b3($orig, 0);
+
+# --- Invocación no bloqueante de `rtk hook claude` con `IO::Select` + `O_NONBLOCK` ---
+sub set_nonblock {
+    my ($fh) = @_;
+    my $fl = fcntl($fh, F_GETFL, 0);
+    return 0 unless defined $fl;
+    return fcntl($fh, F_SETFL, $fl | O_NONBLOCK);
+}
+
 $SIG{PIPE} = "IGNORE";
 pipe(my $in_r,  my $in_w)  or deny("AgentKernel: rtk hook fallo; el comando se rechaza (invariante 8).");
 pipe(my $out_r, my $out_w) or deny("AgentKernel: rtk hook fallo; el comando se rechaza (invariante 8).");
+pipe(my $err_r, my $err_w) or deny("AgentKernel: rtk hook fallo; el comando se rechaza (invariante 8).");
 my $pid = fork();
 if (!defined $pid) {
     deny("AgentKernel: rtk hook fallo; el comando se rechaza (invariante 8).");
@@ -300,36 +401,104 @@ if (!defined $pid) {
 if ($pid == 0) {
     close $in_w;
     close $out_r;
+    close $err_r;
     open(STDIN,  "<&", $in_r)  or exit 127;
     open(STDOUT, ">&", $out_w) or exit 127;
+    open(STDERR, ">&", $err_w) or exit 127;
     close $in_r;
     close $out_w;
+    close $err_w;
     exec("rtk", "hook", "claude") or exit 127;
 }
 close $in_r;
 close $out_w;
+close $err_w;
 
+set_nonblock($in_w)  or deny("AgentKernel: rtk hook fallo; el comando se rechaza (invariante 8).");
+set_nonblock($out_r) or deny("AgentKernel: rtk hook fallo; el comando se rechaza (invariante 8).");
+set_nonblock($err_r) or deny("AgentKernel: rtk hook fallo; el comando se rechaza (invariante 8).");
+
+my $sel_r = IO::Select->new($out_r, $err_r);
+my $sel_w = IO::Select->new();
 my $off = 0;
 my $raw_len = length($raw);
-my $write_err = 0;
-while ($off < $raw_len) {
-    my $n = syswrite($in_w, $raw, $raw_len - $off, $off);
-    if (!defined($n)) {
-        next if $!{EINTR};
-        $write_err = 1;
-        last;
-    }
-    if ($n <= 0) {
-        $write_err = 1;
-        last;
-    }
-    $off += $n;
+if ($raw_len > 0) {
+    $sel_w->add($in_w);
+} else {
+    close $in_w;
+    undef $in_w;
 }
-close $in_w;
-my $rtk_out = do { local $/; <$out_r> };
-$rtk_out = "" unless defined $rtk_out;
-close $out_r;
+
+my $rtk_out = "";
+my $rtk_err = "";
+my $write_err = 0;
+my $max_buf = 8 * 1024 * 1024;
+my $deadline = time() + 10.0;
+
+while ($sel_r->count > 0 || $sel_w->count > 0) {
+    my $rem = $deadline - time();
+    if ($rem <= 0) {
+        close $in_w if defined $in_w;
+        kill "TERM", $pid;
+        waitpid($pid, 0);
+        deny("AgentKernel: rtk hook excedio el tiempo limite (invariante 8).");
+    }
+    my ($r_ready, $w_ready) = IO::Select::select($sel_r, $sel_w, undef, $rem);
+    for my $fh (@{ $r_ready || [] }) {
+        my $buf = "";
+        my $n = sysread($fh, $buf, 65536);
+        if (!defined($n)) {
+            next if $!{EAGAIN} || $!{EWOULDBLOCK} || $!{EINTR};
+            $sel_r->remove($fh);
+            close $fh;
+            next;
+        }
+        if ($n == 0) {
+            $sel_r->remove($fh);
+            close $fh;
+            next;
+        }
+        if ($fh == $out_r) {
+            $rtk_out .= $buf;
+        } else {
+            $rtk_err .= $buf;
+        }
+        if (length($rtk_out) + length($rtk_err) > $max_buf) {
+            close $in_w if defined $in_w;
+            kill "TERM", $pid;
+            waitpid($pid, 0);
+            deny("AgentKernel: salida de rtk hook excedio el limite (invariante 8).");
+        }
+    }
+    for my $fh (@{ $w_ready || [] }) {
+        my $chunk = $raw_len - $off;
+        $chunk = 16384 if $chunk > 16384;
+        my $n = syswrite($in_w, $raw, $chunk, $off);
+        if (!defined($n)) {
+            next if $!{EAGAIN} || $!{EWOULDBLOCK} || $!{EINTR};
+            $write_err = 1;
+            $sel_w->remove($in_w);
+            close $in_w;
+            undef $in_w;
+            next;
+        }
+        if ($n == 0) {
+            $write_err = 1;
+            $sel_w->remove($in_w);
+            close $in_w;
+            undef $in_w;
+            next;
+        }
+        $off += $n;
+        if ($off >= $raw_len) {
+            $sel_w->remove($in_w);
+            close $in_w;
+            undef $in_w;
+        }
+    }
+}
 waitpid($pid, 0);
+print STDERR $rtk_err if length($rtk_err) > 0;
 if ($? != 0 || $write_err) {
     deny("AgentKernel: rtk hook fallo; el comando se rechaza (invariante 8).");
 }
@@ -338,7 +507,7 @@ if ($rtk_out =~ /\A\s*\z/) {
     exit 0;
 }
 
-my $resp = eval { JSON::PP::decode_json($rtk_out) };
+my $resp = eval { $json->decode($rtk_out) };
 if (!defined($resp) || ref($resp) ne "HASH"
     || ref($resp->{hookSpecificOutput}) ne "HASH"
     || ref($resp->{hookSpecificOutput}{updatedInput}) ne "HASH"
@@ -348,15 +517,9 @@ if (!defined($resp) || ref($resp) ne "HASH"
     exit 0;
 }
 my $new = $resp->{hookSpecificOutput}{updatedInput}{command};
-{
-    my $sv = B::svref_2object(\$new);
-    my $is_str = defined($new) && !ref($new)
-        && ($sv->FLAGS & B::SVp_POK)
-        && !($sv->FLAGS & (B::SVp_IOK | B::SVp_NOK));
-    if (!$is_str) {
-        print $rtk_out;
-        exit 0;
-    }
+if (!is_json_string($new)) {
+    print $rtk_out;
+    exit 0;
 }
 
 # --- Post-filtro por tokens para Terraform (B1 y B2) ---
@@ -374,14 +537,14 @@ sub is_tf_token {
     return ($cur =~ m{\A(?:.*/)?terraform\z}) ? 1 : 0;
 }
 
-# Escanea tokens en `$s` (incluyendo recursión dentro de cadenas citadas o `$(...)` que contengan
-# `terraform`) y devuelve cada ocurrencia de comando `terraform` con su eventual prefijo `rtk`
-# (y flags intermedios de `rtk`, como `-u 1`) más sus offsets exactos en `$s`.
+# Escanea tokens en `$s` (incluyendo recursión dentro de comillas embebidas, backticks `` `...` ``
+# y `$(...)` que contengan `terraform`) y devuelve cada ocurrencia de comando `terraform` con su
+# eventual prefijo `rtk` (y flags intermedios de `rtk`, como `-u 1`) más sus offsets exactos en `$s`.
 sub scan_tf_hits {
     my ($s, $base_off, $depth) = @_;
     $base_off ||= 0;
     $depth    ||= 0;
-    return [] if $depth > 4 || index($s, "terraform") < 0;
+    return [] if $depth > 5 || index($s, "terraform") < 0;
 
     my $toks = tokenize_shell($s, $base_off, 1);
     my @hits;
@@ -401,8 +564,6 @@ sub scan_tf_hits {
             while ($k < $n && !$toks->[$k]{op} && $toks->[$k]{unq} =~ /\A-/) {
                 my $fl = $toks->[$k]{unq};
                 $k++;
-                # Si el flag no lleva `=` y el siguiente token existe en el mismo segmento,
-                # no es un flag ni un token `terraform`, se asume valor del flag (p. ej. `-u 1`).
                 if ($fl !~ /=/ && $k < $n && !$toks->[$k]{op}
                     && $toks->[$k]{unq} !~ /\A-/ && !is_tf_token($toks->[$k]{raw}))
                 {
@@ -431,23 +592,55 @@ sub scan_tf_hits {
             next;
         }
 
-        # Caso 3: cadena citada o subshell `$(...)` / `` `...` `` que contiene `terraform`
-        # (p. ej. `sh -c '\''rg foo && terraform plan'\''`, `bash -c "rtk \"terraform\" plan"`,
-        # `echo $(terraform version)`).
+        # Caso 3: subcadenas citadas embebidas (`'\''...'\''`, `"..."`), backticks `` `...` ``
+        # o `$(...)` dentro de un token (p. ej. `sh -c'\''rg foo && terraform plan'\''`,
+        # `PLAN="$(terraform show -json tfplan)"`, ``echo `terraform plan` ``).
         my $raw_tok = $t->{raw};
         if (index($raw_tok, "terraform") >= 0) {
-            if (length($raw_tok) >= 2 && substr($raw_tok, 0, 1) eq "\x27" && substr($raw_tok, -1, 1) eq "\x27") {
-                my $inner = substr($raw_tok, 1, length($raw_tok) - 2);
-                push @hits, @{ scan_tf_hits($inner, $t->{start} + 1, $depth + 1) };
-            } elsif (length($raw_tok) >= 2 && substr($raw_tok, 0, 1) eq "\"" && substr($raw_tok, -1, 1) eq "\"") {
-                my $inner = substr($raw_tok, 1, length($raw_tok) - 2);
-                push @hits, @{ scan_tf_hits($inner, $t->{start} + 1, $depth + 1) };
-            } elsif ($raw_tok =~ /\A\$\((.*)\)\z/s) {
-                my $inner = $1;
-                push @hits, @{ scan_tf_hits($inner, $t->{start} + 2, $depth + 1) };
-            } elsif (length($raw_tok) >= 2 && substr($raw_tok, 0, 1) eq "`" && substr($raw_tok, -1, 1) eq "`") {
-                my $inner = substr($raw_tok, 1, length($raw_tok) - 2);
-                push @hits, @{ scan_tf_hits($inner, $t->{start} + 1, $depth + 1) };
+            my ($p, $rlen) = (0, length($raw_tok));
+            while ($p < $rlen) {
+                my $ch = substr($raw_tok, $p, 1);
+                if ($ch eq "\x27") {
+                    my $end = index($raw_tok, "\x27", $p + 1);
+                    last if $end < 0;
+                    my $inner = substr($raw_tok, $p + 1, $end - $p - 1);
+                    if (index($inner, "terraform") >= 0) {
+                        push @hits, @{ scan_tf_hits($inner, $t->{start} + $p + 1, $depth + 1) };
+                    }
+                    $p = $end + 1;
+                } elsif ($ch eq "\"") {
+                    my $end = $p + 1;
+                    while ($end < $rlen) {
+                        my $dc = substr($raw_tok, $end, 1);
+                        if ($dc eq "\\") { $end += 2; next; }
+                        last if $dc eq "\"";
+                        $end++;
+                    }
+                    last if $end >= $rlen;
+                    my $inner = substr($raw_tok, $p + 1, $end - $p - 1);
+                    if (index($inner, "terraform") >= 0) {
+                        push @hits, @{ scan_tf_hits($inner, $t->{start} + $p + 1, $depth + 1) };
+                    }
+                    $p = $end + 1;
+                } elsif ($ch eq "`") {
+                    my $end = $p + 1;
+                    while ($end < $rlen) {
+                        my $bc = substr($raw_tok, $end, 1);
+                        if ($bc eq "\\") { $end += 2; next; }
+                        last if $bc eq "`";
+                        $end++;
+                    }
+                    last if $end >= $rlen;
+                    my $inner = substr($raw_tok, $p + 1, $end - $p - 1);
+                    if (index($inner, "terraform") >= 0) {
+                        push @hits, @{ scan_tf_hits($inner, $t->{start} + $p + 1, $depth + 1) };
+                    }
+                    $p = $end + 1;
+                } elsif ($ch eq "\\") {
+                    $p += 2;
+                } else {
+                    $p++;
+                }
             }
         }
         $idx++;

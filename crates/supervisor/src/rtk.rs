@@ -151,6 +151,17 @@ mod tests {
             "'env' -i",
             "env -v -i",
             "env -C /tmp -i",
+            "env -C/tmp -i git status",
+            "env -C. -i git status",
+            "env -Ca -i git status",
+            "env -v -uRTK_NO_TOML git status",
+            "\"env\" -uFOO_BAR git status",
+            "env -S \"-i\" git status",
+            "env --split-string=\"-i\" git status",
+            "sh -c 'export H\\OME=/tmp; git status'",
+            "sh -c 'env -v -i git status'",
+            "bash -c \"export H\\\"O\\\"ME=/tmp; git status\"",
+            "sh -c'export H\\OME=/tmp; git status'",
         ] {
             assert!(denied(&run_hook(bad, true)), "{bad}");
         }
@@ -163,10 +174,37 @@ mod tests {
         let out = run_hook_with_rtk_script(&big_cmd, "/workspace", Some(fast_fail_rtk));
         assert!(denied(&out), "debía denegar ante EPIPE (>64 KB): {out}");
 
+        // Stub `rtk` que escribe >128 KB a stdout y >128 KB a stderr antes de leer stdin:
+        // con `IO::Select` + `O_NONBLOCK` no hay deadlock.
+        let chatty_rtk = r#"#!/usr/bin/env perl
+use strict;
+use warnings;
+use JSON::PP;
+print STDERR "e" x 140000;
+print STDOUT " " x 140000;
+local $/;
+my $raw = <STDIN>;
+print JSON::PP::encode_json({
+    hookSpecificOutput => {
+        hookEventName => "PreToolUse",
+        updatedInput => { command => "rtk echo ok" },
+    },
+}) . "\n";
+"#;
+        let t0 = std::time::Instant::now();
+        let out = run_hook_with_rtk_script(&big_cmd, "/workspace", Some(chatty_rtk));
+        assert!(
+            t0.elapsed().as_secs() < 5,
+            "posible deadlock de pipes: {:?}",
+            t0.elapsed()
+        );
+        assert!(out.contains("rtk echo ok"), "{out}");
+
         let noop_rtk = "#!/bin/bash\ncat >/dev/null\nexit 0\n";
         for bad_json in [
             r#"{"tool_input":{"command":123}}"#,
             r#"{"tool_input":{"command":1.5}}"#,
+            r#"{"tool_input":{"command":99999999999999999999999999999999999999}}"#,
             r#"{"tool_input":{"command":true}}"#,
             r#"{"tool_input":{"command":null}}"#,
             r#"{"tool_input":{"command":[]}}"#,
@@ -266,6 +304,8 @@ print JSON::PP::encode_json({
             "bash -c \"\\\"terraform\\\" plan\"",
             "./\"terraform\" plan",
             "'/opt/bin'/terraform plan",
+            "echo `terraform plan`",
+            "PLAN=\"$(terraform show -json tfplan)\"",
         ] {
             let out = run_hook_with_rtk_script(tf, "/workspace", Some(realistic_rtk));
             assert!(
@@ -296,6 +336,10 @@ print JSON::PP::encode_json({
             (
                 "sh -c 'rg foo && terraform plan'",
                 "sh -c 'rtk rg foo && terraform plan'",
+            ),
+            (
+                "sh -c'rg foo && terraform plan'",
+                "sh -c'rtk rg foo && terraform plan'",
             ),
             (
                 "git status && repo/terraform plan",
