@@ -8765,4 +8765,26 @@ mod tests {
             assert_ne!(c.class, R1, "r17 no debe bajar a R1: {cmd}");
         }
     }
+
+    #[test]
+    fn rh16_r18_b4_close_kw_and_glob_qualifiers_classification() {
+        for cmd in [
+            r#"() { :; } case; echo 'kubectl delete ns prod' | { :; sh; }"#,
+            r#"() { :; sh; } if <<< 'kubectl delete ns prod'"#,
+            r#"() { :; sh; } /(/) <<< 'kubectl delete ns prod'"#,
+        ] {
+            let c = crate::Classifier::classify_text(cmd);
+            assert_eq!(c.class, R3, "r18 debe ser R3 en LexMode::New: {cmd}");
+        }
+        for cmd in [
+            r#"function { :; } case; echo 'dropdb agentkernel' | { :; sh; }"#,
+            r#"() { :; sh; } case <<< 'dropdb agentkernel'"#,
+            r#"() { :; sh; } *(N) <<< 'dropdb agentkernel'"#,
+            r#"() { :; sh; } (N) <<< 'dropdb agentkernel'"#,
+            r#"function { :; sh; } *(N) <<< 'dropdb agentkernel'"#,
+        ] {
+            let c = crate::Classifier::classify_text(cmd);
+            assert_ne!(c.class, R1, "r18 no debe bajar a R1: {cmd}");
+        }
+    }
 }

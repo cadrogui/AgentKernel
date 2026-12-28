@@ -67,6 +67,7 @@ const MAX_ALT_SYMLINK_CWDS: usize = 4;
 #[derive(Clone, Default, PartialEq, Eq)]
 struct SymlinkCwd {
     abs: bool,
+    unknown: bool,
     parts: Rc<Vec<String>>,
     bytes: usize,
 }
@@ -97,9 +98,10 @@ fn is_tilde_oldpwd_or_stack(raw: &str) -> bool {
     false
 }
 
-/// Detecta expansión de llaves `{a,b}` o `{a..b}` (con `,` o `..` dentro de llaves `{…}` no
-/// precedidas por `$`) en tiempo `O(|word|)` sin asignaciones (RH-16 r17 B4.2).
-fn has_brace_expansion(word: &str) -> bool {
+/// Detecta expansión de llaves `{a,b}` o `{a..b}` (con `,` o `..` dentro de llaves `{…}`;
+/// si `allow_after_dollar` es verdadero —palabra con comillas como `'a$'{/..,/..}`— no omite
+/// `{` tras `$`) en tiempo `O(|word|)` sin asignaciones (RH-16 r17/r18 B4.2).
+fn has_brace_expansion_with_quoted(word: &str, allow_after_dollar: bool) -> bool {
     let bytes = word.as_bytes();
     let mut depth = 0usize;
     let mut has_sep_mask = 0u64;
@@ -109,7 +111,7 @@ fn has_brace_expansion(word: &str) -> bool {
     while i < bytes.len() {
         match bytes[i] {
             b'{' => {
-                let is_dollar = i > 0 && bytes[i - 1] == b'$';
+                let is_dollar = !allow_after_dollar && i > 0 && bytes[i - 1] == b'$';
                 if depth < 64 {
                     let bit = 1u64 << depth;
                     has_sep_mask &= !bit;
@@ -160,6 +162,10 @@ fn has_brace_expansion(word: &str) -> bool {
     false
 }
 
+fn has_brace_expansion(word: &str) -> bool {
+    has_brace_expansion_with_quoted(word, false)
+}
+
 /// Verdadero si `word` depende de expansión de ruta del shell (`$VAR`/`$(…)`/`` `…` ``,
 /// `~-`/`~+N`/`~-N` o `{a,b}`/`{a..b}`) en modo `LexMode::New` (RH-16 r17 B4.2).
 fn has_path_expansion(word: &str, mode: LexMode) -> bool {
@@ -178,33 +184,32 @@ fn is_cwd_relative_path(raw: &str, mode: LexMode) -> bool {
 }
 
 /// Directorio padre seguro anterior a la primera expansión de llaves `{…}` en `raw`.
-fn brace_expansion_parent_dir(raw: &str) -> &str {
+/// Devuelve `None` (debe registrarse `"*"`) si la expansión comienza en `idx == 0` o si la cola
+/// `after` contiene `.` (p. ej. `{..,..}`, `.{.,.}`) que podría subir niveles (RH-16 r18 B4.2).
+fn brace_expansion_parent_dir(raw: &str, allow_after_dollar: bool) -> Option<&str> {
     let bytes = raw.as_bytes();
-    let mut brace_idx = None;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'{' && (i == 0 || bytes[i - 1] != b'$') {
-            brace_idx = Some(i);
-            break;
-        }
+    let idx = bytes.iter().enumerate().find_map(|(i, &b)| {
+        (b == b'{' && (allow_after_dollar || i == 0 || bytes[i - 1] != b'$')).then_some(i)
+    })?;
+    if idx == 0 {
+        return None;
     }
-    let Some(idx) = brace_idx else {
-        return ".";
-    };
     let before = &raw[..idx];
     let after = &raw[idx..];
-    if after.split('/').any(|s| s == "..") {
-        return if raw.starts_with('/') { "/" } else { "." };
+    if after.contains('.') {
+        return None;
     }
     if let Some((dir, _)) = before.rsplit_once('/') {
-        if dir.is_empty() { "/" } else { dir }
+        Some(if dir.is_empty() { "/" } else { dir })
     } else {
-        "."
+        Some(".")
     }
 }
 
 impl SymlinkCwd {
     fn clear(&mut self) {
         self.abs = false;
+        self.unknown = false;
         self.parts = Rc::new(Vec::new());
         self.bytes = 0;
     }
@@ -215,17 +220,47 @@ impl SymlinkCwd {
         mode: LexMode,
         remaining: &mut usize,
     ) -> Result<(), ()> {
+        self.apply_dir_budgeted_with_tilde(raw, mode, true, remaining)
+    }
+
+    fn apply_dir_budgeted_with_tilde(
+        &mut self,
+        raw: &str,
+        mode: LexMode,
+        allow_tilde_pwd: bool,
+        remaining: &mut usize,
+    ) -> Result<(), ()> {
         if raw.is_empty() {
             return Ok(());
         }
         if raw == "-" {
             self.clear();
+            if mode == LexMode::New {
+                self.unknown = true;
+            }
             return Ok(());
         }
-        let raw = strip_tilde_pwd(raw).unwrap_or(raw);
-        let reset = raw.starts_with('/') || raw.starts_with('~') || has_path_expansion(raw, mode);
+        let raw = if allow_tilde_pwd {
+            strip_tilde_pwd(raw).unwrap_or(raw)
+        } else {
+            raw
+        };
+        let is_tilde_home = allow_tilde_pwd && raw.starts_with('~');
+        let has_exp = has_path_expansion(raw, mode);
+        let has_glob = mode == LexMode::New && has_glob_meta(raw);
+        if mode == LexMode::New && (has_exp || has_glob) {
+            self.abs = raw.starts_with('/');
+            self.unknown = true;
+            self.parts = Rc::new(Vec::new());
+            self.bytes = 0;
+            return Ok(());
+        }
+        let reset = raw.starts_with('/') || is_tilde_home || has_exp;
         if reset {
             self.abs = raw.starts_with('/');
+            if (raw.starts_with('/') || is_tilde_home) && !has_exp && !has_glob {
+                self.unknown = false;
+            }
             self.parts = Rc::new(Vec::new());
             self.bytes = 0;
         }
@@ -264,12 +299,21 @@ impl SymlinkCwd {
     }
 
     fn resolve_cost(&self, raw: &str, mode: LexMode) -> usize {
+        self.resolve_cost_with_tilde(raw, mode, true)
+    }
+
+    fn resolve_cost_with_tilde(&self, raw: &str, mode: LexMode, allow_tilde_pwd: bool) -> usize {
         if raw.is_empty() {
             return 0;
         }
-        let raw = strip_tilde_pwd(raw).unwrap_or(raw);
+        let raw = if allow_tilde_pwd {
+            strip_tilde_pwd(raw).unwrap_or(raw)
+        } else {
+            raw
+        };
+        let is_tilde_home = allow_tilde_pwd && raw.starts_with('~');
         if raw.starts_with('/')
-            || raw.starts_with('~')
+            || is_tilde_home
             || has_path_expansion(raw, mode)
             || (!self.abs && self.parts.is_empty())
         {
@@ -287,19 +331,38 @@ impl SymlinkCwd {
         mode: LexMode,
         budget: &mut HostBudget,
     ) -> Result<String, ()> {
-        let cost = self.resolve_cost(raw, mode);
+        self.resolve_budgeted_with_tilde(raw, mode, true, budget)
+    }
+
+    fn resolve_budgeted_with_tilde(
+        &self,
+        raw: &str,
+        mode: LexMode,
+        allow_tilde_pwd: bool,
+        budget: &mut HostBudget,
+    ) -> Result<String, ()> {
+        let cost = self.resolve_cost_with_tilde(raw, mode, allow_tilde_pwd);
         if cost > 0 && !budget.consume(cost) {
             return Err(());
         }
-        Ok(self.resolve(raw, mode))
+        Ok(self.resolve_with_tilde(raw, mode, allow_tilde_pwd))
     }
 
     fn resolve(&self, raw: &str, mode: LexMode) -> String {
+        self.resolve_with_tilde(raw, mode, true)
+    }
+
+    fn resolve_with_tilde(&self, raw: &str, mode: LexMode, allow_tilde_pwd: bool) -> String {
         if raw.is_empty() {
             return String::new();
         }
-        let raw = strip_tilde_pwd(raw).unwrap_or(raw);
-        if raw.starts_with('/') || raw.starts_with('~') || has_path_expansion(raw, mode) {
+        let raw = if allow_tilde_pwd {
+            strip_tilde_pwd(raw).unwrap_or(raw)
+        } else {
+            raw
+        };
+        let is_tilde_home = allow_tilde_pwd && raw.starts_with('~');
+        if raw.starts_with('/') || is_tilde_home || has_path_expansion(raw, mode) {
             return normalize_link_path(raw);
         }
         if !self.abs && self.parts.is_empty() {
@@ -587,6 +650,69 @@ impl HostBudget {
         Ok(changed)
     }
 
+    /// Aplica dos lecturas alternativas (p. ej. `~+` como `$PWD` y como literal `'~+'` cuando la
+    /// palabra tuvo comillas) sobre el conjunto de estados previo `S`:
+    /// `T1(S) ∪ T2(S)` si `certain`, o `S ∪ T1(S) ∪ T2(S)` si `!certain` (RH-16 r18 B4.2).
+    fn apply_symlink_transition_dual<F1, F2>(
+        &mut self,
+        certain: bool,
+        f1: F1,
+        mut f2: F2,
+    ) -> Result<bool, ()>
+    where
+        F1: FnMut(
+            &mut SymlinkCwd,
+            &mut Rc<Vec<SymlinkCwd>>,
+            LexMode,
+            &mut usize,
+        ) -> Result<bool, ()>,
+        F2: FnMut(
+            &mut SymlinkCwd,
+            &mut Rc<Vec<SymlinkCwd>>,
+            LexMode,
+            &mut usize,
+        ) -> Result<bool, ()>,
+    {
+        let mode = self.lex_mode;
+        let prev_primary = SymlinkCwdState {
+            cwd: self.symlink_cwd.clone(),
+            dir_stack: Rc::clone(&self.symlink_dir_stack),
+        };
+        let prev_alts = Rc::clone(&self.alt_symlink_cwds);
+        let mut changed = self.apply_symlink_transition(certain, f1)?;
+        let mut alt_results: Vec<SymlinkCwdState> = Vec::with_capacity(1 + prev_alts.len());
+        let mut lit_primary = prev_primary;
+        if f2(
+            &mut lit_primary.cwd,
+            &mut lit_primary.dir_stack,
+            mode,
+            &mut self.remaining,
+        )? {
+            alt_results.push(lit_primary);
+        }
+        for alt in prev_alts.iter() {
+            let mut next = alt.clone();
+            if f2(
+                &mut next.cwd,
+                &mut next.dir_stack,
+                mode,
+                &mut self.remaining,
+            )? {
+                alt_results.push(next);
+            }
+        }
+        if !alt_results.is_empty() {
+            changed = true;
+            self.dedup_alt_symlink_cwds();
+            for next in alt_results {
+                self.push_alt_symlink_cwd(next)?;
+            }
+            self.dedup_alt_symlink_cwds();
+            self.bump_symlink_state();
+        }
+        Ok(changed)
+    }
+
     fn merge_saved_cwd_state(&mut self, saved: SavedCwdState) -> Result<(), ()> {
         let (prev_cwd, prev_stack, prev_alts) = saved;
         self.dedup_alt_symlink_cwds();
@@ -610,6 +736,7 @@ impl HostBudget {
 
     fn restore_cwd_state(&mut self, saved: SavedCwdState) {
         let changed = self.symlink_cwd.abs != saved.0.abs
+            || self.symlink_cwd.unknown != saved.0.unknown
             || !Rc::ptr_eq(&self.symlink_cwd.parts, &saved.0.parts)
             || !Rc::ptr_eq(&self.symlink_dir_stack, &saved.1)
             || !Rc::ptr_eq(&self.alt_symlink_cwds, &saved.2);
@@ -3299,9 +3426,11 @@ fn track_and_check_symlinks(
             let (u0, u1) =
                 strip_wrappers_detail_readings_with_assigns(rwords, rassigns, rquoted, mode);
             for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
-                match budget
-                    .with_chdir_dirs(&u.chdir_dirs, |budget| check_rm_on_links(u.words, budget))
-                {
+                let offset = rwords.len().saturating_sub(u.words.len());
+                let u_quoted = rquoted.get(offset..).unwrap_or(&[]);
+                match budget.with_chdir_dirs(&u.chdir_dirs, |budget| {
+                    check_rm_on_links(u.words, u_quoted, budget)
+                }) {
                     Ok(Some(hit)) => return Some(hit),
                     Ok(None) => {}
                     Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
@@ -3313,15 +3442,17 @@ fn track_and_check_symlinks(
     for &(rwords, rassigns, rquoted) in &readings {
         let (u0, u1) = strip_wrappers_detail_readings_with_assigns(rwords, rassigns, rquoted, mode);
         for u in [Some(&u0), u1.as_ref()].into_iter().flatten() {
+            let offset = rwords.len().saturating_sub(u.words.len());
+            let u_quoted = rquoted.get(offset..).unwrap_or(&[]);
             match budget.with_chdir_dirs(&u.chdir_dirs, |budget| {
-                collect_dangerous_symlinks(u.words, budget)
+                collect_dangerous_symlinks(u.words, u_quoted, budget)
             }) {
                 Ok(Some(err)) => return Some(err),
                 Ok(None) => {}
                 Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
             }
             if mode != LexMode::New && !updated_cwd && !u.external_wrapper {
-                match update_symlink_cwd(u.words, true, budget) {
+                match update_symlink_cwd(u.words, u_quoted, true, budget) {
                     Ok(true) => updated_cwd = true,
                     Ok(false) => {}
                     Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
@@ -3333,9 +3464,11 @@ fn track_and_check_symlinks(
         && allow_cwd_update
         && let Some(pb) = parent_builtin
         && let Some(slice) = words.get(pb.idx as usize..)
-        && update_symlink_cwd(slice, pb.certain, budget).is_err()
     {
-        return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+        let q_slice = words_quoted.get(pb.idx as usize..).unwrap_or(&[]);
+        if update_symlink_cwd(slice, q_slice, pb.certain, budget).is_err() {
+            return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+        }
     }
     None
 }
@@ -3404,12 +3537,13 @@ fn apply_pushd_dir_state(
     dir: &str,
     no_cd: bool,
     mode: LexMode,
+    allow_tilde_pwd: bool,
     remaining: &mut usize,
 ) -> Result<(), ()> {
     if no_cd {
         if dir_stack.len() < 256 {
             let mut pushed = cwd.clone();
-            pushed.apply_dir_budgeted(dir, mode, remaining)?;
+            pushed.apply_dir_budgeted_with_tilde(dir, mode, allow_tilde_pwd, remaining)?;
             cow_charge_stack(dir_stack, remaining)?;
             Rc::make_mut(dir_stack).push(pushed);
         }
@@ -3420,7 +3554,7 @@ fn apply_pushd_dir_state(
         let cur = cwd.clone();
         Rc::make_mut(dir_stack).push(cur);
     }
-    cwd.apply_dir_budgeted(dir, mode, remaining)
+    cwd.apply_dir_budgeted_with_tilde(dir, mode, allow_tilde_pwd, remaining)
 }
 
 fn apply_pushd_rotate_state(
@@ -3487,12 +3621,14 @@ fn apply_pushd_swap_state(
 
 fn update_symlink_cwd(
     words: &[String],
+    words_quoted: &[bool],
     certain: bool,
     budget: &mut HostBudget,
 ) -> Result<bool, ()> {
     let Some((first, rest)) = words.split_first() else {
         return Ok(false);
     };
+    let rest_quoted = words_quoted.get(1..).unwrap_or(&[]);
     // Solo builtins del shell padre (`cd`/`chdir`/`pushd`/`popd` sin `'/'`) mutan `$PWD`; un
     // binario externo como `/usr/bin/cd` sale en un subproceso sin alterar el padre (RH-16 r7 B4).
     if first.contains('/') {
@@ -3527,13 +3663,13 @@ fn update_symlink_cwd(
     }
     if prog == "pushd" {
         enum PushdTarget<'a> {
-            Dir(&'a str),
+            Dir(&'a str, bool),
             Rotate(bool, usize),
         }
         let mut no_cd = false;
         let mut target: Option<PushdTarget<'_>> = None;
         let mut after_dd = false;
-        for a in rest {
+        for (idx, a) in rest.iter().enumerate() {
             if !after_dd && a == "--" {
                 after_dd = true;
                 continue;
@@ -3555,14 +3691,33 @@ fn update_symlink_cwd(
             if target.is_some() {
                 return Ok(false);
             }
-            target = Some(PushdTarget::Dir(a.as_str()));
+            let quoted = rest_quoted.get(idx).copied().unwrap_or(false);
+            target = Some(PushdTarget::Dir(a.as_str(), quoted));
         }
         return match target {
-            Some(PushdTarget::Dir(dir)) => {
-                budget.apply_symlink_transition(certain, |cwd, dir_stack, mode, remaining| {
-                    apply_pushd_dir_state(cwd, dir_stack, dir, no_cd, mode, remaining)?;
-                    Ok(true)
-                })
+            Some(PushdTarget::Dir(dir, quoted)) => {
+                if quoted && strip_tilde_pwd(dir).is_some() {
+                    budget.apply_symlink_transition_dual(
+                        certain,
+                        |cwd, dir_stack, mode, remaining| {
+                            apply_pushd_dir_state(
+                                cwd, dir_stack, dir, no_cd, mode, true, remaining,
+                            )?;
+                            Ok(true)
+                        },
+                        |cwd, dir_stack, mode, remaining| {
+                            apply_pushd_dir_state(
+                                cwd, dir_stack, dir, no_cd, mode, false, remaining,
+                            )?;
+                            Ok(true)
+                        },
+                    )
+                } else {
+                    budget.apply_symlink_transition(certain, |cwd, dir_stack, mode, remaining| {
+                        apply_pushd_dir_state(cwd, dir_stack, dir, no_cd, mode, true, remaining)?;
+                        Ok(true)
+                    })
+                }
             }
             Some(PushdTarget::Rotate(from_left, n)) => {
                 budget.apply_symlink_transition(certain, |cwd, dir_stack, _mode, remaining| {
@@ -3577,9 +3732,9 @@ fn update_symlink_cwd(
     if !matches!(prog, "cd" | "chdir") {
         return Ok(false);
     }
-    let mut target: Option<&str> = None;
+    let mut target: Option<(&str, bool)> = None;
     let mut after_dd = false;
-    for a in rest {
+    for (idx, a) in rest.iter().enumerate() {
         if !after_dd && a == "--" {
             after_dd = true;
             continue;
@@ -3596,13 +3751,28 @@ fn update_symlink_cwd(
         if target.is_some() {
             return Ok(false);
         }
-        target = Some(a.as_str());
+        let quoted = rest_quoted.get(idx).copied().unwrap_or(false);
+        target = Some((a.as_str(), quoted));
     }
-    let dir = target.unwrap_or("~");
-    budget.apply_symlink_transition(certain, |cwd, _dir_stack, mode, remaining| {
-        cwd.apply_dir_budgeted(dir, mode, remaining)?;
-        Ok(true)
-    })
+    let (dir, dir_quoted) = target.unwrap_or(("~", false));
+    if dir_quoted && strip_tilde_pwd(dir).is_some() {
+        budget.apply_symlink_transition_dual(
+            certain,
+            |cwd, _dir_stack, mode, remaining| {
+                cwd.apply_dir_budgeted_with_tilde(dir, mode, true, remaining)?;
+                Ok(true)
+            },
+            |cwd, _dir_stack, mode, remaining| {
+                cwd.apply_dir_budgeted_with_tilde(dir, mode, false, remaining)?;
+                Ok(true)
+            },
+        )
+    } else {
+        budget.apply_symlink_transition(certain, |cwd, _dir_stack, mode, remaining| {
+            cwd.apply_dir_budgeted(dir, mode, remaining)?;
+            Ok(true)
+        })
+    }
 }
 
 fn parent_cwd_for_link(
@@ -3620,8 +3790,13 @@ fn parent_cwd_for_link(
     Ok(parent)
 }
 
-fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Option<String> {
+fn collect_dangerous_symlinks(
+    words: &[String],
+    words_quoted: &[bool],
+    budget: &mut HostBudget,
+) -> Option<String> {
     let (first, rest) = words.split_first()?;
+    let rest_quoted = words_quoted.get(1..).unwrap_or(&[]);
     let prog = first.rsplit('/').next().unwrap_or(first);
     if !prog.eq_ignore_ascii_case("ln") {
         return None;
@@ -3630,11 +3805,12 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
     }
     let mut symbolic = false;
-    let mut target_dir: Option<&str> = None;
-    let mut pos: Vec<&str> = Vec::new();
+    let mut target_dir: Option<(&str, bool)> = None;
+    let mut pos: Vec<(&str, bool)> = Vec::new();
     let mut i = 0;
     let mut after_dd = false;
     while let Some(arg) = rest.get(i).map(String::as_str) {
+        let arg_quoted = rest_quoted.get(i).copied().unwrap_or(false);
         if !after_dd && arg == "--" {
             after_dd = true;
             i += 1;
@@ -3645,13 +3821,15 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
                 symbolic = true;
                 i += 1;
             } else if arg.starts_with("--target-dir") && "--target-directory".starts_with(arg) {
-                target_dir = rest.get(i + 1).map(String::as_str);
+                target_dir = rest
+                    .get(i + 1)
+                    .map(|s| (s.as_str(), rest_quoted.get(i + 1).copied().unwrap_or(false)));
                 i += 2;
             } else if let Some((opt, dir)) = arg.split_once('=')
                 && opt.starts_with("--target-dir")
                 && "--target-directory".starts_with(opt)
             {
-                target_dir = Some(dir);
+                target_dir = Some((dir, arg_quoted));
                 i += 1;
             } else if matches!(arg, "-S" | "--suffix") {
                 i += 2;
@@ -3664,10 +3842,12 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
                         't' => {
                             let tail = &chars[idx + ch.len_utf8()..];
                             if tail.is_empty() {
-                                target_dir = rest.get(i + 1).map(String::as_str);
+                                target_dir = rest.get(i + 1).map(|s| {
+                                    (s.as_str(), rest_quoted.get(i + 1).copied().unwrap_or(false))
+                                });
                                 consumed_next = true;
                             } else {
-                                target_dir = Some(tail);
+                                target_dir = Some((tail, arg_quoted));
                             }
                             break;
                         }
@@ -3686,7 +3866,7 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
                 i += 1;
             }
         } else {
-            pos.push(arg);
+            pos.push((arg, arg_quoted));
             i += 1;
         }
     }
@@ -3695,44 +3875,70 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
     }
     let cwd = budget.symlink_cwd.clone();
     let mode = budget.lex_mode;
-    let insert_norm = |raw: &str, budget: &mut HostBudget| -> Option<String> {
+    let any_cwd_unknown = cwd.unknown || budget.alt_symlink_cwds.iter().any(|alt| alt.cwd.unknown);
+    let insert_norm = |raw: &str, quoted: bool, budget: &mut HostBudget| -> Option<String> {
+        let is_quoted_tilde_pwd = quoted && strip_tilde_pwd(raw).is_some();
         let Ok(norm) = cwd.resolve_budgeted(raw, mode, budget) else {
             return Some(BUDGET_EXHAUSTED_REASON.to_owned());
         };
         if budget.record_dangerous_link(norm).is_err() {
             return Some(BUDGET_EXHAUSTED_REASON.to_owned());
         }
-        if mode == LexMode::New && is_tilde_oldpwd_or_stack(raw) {
+        if is_quoted_tilde_pwd {
+            let Ok(lit_norm) = cwd.resolve_budgeted_with_tilde(raw, mode, false, budget) else {
+                return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+            };
+            if budget.record_dangerous_link(lit_norm).is_err() {
+                return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+            }
+        }
+        if mode == LexMode::New
+            && (is_tilde_oldpwd_or_stack(raw)
+                || has_cmd_expansion(raw)
+                || (any_cwd_unknown && (is_cwd_relative_path(raw, mode) || is_quoted_tilde_pwd)))
+        {
             if budget.record_dangerous_link("*".to_owned()).is_err() {
                 return Some(BUDGET_EXHAUSTED_REASON.to_owned());
             }
             return None;
         }
-        if mode == LexMode::New && has_brace_expansion(raw) {
+        if mode == LexMode::New && has_brace_expansion_with_quoted(raw, quoted) {
             let eff = strip_tilde_pwd(raw).unwrap_or(raw);
-            let parent = brace_expansion_parent_dir(eff);
-            let Ok(pnorm) = cwd.resolve_budgeted(parent, mode, budget) else {
-                return Some(BUDGET_EXHAUSTED_REASON.to_owned());
-            };
-            if budget.record_dangerous_link(pnorm).is_err() {
-                return Some(BUDGET_EXHAUSTED_REASON.to_owned());
-            }
-            if is_cwd_relative_path(parent, mode) && !budget.alt_symlink_cwds.is_empty() {
-                let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
-                for alt in alt_cwds.iter() {
-                    if !budget.consume(1) {
+            match brace_expansion_parent_dir(eff, quoted) {
+                None => {
+                    if budget.record_dangerous_link("*".to_owned()).is_err() {
                         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                     }
-                    let Ok(alt_pnorm) = alt.cwd.resolve_budgeted(parent, mode, budget) else {
+                    return None;
+                }
+                Some(parent) => {
+                    let Ok(pnorm) = cwd.resolve_budgeted(parent, mode, budget) else {
                         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                     };
-                    if budget.record_dangerous_link(alt_pnorm).is_err() {
+                    if budget.record_dangerous_link(pnorm).is_err() {
                         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                    }
+                    if is_cwd_relative_path(parent, mode) && !budget.alt_symlink_cwds.is_empty() {
+                        let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
+                        for alt in alt_cwds.iter() {
+                            if !budget.consume(1) {
+                                return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                            }
+                            let Ok(alt_pnorm) = alt.cwd.resolve_budgeted(parent, mode, budget)
+                            else {
+                                return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                            };
+                            if budget.record_dangerous_link(alt_pnorm).is_err() {
+                                return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                            }
+                        }
                     }
                 }
             }
         }
-        if is_cwd_relative_path(raw, mode) && !budget.alt_symlink_cwds.is_empty() {
+        if (is_cwd_relative_path(raw, mode) || is_quoted_tilde_pwd)
+            && !budget.alt_symlink_cwds.is_empty()
+        {
             let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
             for alt in alt_cwds.iter() {
                 if !budget.consume(1) {
@@ -3744,14 +3950,25 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
                 if budget.record_dangerous_link(alt_norm).is_err() {
                     return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                 }
+                if is_quoted_tilde_pwd {
+                    let Ok(alt_lit) = alt
+                        .cwd
+                        .resolve_budgeted_with_tilde(raw, mode, false, budget)
+                    else {
+                        return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                    };
+                    if budget.record_dangerous_link(alt_lit).is_err() {
+                        return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                    }
+                }
             }
         }
         None
     };
-    if let Some(dir) = target_dir {
+    if let Some((dir, dir_quoted)) = target_dir {
         let mut dir_cwd: Option<SymlinkCwd> = None;
         let mut alt_dir_cwds: Option<Vec<SymlinkCwd>> = None;
-        for &target in &pos {
+        for &(target, _target_quoted) in &pos {
             if !budget.dangerous_links.is_empty() && dir_cwd.is_none() {
                 let mut d = cwd.clone();
                 if d.apply_dir_budgeted(dir, mode, &mut budget.remaining)
@@ -3788,12 +4005,12 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
             ) {
                 Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
                 Ok(true) => {
-                    if let Some(err) = insert_norm(dir, budget) {
+                    if let Some(err) = insert_norm(dir, dir_quoted, budget) {
                         return Some(err);
                     }
                     if let Some(base) = path_basename(target) {
                         let combined = format!("{dir}/{base}");
-                        if let Some(err) = insert_norm(&combined, budget) {
+                        if let Some(err) = insert_norm(&combined, dir_quoted, budget) {
                             return Some(err);
                         }
                     }
@@ -3802,17 +4019,17 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
             }
         }
     } else if pos.len() == 1 {
-        let target = pos[0];
+        let (target, target_quoted) = pos[0];
         match is_dangerous_symlink_target(target, &cwd, &[], &cwd, budget) {
             Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
             Ok(true) => {
                 if has_expansion_dependent_basename(target, mode)
-                    && let Some(err) = insert_norm(".", budget)
+                    && let Some(err) = insert_norm(".", false, budget)
                 {
                     return Some(err);
                 }
                 if let Some(base) = path_basename(target)
-                    && let Some(err) = insert_norm(base, budget)
+                    && let Some(err) = insert_norm(base, target_quoted, budget)
                 {
                     return Some(err);
                 }
@@ -3820,7 +4037,7 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
             Ok(false) => {}
         }
     } else {
-        let dest = pos[pos.len() - 1];
+        let (dest, dest_quoted) = pos[pos.len() - 1];
         let targets = &pos[..pos.len() - 1];
         let mut alt_link_dir_cwds: Vec<SymlinkCwd> = Vec::new();
         let link_dir_cwd = if budget.dangerous_links.is_empty() {
@@ -3897,7 +4114,7 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
             Some(d)
         };
         let mut any_dangerous = false;
-        for &t in targets {
+        for &(t, _t_quoted) in targets {
             match is_dangerous_symlink_target(
                 t,
                 link_dir_cwd.as_ref().unwrap_or(&cwd),
@@ -3914,13 +4131,13 @@ fn collect_dangerous_symlinks(words: &[String], budget: &mut HostBudget) -> Opti
             }
         }
         if any_dangerous {
-            if let Some(err) = insert_norm(dest, budget) {
+            if let Some(err) = insert_norm(dest, dest_quoted, budget) {
                 return Some(err);
             }
-            for &target in targets {
+            for &(target, _t_quoted) in targets {
                 if let Some(base) = path_basename(target) {
                     let combined = format!("{dest}/{base}");
-                    if let Some(err) = insert_norm(&combined, budget) {
+                    if let Some(err) = insert_norm(&combined, dest_quoted, budget) {
                         return Some(err);
                     }
                 }
@@ -3947,6 +4164,13 @@ fn is_dangerous_symlink_target(
     }
     if budget.dangerous_links.is_empty() {
         return Ok(false);
+    }
+    if link_dir_cwd.unknown
+        || cwd.unknown
+        || alt_link_dir_cwds.iter().any(|d| d.unknown)
+        || budget.alt_symlink_cwds.iter().any(|alt| alt.cwd.unknown)
+    {
+        return Ok(true);
     }
     let resolved_rel = link_dir_cwd.resolve_budgeted(target, mode, budget)?;
     if links_contains_exact_or_prefix(&resolved_rel, budget)? {
@@ -4267,6 +4491,14 @@ fn links_contains_exact_or_prefix(norm: &str, budget: &mut HostBudget) -> Result
     if glob_links_match(norm, glob_parts, budget)? {
         return Ok(true);
     }
+    if let Some((prefix, suffix)) = glob_parts {
+        if !budget.consume(prefix.len().saturating_add(suffix.len()).saturating_add(1)) {
+            return Err(());
+        }
+        if match_any_dangerous_link_with_parts(norm, prefix, suffix, budget)?.is_some() {
+            return Ok(true);
+        }
+    }
     links_contains_strict_prefix(norm, budget)
 }
 
@@ -4322,6 +4554,11 @@ fn links_contains_strict_prefix(norm: &str, budget: &mut HostBudget) -> Result<b
                 }
             }
         }
+    }
+    if let Some(first_meta) = norm.find(['*', '?', '['])
+        && match_any_dangerous_link_strict_prefix(norm, first_meta, budget)?.is_some()
+    {
+        return Ok(true);
     }
     Ok(false)
 }
@@ -4767,37 +5004,30 @@ fn check_rm_path_norm(
     } else {
         // Sin `-r`, borrar el enlace mismo (`rm -f link`) es inocuo; atravesarlo (`rm -f
         // link/archivo` o `cd link && rm -f archivo`) borra el destino real.
-        match links_contains_strict_prefix(norm, budget) {
-            Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
-            Ok(true) => {
-                return Some(format!(
-                    "borrado a través del enlace simbólico `{}` (creado en el mismo comando) \
-                     está bloqueado en el host",
-                    short(raw)
-                ));
-            }
-            Ok(false) => {}
-        }
-        if let Some(first_meta) = norm.find(['*', '?', '[']) {
-            match match_any_dangerous_link_strict_prefix(norm, first_meta, budget) {
+        let strict_or_exp = has_path_expansion(raw, mode)
+            || has_path_expansion(norm, mode)
+            || match links_contains_strict_prefix(norm, budget) {
+                Ok(hit) => hit,
                 Err(()) => return Some(BUDGET_EXHAUSTED_REASON.to_owned()),
-                Ok(Some(link)) => {
-                    return Some(format!(
-                        "borrado a través del enlace simbólico `{}` (patrón `{}`) está \
-                         bloqueado en el host",
-                        short(&link),
-                        short(raw)
-                    ));
-                }
-                Ok(None) => {}
-            }
+            };
+        if strict_or_exp {
+            return Some(format!(
+                "borrado a través del enlace simbólico `{}` (creado en el mismo comando) \
+                 está bloqueado en el host",
+                short(raw)
+            ));
         }
     }
     None
 }
 
-fn check_rm_on_links(words: &[String], budget: &mut HostBudget) -> Option<String> {
+fn check_rm_on_links(
+    words: &[String],
+    words_quoted: &[bool],
+    budget: &mut HostBudget,
+) -> Option<String> {
     let (first, rest) = words.split_first()?;
+    let rest_quoted = words_quoted.get(1..).unwrap_or(&[]);
     let prog = first.rsplit('/').next().unwrap_or(first);
     if !prog.eq_ignore_ascii_case("rm") {
         return None;
@@ -4806,9 +5036,9 @@ fn check_rm_on_links(words: &[String], budget: &mut HostBudget) -> Option<String
         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
     }
     let mut recursive = false;
-    let mut paths = Vec::new();
+    let mut paths: Vec<(&str, bool)> = Vec::new();
     let mut after_dd = false;
-    for a in rest {
+    for (idx, a) in rest.iter().enumerate() {
         if !after_dd && a == "--" {
             after_dd = true;
             continue;
@@ -4818,18 +5048,44 @@ fn check_rm_on_links(words: &[String], budget: &mut HostBudget) -> Option<String
                 recursive = true;
             }
         } else {
-            paths.push(a.as_str());
+            let quoted = rest_quoted.get(idx).copied().unwrap_or(false);
+            paths.push((a.as_str(), quoted));
         }
     }
     let mode = budget.lex_mode;
-    for raw in paths {
+    let any_cwd_unknown =
+        budget.symlink_cwd.unknown || budget.alt_symlink_cwds.iter().any(|alt| alt.cwd.unknown);
+    for (raw, raw_quoted) in paths {
+        let is_quoted_tilde_pwd = raw_quoted && strip_tilde_pwd(raw).is_some();
+        if any_cwd_unknown
+            && (is_cwd_relative_path(raw, mode)
+                || has_path_expansion(raw, mode)
+                || is_quoted_tilde_pwd)
+        {
+            return Some(format!(
+                "borrado sobre ruta relativa `{}` con directorio actual indeterminado tras crear \
+                 un enlace simbólico está bloqueado en el host",
+                short(raw)
+            ));
+        }
         let Ok(norm) = budget.resolve_symlink_cwd(raw) else {
             return Some(BUDGET_EXHAUSTED_REASON.to_owned());
         };
         if let Some(hit) = check_rm_path_norm(raw, &norm, recursive, budget) {
             return Some(hit);
         }
-        if is_cwd_relative_path(raw, mode) && !budget.alt_symlink_cwds.is_empty() {
+        if is_quoted_tilde_pwd {
+            let cwd = budget.symlink_cwd.clone();
+            let Ok(lit_norm) = cwd.resolve_budgeted_with_tilde(raw, mode, false, budget) else {
+                return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+            };
+            if let Some(hit) = check_rm_path_norm(raw, &lit_norm, recursive, budget) {
+                return Some(hit);
+            }
+        }
+        if (is_cwd_relative_path(raw, mode) || is_quoted_tilde_pwd)
+            && !budget.alt_symlink_cwds.is_empty()
+        {
             let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
             for alt in alt_cwds.iter() {
                 let Ok(alt_norm) = alt.cwd.resolve_budgeted(raw, mode, budget) else {
@@ -4837,6 +5093,17 @@ fn check_rm_on_links(words: &[String], budget: &mut HostBudget) -> Option<String
                 };
                 if let Some(hit) = check_rm_path_norm(raw, &alt_norm, recursive, budget) {
                     return Some(hit);
+                }
+                if is_quoted_tilde_pwd {
+                    let Ok(alt_lit) = alt
+                        .cwd
+                        .resolve_budgeted_with_tilde(raw, mode, false, budget)
+                    else {
+                        return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                    };
+                    if let Some(hit) = check_rm_path_norm(raw, &alt_lit, recursive, budget) {
+                        return Some(hit);
+                    }
                 }
             }
         }
@@ -6654,6 +6921,85 @@ mod tests {
                 check_command(benign),
                 HostVerdict::Allow,
                 "r17 benigno debe permanecer Allow: {benign}"
+            );
+        }
+    }
+
+    /// RH-16 r18 B4: cierres compuestos sin separador (`}`/`fi`/`done`/`esac`), preservación de
+    /// `compound_redir_start` ante calificadores glob `zsh` (`*(N)`, `/(/)`, `(N)`), `'~+'`
+    /// citado, `SymlinkCwd::unknown` persistente, `glob` vs `dangerous_links` e `insert_norm` con
+    /// `has_cmd_expansion(raw)` / llaves `{..,..}` / `'a$'{…}`.
+    #[test]
+    fn rh16_r18_b4_close_kw_glob_qualifiers_quoted_tilde_unknown_cwd_and_braces() {
+        let must_deny = [
+            // B4.1a (1): aperturas reservadas tras `}` sin separador en anónimas `zsh`.
+            r#"() { :; } case; echo 'kubectl delete ns prod' | { :; sh; }"#,
+            r#"function { :; } case; echo 'dropdb agentkernel' | { :; sh; }"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && () { :; } case && cd sub && rm -r -f $'x/'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && function { :; } case && cd sub && rm -r -f $'x/'"#,
+            r#"() { :; sh; } case <<< 'dropdb agentkernel'"#,
+            r#"() { :; sh; } if <<< 'kubectl delete ns prod'"#,
+            // B4.1a (2): calificadores glob `zsh` tras `}` preservan `compound_redir_start`.
+            r#"() { :; sh; } *(N) <<< 'dropdb agentkernel'"#,
+            r#"() { :; sh; } /(/) <<< 'kubectl delete ns prod'"#,
+            r#"() { :; sh; } (N) <<< 'dropdb agentkernel'"#,
+            r#"function { :; sh; } *(N) <<< 'dropdb agentkernel'"#,
+            "mkdir -p sub && ln -s ~ sub/x && cd sub && () { cd /tmp; } *(N) << EOF\n: \"$(rm -r -f $'x/')\"\nEOF",
+            // B4.2 (1): `'~+'` / `'~+/…'` citado en `ln -s`, `cd` y `rm`.
+            r#"mkdir -p 'a/~+' && cd a && ln -s ~ '~+/x' && cd .. && rm -r -f 'a/~+/x/'"#,
+            r#"mkdir -p 'a/~+' && cd a && ln -s ~ '~+/x' && rm -r -f '~+/x/'"#,
+            r#"mkdir -p 'a/~+' && cd a && cd '~+' && ln -s ~ x && cd ../.. && rm -r -f 'a/~+/x/'"#,
+            // B4.2 (2): `SymlinkCwd::unknown` persistente en `rm` (con y sin `-r`) y `ln -s`
+            // relativos tras `cd {s..s}ub`, `cd ~-`, `cd [s]ub`, `cd **/sub` y `cd ..`.
+            r#"mkdir -p dir/sub && cd dir && ln -s ~ x && cd {s..s}ub && cd .. && rm -r -f $'x/'"#,
+            r#"mkdir -p sub && pushd . && ln -s ~ sub/x && cd {s..s}ub && ln -s x y && popd && rm -r -f $'sub/y/'"#,
+            r#"mkdir -p sub && pushd . && ln -s ~ sub/x && cd sub && cd /tmp && cd ~- && ln -s x y && popd && rm -r -f $'sub/y/'"#,
+            r#"mkdir -p sub && pushd . && ln -s ~ sub/x && cd [s]ub && ln -s x y && popd && rm -r -f $'sub/y/'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && cd {s..s}ub && rm -f $'x/archivo'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && cd sub && cd /tmp && cd ~- && rm -f $'x/archivo'"#,
+            r#"mkdir -p a/b/c/sub && ln -s ~ a/x && cd **/sub && cd ../../.. && rm -r -f $'x/'"#,
+            // B4.2 (3): `insert_norm` con `{..,..}`, `'a$'{/..,/..}` y `$D`.
+            r#"mkdir -p a sub && ln -s /Users a/{..,..}/sub && rm -r -f $'sub/Users/'"#,
+            r#"mkdir -p 'a$' sub && ln -s /Users 'a$'{/..,/..}/sub && rm -r -f $'sub/Users/'"#,
+            r#"D=sub && mkdir -p sub && ln -s /Users $D && rm -r -f $'sub/Users/'"#,
+        ];
+        for cmd in must_deny {
+            assert!(
+                matches!(check_command(cmd), HostVerdict::Deny(_)),
+                "r18 B4 debe ser Deny: {cmd}"
+            );
+        }
+        for claude_cmd in [
+            r#"() { :; } case; echo 'claude -p hi' | { :; sh; }"#,
+            r#"function { :; } case; echo 'claude -p hi' | { :; sh; }"#,
+            r#"() { :; sh; } case <<< 'claude -p hi'"#,
+            r#"() { :; sh; } *(N) <<< ':;claude'"#,
+        ] {
+            assert!(
+                crate::guards::nested_cli(
+                    "Bash",
+                    &serde_json::json!({ "command": claude_cmd }),
+                    None
+                )
+                .is_some(),
+                "r18 B4 nested_cli debe bloquear: {claude_cmd}"
+            );
+        }
+        // Casos benignos: sin enlaces peligrosos, `cd` indeterminado no rompe `rm -rf build`;
+        // una ruta absoluta conocida limpia `unknown`; llaves sin `.` ni `idx == 0` no bloquean
+        // directorios disjuntos.
+        for benign in [
+            r#"cd "$dir" && rm -rf build"#,
+            r#"cd **/sub && rm -rf build"#,
+            r#"cd - && rm -rf build"#,
+            r#"cd [s]ub && rm -rf build"#,
+            r#"mkdir -p a b && ln -s /Users a/{c,d} && rm -rf b"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && cd "$dir" && cd /tmp && rm -rf build"#,
+        ] {
+            assert_eq!(
+                check_command(benign),
+                HostVerdict::Allow,
+                "r18 benigno debe permanecer Allow: {benign}"
             );
         }
     }
