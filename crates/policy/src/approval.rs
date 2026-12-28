@@ -27,6 +27,7 @@ fn destruction_targets(command: &str, mode: shell::LexMode) -> Option<Vec<String
                 let c = rules::classify_command_ctx_with_assigns(
                     &cmd.words,
                     &cmd.words_assign_kind,
+                    &cmd.words_quoted,
                     &cmd.redirects,
                     ctx,
                 );

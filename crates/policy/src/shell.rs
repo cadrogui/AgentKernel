@@ -111,6 +111,9 @@ pub(crate) struct DeferredScopeInfo {
     /// Verdadero si proviene de un comentario `# …` (no debe mutar el CWD ni siquiera dentro de
     /// su propio ámbito).
     pub(crate) from_comment: bool,
+    /// Identificador de pasada de `parse_new` (`0..8`) en la que se creó este ámbito diferido
+    /// (RH-16 r16 B4.2).
+    pub(crate) pass_id: u8,
 }
 
 /// Resultado de analizar un comando de shell.
@@ -184,6 +187,11 @@ pub(crate) struct SimpleCommand {
     /// Clasificación léxica de asignación para cada palabra en `words` (`LexMode::New`; vacío en
     /// `Legacy` o comandos sintéticos) (RH-16 r14 B4.2).
     pub(crate) words_assign_kind: Vec<AssignKind>,
+    /// Indicador por palabra de si tuvo comillas o barra invertida (`LexMode::New`; vacío en
+    /// `Legacy` o comandos sintéticos) (RH-16 r16 B4.1a).
+    pub(crate) words_quoted: Vec<bool>,
+    /// Identificador de pasada de `parse_new` (`0..8`) que emitió este comando (RH-16 r16 B4.2).
+    pub(crate) pass_id: u8,
 }
 
 impl SimpleCommand {
@@ -509,6 +517,7 @@ fn producer_command(cmd: &SimpleCommand) -> Option<(&str, &[String])> {
         return matches!(base, "echo" | "printf" | "cat").then_some((base, &[][..]));
     }
     let mut i = 0;
+    let mut no_unquoted_brace = false;
     while let Some(w) = words.get(i) {
         let s = w.as_str();
         if matches!(
@@ -542,17 +551,19 @@ fn producer_command(cmd: &SimpleCommand) -> Option<(&str, &[String])> {
             && words.get(i + 2).map(String::as_str) == Some("do")
         {
             i += 3;
-        } else if s == "function" {
+        } else if s == "function" && !cmd.words_quoted.get(i).copied().unwrap_or(false) {
             i += 1;
-            if words.get(i).is_some_and(|next| next != "{") {
+            let is_unquoted = |idx: usize| !cmd.words_quoted.get(idx).copied().unwrap_or(false);
+            if i < words.len() && !(words[i] == "{" && is_unquoted(i)) {
                 i += 1;
-                if let Some(rel) = words[i..].iter().position(|tok| {
-                    matches!(
-                        tok.as_str(),
-                        "{" | "if" | "while" | "until" | "for" | "select" | "case" | "[["
-                    )
-                }) {
-                    i += rel;
+                if !no_unquoted_brace {
+                    if let Some(rel) =
+                        (i..words.len()).position(|idx| words[idx] == "{" && is_unquoted(idx))
+                    {
+                        i += rel;
+                    } else {
+                        no_unquoted_brace = true;
+                    }
                 }
             }
         } else if s == "coproc" {
@@ -2019,26 +2030,35 @@ fn parse_new(src: &str) -> Parsed {
         .len()
         .saturating_mul(LEXER_BUDGET_MULTIPLIER)
         .max(LEXER_BUDGET_MIN);
-    // Máscara de 4 bits sobre `(dq_param, join_subscripts)` activadas en `ambiguous`:
-    // bit 0: `(false, false)`, bit 1: `(false, true)`, bit 2: `(true, false)`, bit 3: `(true, true)`.
-    // Máximo estricto de 4 pasadas compartiendo `&mut budget` mientras `!truncated`.
+    // Máscara de 8 bits sobre `(dq_param, join_subscripts, bash_brace_func)` activadas en
+    // `ambiguous`: bit `b = (dq as u8)<<2 | (sub as u8)<<1 | (bbf as u8)` (RH-16 r15/r16).
+    // Máximo estricto de 8 pasadas compartiendo `&mut budget` mientras `!truncated`.
     let mut ran: u8 = 0;
     loop {
-        let next = if ran & 1 == 0 {
-            Some((false, false, 0u8))
-        } else if !truncated && ambiguous.subscript && (ran & (1 << 1)) == 0 {
-            Some((false, true, 1u8))
-        } else if !truncated && ambiguous.dq_param && (ran & (1 << 2)) == 0 {
-            Some((true, false, 2u8))
-        } else if !truncated && ambiguous.dq_param && ambiguous.subscript && (ran & (1 << 3)) == 0 {
-            Some((true, true, 3u8))
-        } else {
-            None
-        };
-        let Some((dq_param, join_subscripts, bit)) = next else {
+        let next = (0u8..8).find(|&bit| {
+            if (ran & (1 << bit)) != 0 {
+                return false;
+            }
+            if bit == 0 {
+                return true;
+            }
+            if truncated {
+                return false;
+            }
+            let need_bbf = (bit & 1) != 0;
+            let need_sub = (bit & 2) != 0;
+            let need_dq = (bit & 4) != 0;
+            (!need_bbf || ambiguous.bash_brace_func)
+                && (!need_sub || ambiguous.subscript)
+                && (!need_dq || ambiguous.dq_param)
+        });
+        let Some(bit) = next else {
             break;
         };
         ran |= 1 << bit;
+        let bash_brace_func = (bit & 1) != 0;
+        let join_subscripts = (bit & 2) != 0;
+        let dq_param = (bit & 4) != 0;
         let root_cmds_so_far = if bit == 0 {
             0
         } else {
@@ -2053,6 +2073,8 @@ fn parse_new(src: &str) -> Parsed {
             true,
             dq_param,
             join_subscripts,
+            bash_brace_func,
+            bit,
             &mut truncated,
             &mut ambiguous,
             &mut budget,
@@ -2263,6 +2285,8 @@ fn legacy_split_into(
                         deferred_scope: None,
                         parent_builtin: None,
                         words_assign_kind: Vec::new(),
+                        words_quoted: Vec::new(),
+                        pass_id: 0,
                     });
                 }
                 i += 1;
@@ -2340,6 +2364,8 @@ fn legacy_split_into(
             deferred_scope: None,
             parent_builtin: None,
             words_assign_kind: Vec::new(),
+            words_quoted: Vec::new(),
+            pass_id: 0,
         });
     }
 }
@@ -2440,12 +2466,16 @@ struct AmbigFlags {
     dq_param: bool,
     /// Apareció espacio/metacaracter dentro de `IDENT[…]` con `]=`/`]+=` posterior (`bash` vs `zsh`).
     subscript: bool,
+    /// Apareció `function {` sin comillas: en `zsh` abre función anónima (`Brace` sin aislar
+    /// CWD), mientras que en `bash` define la función `{` (cuyo cuerpo `{ … }` o `\n{ … }` sí
+    /// aísla CWD y tiene 1 llave menos de profundidad) (RH-16 r16 B4.1a).
+    bash_brace_func: bool,
 }
 
 impl AmbigFlags {
     #[inline]
     fn any(self) -> bool {
-        self.dq_param || self.subscript
+        self.dq_param || self.subscript || self.bash_brace_func
     }
 }
 
@@ -2646,6 +2676,8 @@ struct ScopeCmdMeta {
     in_joined_subscript: bool,
     words_assign_kind: Vec<AssignKind>,
     first_redir_word_idx: Option<usize>,
+    saw_function_brace: bool,
+    compound_herestring_spans: Vec<(usize, usize)>,
 }
 
 impl ScopeCmdMeta {
@@ -2914,6 +2946,7 @@ impl PipeArena {
         before_cmd_idx: u32,
         order_key: i32,
         from_comment: bool,
+        pass_id: u8,
     ) -> u32 {
         let id = u32::try_from(self.deferred_scopes.len()).unwrap_or(u32::MAX);
         self.deferred_scopes.push(DeferredScopeInfo {
@@ -2921,6 +2954,7 @@ impl PipeArena {
             before_cmd_idx,
             order_key,
             from_comment,
+            pass_id,
         });
         id
     }
@@ -3196,6 +3230,11 @@ struct Lexer<'a> {
     /// Cuando es verdadero, mantiene unidas las asignaciones con subíndice `IDENT[sub][+]=…` que
     /// contienen espacios o metacaracteres (lectura de `bash` frente a la partida de `zsh`).
     join_subscripts: bool,
+    /// Cuando es verdadero, `function {` interpreta `{` como nombre de función (lectura de `bash`)
+    /// en lugar de función anónima de `zsh` (RH-16 r16 B4.1a).
+    bash_brace_func: bool,
+    /// Identificador de pasada de `parse_new` (`0..8`) (RH-16 r16 B4.2).
+    pass_id: u8,
     truncated: &'a mut bool,
     ambiguous: &'a mut AmbigFlags,
     budget: &'a mut usize,
@@ -3233,6 +3272,8 @@ impl<'a> Lexer<'a> {
         comments_enabled: bool,
         single_quote_in_dq_param: bool,
         join_subscripts: bool,
+        bash_brace_func: bool,
+        pass_id: u8,
         truncated: &'a mut bool,
         ambiguous: &'a mut AmbigFlags,
         budget: &'a mut usize,
@@ -3247,6 +3288,8 @@ impl<'a> Lexer<'a> {
             comments_enabled,
             single_quote_in_dq_param,
             join_subscripts,
+            bash_brace_func,
+            pass_id,
             truncated,
             ambiguous,
             budget,
@@ -3557,11 +3600,13 @@ impl<'a> Lexer<'a> {
         let mut last_closed_group: Option<usize> = None;
         // Metadatos del comando en curso y del compuesto recién cerrado (RH-16 r8/r9/r12 B4).
         let mut compound_redir_start = ScopeCmdMeta::new(self.arena.closed_cwd_gids.len());
+        let bash_brace_func = self.bash_brace_func;
+        let pass_id = self.pass_id;
         // Cursores incrementales monotónicos para `is_at_cmd_pos` (flujo) e
         // `is_at_cmd_pos_for_group` (marcos de anotación), reiniciados al vaciar `words` en
         // `flush_cmd`.
-        let mut flow_cmd_pos = CmdPosCursor::default();
-        let mut group_cmd_pos = CmdPosCursor::default();
+        let mut flow_cmd_pos = CmdPosCursor::new(bash_brace_func);
+        let mut group_cmd_pos = CmdPosCursor::new(bash_brace_func);
         let mut case_header_cmd = false;
         let mut pending_func_def = false;
         let mut pending_func_rparen = false;
@@ -3693,9 +3738,16 @@ impl<'a> Lexer<'a> {
                                 compound_redir_start.redir_pending_func_def = false;
                             }
                             Some(b'{') if w == "{" => {
-                                let bash_brace_fn =
-                                    is_bash_brace_func_header(words, words_quoted, redirects);
-                                if bash_brace_fn
+                                let zsh_anon_fn = !bash_brace_func
+                                    && group_cmd_pos.is_at_bare_function_kw(
+                                        words,
+                                        words_quoted,
+                                        redirects,
+                                    );
+                                if zsh_anon_fn {
+                                    compound_redir_start.saw_function_brace = true;
+                                }
+                                if zsh_anon_fn
                                     || group_cmd_pos.is_at_cmd_pos_for_group(
                                         words,
                                         words_quoted,
@@ -3703,9 +3755,9 @@ impl<'a> Lexer<'a> {
                                         true,
                                     )
                                 {
-                                    let is_func_body = bash_brace_fn
-                                        || compound_redir_start.redir_pending_func_def
-                                        || group_cmd_pos.after_func_header;
+                                    let is_func_body = !zsh_anon_fn
+                                        && (compound_redir_start.redir_pending_func_def
+                                            || group_cmd_pos.after_func_header);
                                     let isolated_cwd =
                                         is_func_body || has_coproc_header_tail(words, words_quoted);
                                     compound_redir_start.open_redir_weak(
@@ -3914,15 +3966,28 @@ impl<'a> Lexer<'a> {
                             *pending_func_def = false;
                         }
                         Some(b'{') if w == "{" => {
-                            let bash_brace_fn =
-                                is_bash_brace_func_header(words, words_quoted, redirects);
-                            if bash_brace_fn
+                            let zsh_anon_flow = !bash_brace_func
+                                && flow_cmd_pos.is_at_bare_function_kw_flow(
+                                    words,
+                                    words_quoted,
+                                    redirects,
+                                );
+                            let zsh_anon_group = !bash_brace_func
+                                && group_cmd_pos.is_at_bare_function_kw(
+                                    words,
+                                    words_quoted,
+                                    redirects,
+                                );
+                            if zsh_anon_flow || zsh_anon_group {
+                                compound_redir_start.saw_function_brace = true;
+                            }
+                            if zsh_anon_flow
                                 || flow_cmd_pos.is_at_cmd_pos(words, words_quoted, redirects)
                             {
                                 brace_starts.push(scope_cmds_len);
                             }
                             if !*in_double_bracket
-                                && (bash_brace_fn
+                                && (zsh_anon_group
                                     || group_cmd_pos.is_at_cmd_pos_for_group(
                                         words,
                                         words_quoted,
@@ -3930,9 +3995,8 @@ impl<'a> Lexer<'a> {
                                         true,
                                     ))
                             {
-                                let is_func_body = bash_brace_fn
-                                    || *pending_func_def
-                                    || group_cmd_pos.after_func_header;
+                                let is_func_body = !zsh_anon_group
+                                    && (*pending_func_def || group_cmd_pos.after_func_header);
                                 let kind = if is_func_body {
                                     GroupKind::Function
                                 } else {
@@ -4141,7 +4205,7 @@ impl<'a> Lexer<'a> {
                 let syntax_only = force_syntax_only
                     || in_case_non_body
                     || *case_header_cmd
-                    || is_syntax_only_cmd(words, words_quoted);
+                    || is_syntax_only_cmd(words, words_quoted, bash_brace_func);
                 let (group, stage) = if syntax_only {
                     (None, None)
                 } else {
@@ -4167,6 +4231,7 @@ impl<'a> Lexer<'a> {
                         words_quoted,
                         &compound_redir_start.words_assign_kind,
                         compound_redir_start.first_redir_word_idx,
+                        bash_brace_func,
                     )
                 };
                 if let Some(ref mut pb) = parent_builtin
@@ -4178,7 +4243,7 @@ impl<'a> Lexer<'a> {
                     compound_redir_start.mark_redir_stage_item();
                 }
                 let cwd_group = compound_redir_start.current_cwd_group();
-                words_quoted.clear();
+                let cmd_words_quoted = std::mem::take(words_quoted);
                 let words_assign_kind = std::mem::take(&mut compound_redir_start.words_assign_kind);
                 compound_redir_start.first_redir_word_idx = None;
                 if flow_cmd_pos.idx != 0
@@ -4187,7 +4252,7 @@ impl<'a> Lexer<'a> {
                     || flow_cmd_pos.after_func_header
                     || flow_cmd_pos.dead
                 {
-                    *flow_cmd_pos = CmdPosCursor::DEFAULT;
+                    *flow_cmd_pos = CmdPosCursor::new(bash_brace_func);
                 }
                 if group_cmd_pos.idx != 0
                     || group_cmd_pos.in_time_opts
@@ -4195,7 +4260,7 @@ impl<'a> Lexer<'a> {
                     || group_cmd_pos.after_func_header
                     || group_cmd_pos.dead
                 {
-                    *group_cmd_pos = CmdPosCursor::DEFAULT;
+                    *group_cmd_pos = CmdPosCursor::new(bash_brace_func);
                 }
                 top.in_and_or_cont = false;
                 if let Some(rf) = compound_redir_start.redir_frames.last_mut() {
@@ -4216,7 +4281,21 @@ impl<'a> Lexer<'a> {
                     deferred_scope: None,
                     parent_builtin,
                     words_assign_kind,
+                    words_quoted: cmd_words_quoted,
+                    pass_id,
                 });
+                if let Some((start_idx, _)) = compound_redir_start.compound_redir_start
+                    && start_idx < idx
+                    && scope_cmds[idx].redirects.iter().any(|r| {
+                        r.op == RedirectOp::HereString
+                            && !r.synthetic
+                            && r.fd.as_deref().is_none_or(|f| f == "0")
+                    })
+                {
+                    compound_redir_start
+                        .compound_herestring_spans
+                        .push((start_idx, idx));
+                }
                 let (heredoc_before_idx, heredoc_order) = compound_redir_start.redir_target(idx);
                 for ph in &mut pending_heredocs[*pending_heredoc_assigned..] {
                     ph.cmd_idx = Some(idx);
@@ -4872,49 +4951,47 @@ impl<'a> Lexer<'a> {
                         .last()
                         .is_some_and(|&idx| frames[idx].in_case_non_body());
                     // Encabezado de función `[nombre]+ ()` (incl. nombres citados `'f'()`,
-                    // `"f"()`, `\f()`, nombres terminados en `+`/`!`/`?`/`*`/`@` como `f+()`, y
-                    // listas `f g()` de `zsh`) o `function [nombre]+ ()`: no apila una subshell
-                    // vacía y marca el cuerpo siguiente como función (RH-16 r13/r14 B4.1a).
+                    // `"f"()`, `\f()`, palabras con `=` no-asignación `1=2()` / `a-b=c()`, y
+                    // listas `f1 f2…()` con cualquier 2.º+ token no vacío) o `function [nombre]+ ()`:
+                    // no apila una subshell vacía y marca el cuerpo siguiente como función
+                    // (RH-16 r13/r14/r16 B4.1a).
                     let func_parens_shape =
                         redirects.is_empty() && self.peek_empty_parens() && !words.is_empty() && {
-                            let mut name_start = words.len();
-                            while name_start > 0
-                                && is_valid_func_name_word(
-                                    &words[name_start - 1],
-                                    words_quoted[name_start - 1],
-                                )
-                            {
-                                name_start -= 1;
-                            }
-                            let by_kw_with_reserved = name_start >= 2
-                                && !words_quoted[name_start - 2]
-                                && words[name_start - 2] == "function"
-                                && (words_quoted[name_start - 1]
-                                    || (!words[name_start - 1].is_empty()
-                                        && !words[name_start - 1].contains('=')))
-                                && is_at_cmd_pos_for_group(
-                                    &words[..name_start - 2],
-                                    &words_quoted[..name_start - 2],
-                                    &redirects,
-                                    false,
-                                );
-                            let by_plain_or_kw = name_start < words.len() && {
-                                let prefix_end = if name_start > 0
-                                    && !words_quoted[name_start - 1]
-                                    && words[name_start - 1] == "function"
+                            let at_cmd_pos = group_cmd_pos.is_at_cmd_pos_for_group(
+                                &words,
+                                &words_quoted,
+                                &redirects,
+                                false,
+                            );
+                            if at_cmd_pos && group_cmd_pos.after_func_header {
+                                true
+                            } else {
+                                let split = if group_cmd_pos.dead {
+                                    Some(group_cmd_pos.idx).filter(|&i| i < words.len())
+                                } else if group_cmd_pos.idx < words.len() {
+                                    Some(group_cmd_pos.idx)
+                                } else if words.last().is_some_and(|w| w == "time")
+                                    && !words_quoted.last().copied().unwrap_or(false)
                                 {
-                                    name_start - 1
+                                    Some(words.len() - 1)
                                 } else {
-                                    name_start
+                                    None
                                 };
-                                is_at_cmd_pos_for_group(
-                                    &words[..prefix_end],
-                                    &words_quoted[..prefix_end],
-                                    &redirects,
-                                    false,
-                                )
-                            };
-                            by_plain_or_kw || by_kw_with_reserved
+                                split.is_some_and(|s| {
+                                    let first_quoted = words_quoted[s];
+                                    let first_assign = compound_redir_start
+                                        .words_assign_kind
+                                        .get(s)
+                                        .copied()
+                                        .unwrap_or(AssignKind::None);
+                                    let first_ok = first_quoted
+                                        || (first_assign == AssignKind::None
+                                            && is_valid_first_plain_func_name(&words[s]));
+                                    first_ok
+                                        && (s + 1..words.len())
+                                            .all(|k| words_quoted[k] || !words[k].is_empty())
+                                })
+                            }
                         };
                     let redir_is_func_parens = func_parens_shape
                         && !compound_redir_start.in_non_compound_ctx()
@@ -5429,6 +5506,10 @@ impl<'a> Lexer<'a> {
             );
         }
 
+        if compound_redir_start.saw_function_brace {
+            self.ambiguous.bash_brace_func = true;
+        }
+
         // Registrar rangos de marcos abiertos al terminar el ámbito y ampliar `piped_to_next` con
         // el grafo de etapas y grupos (sin retirar la base de `is_pipe`/`brace_starts`/
         // `last_closed_group`: solo agrega `|=`).
@@ -5486,6 +5567,50 @@ impl<'a> Lexer<'a> {
                         cmd.piped_to_next = true;
                     }
                 }
+            }
+        }
+
+        for (start_idx, close_idx) in compound_redir_start.compound_herestring_spans {
+            let here_strings: Vec<String> = scope_cmds[close_idx]
+                .redirects
+                .iter()
+                .filter(|r| {
+                    r.op == RedirectOp::HereString
+                        && !r.synthetic
+                        && r.fd.as_deref().is_none_or(|f| f == "0")
+                })
+                .map(|r| r.target.clone())
+                .collect();
+            if here_strings.is_empty() {
+                continue;
+            }
+            for cmd in &mut scope_cmds[start_idx..close_idx] {
+                for text in &here_strings {
+                    if !self.charge(text.len().saturating_add(16)) {
+                        break;
+                    }
+                    if !cmd
+                        .redirects
+                        .iter()
+                        .any(|r| r.op == RedirectOp::HereString && r.target == *text)
+                    {
+                        cmd.redirects.push(Redirect {
+                            fd: None,
+                            op: RedirectOp::HereString,
+                            target: text.clone(),
+                            heredoc: None,
+                            synthetic: true,
+                            exact_only: true,
+                            process_sub: false,
+                        });
+                    }
+                }
+                if *self.truncated {
+                    break;
+                }
+            }
+            if *self.truncated {
+                break;
             }
         }
 
@@ -6132,6 +6257,7 @@ impl<'a> Lexer<'a> {
             self.scope_cmd_count,
             self.scope_redir_order,
             self.in_comment,
+            self.pass_id,
         );
         let saved_depth = self.depth;
         let saved_comments = self.comments_enabled;
@@ -6207,6 +6333,7 @@ impl<'a> Lexer<'a> {
             self.scope_cmd_count,
             self.scope_redir_order,
             self.in_comment,
+            self.pass_id,
         );
         let mut sub = Lexer::new(
             &inner,
@@ -6214,6 +6341,8 @@ impl<'a> Lexer<'a> {
             true,
             self.single_quote_in_dq_param,
             self.join_subscripts,
+            self.bash_brace_func,
+            self.pass_id,
             self.truncated,
             self.ambiguous,
             self.budget,
@@ -6507,6 +6636,7 @@ impl<'a> Lexer<'a> {
                     before_idx,
                     ph.order_key,
                     false,
+                    self.pass_id,
                 );
                 let mut sub = Lexer::new(
                     &body,
@@ -6514,6 +6644,8 @@ impl<'a> Lexer<'a> {
                     true,
                     self.single_quote_in_dq_param,
                     self.join_subscripts,
+                    self.bash_brace_func,
+                    self.pass_id,
                     self.truncated,
                     self.ambiguous,
                     self.budget,
@@ -6531,6 +6663,7 @@ impl<'a> Lexer<'a> {
                     before_idx,
                     ph.order_key,
                     false,
+                    self.pass_id,
                 );
                 let mut sub = Lexer::new(
                     &body,
@@ -6538,6 +6671,8 @@ impl<'a> Lexer<'a> {
                     false,
                     self.single_quote_in_dq_param,
                     self.join_subscripts,
+                    self.bash_brace_func,
+                    self.pass_id,
                     self.truncated,
                     self.ambiguous,
                     self.budget,
@@ -6557,6 +6692,8 @@ impl<'a> Lexer<'a> {
                     true,
                     self.single_quote_in_dq_param,
                     self.join_subscripts,
+                    self.bash_brace_func,
+                    self.pass_id,
                     self.truncated,
                     self.ambiguous,
                     self.budget,
@@ -6745,13 +6882,11 @@ pub(crate) fn is_shell_ident(word: &str) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn is_valid_func_name_word(word: &str, quoted: bool) -> bool {
-    quoted || is_valid_func_name(word)
-}
-
-fn is_valid_func_name(word: &str) -> bool {
+/// Verdadero si `word` sin comillas y con `AssignKind::None` puede ser el primer nombre de una
+/// función `nombre … ()` (sin palabra clave `function`): acepta palabras con `=` no-asignación
+/// (`1=2()`, `a-b=c()`) y rechaza palabras reservadas que inician compuestos (RH-16 r16 B4.1a).
+fn is_valid_first_plain_func_name(word: &str) -> bool {
     !word.is_empty()
-        && !word.contains('=')
         && !matches!(
             word,
             "if" | "then"
@@ -6774,32 +6909,17 @@ fn is_valid_func_name(word: &str) -> bool {
         )
 }
 
-/// Verdadero si `word` puede ser el primer nombre tras la palabra clave `function`: acepta
-/// cualquier palabra citada y palabras reservadas del shell, salvo `{` sin comillas (que en `zsh`
-/// abre una función anónima `function { …; }`).
-fn is_valid_first_func_name_after_kw(word: &str, quoted: bool) -> bool {
-    quoted || (!word.is_empty() && !word.contains('=') && word != "{")
+/// Verdadero si `word` puede aparecer como 2.º+ nombre (o 1.º en modo `zsh`) tras la palabra clave
+/// `function`: acepta cualquier token citado o no vacío salvo `{` sin comillas (RH-16 r16 B4.1a).
+fn is_valid_func_name_after_kw(word: &str, quoted: bool) -> bool {
+    quoted || (!word.is_empty() && word != "{")
 }
 
-/// Verdadero si `words` termina en `function {` sin comillas en posición de comando: en `bash`,
-/// `function { { …; }` define la función llamada `{` con cuerpo `{ …; }`.
-fn is_bash_brace_func_header(
-    words: &[String],
-    words_quoted: &[bool],
-    redirects: &[Redirect],
-) -> bool {
-    let len = words.len();
-    len >= 2
-        && words[len - 1] == "{"
-        && !words_quoted.get(len - 1).copied().unwrap_or(false)
-        && words[len - 2] == "function"
-        && !words_quoted.get(len - 2).copied().unwrap_or(false)
-        && is_at_cmd_pos_for_group(
-            &words[..len - 2],
-            &words_quoted[..len - 2],
-            redirects,
-            false,
-        )
+/// Verdadero si `word` puede ser el primer nombre tras `function`: en lectura `bash`
+/// (`bash_brace_func = true`) acepta también `{` sin comillas como nombre de función; en lectura
+/// `zsh` (`false`), `{` sin comillas abre una función anónima `function { …; }`.
+fn is_valid_first_func_name_after_kw(word: &str, quoted: bool, bash_brace_func: bool) -> bool {
+    quoted || (!word.is_empty() && (bash_brace_func || word != "{"))
 }
 
 /// Cursor incremental monotónico para consultar `is_at_cmd_pos` o `is_at_cmd_pos_for_group` en
@@ -6816,16 +6936,21 @@ struct CmdPosCursor {
     in_func_names: bool,
     after_func_header: bool,
     dead: bool,
+    bash_brace_func: bool,
 }
 
 impl CmdPosCursor {
-    const DEFAULT: Self = Self {
-        idx: 0,
-        in_time_opts: false,
-        in_func_names: false,
-        after_func_header: false,
-        dead: false,
-    };
+    #[inline]
+    const fn new(bash_brace_func: bool) -> Self {
+        Self {
+            idx: 0,
+            in_time_opts: false,
+            in_func_names: false,
+            after_func_header: false,
+            dead: false,
+            bash_brace_func,
+        }
+    }
 
     #[inline]
     fn advance_time_opts(&mut self, words: &[String], words_quoted: &[bool]) {
@@ -6853,13 +6978,45 @@ impl CmdPosCursor {
     fn advance_func_names(&mut self, words: &[String], words_quoted: &[bool]) {
         while self.idx < words.len() {
             let quoted = words_quoted.get(self.idx).copied().unwrap_or(false);
-            if is_valid_func_name_word(&words[self.idx], quoted) {
+            if is_valid_func_name_after_kw(&words[self.idx], quoted) {
                 self.idx += 1;
             } else {
                 self.in_func_names = false;
                 break;
             }
         }
+    }
+
+    fn is_at_bare_function_kw_flow(
+        &mut self,
+        words: &[String],
+        words_quoted: &[bool],
+        redirects: &[Redirect],
+    ) -> bool {
+        if self.is_at_cmd_pos(words, words_quoted, redirects) {
+            return false;
+        }
+        !self.dead
+            && redirects.is_empty()
+            && self.idx + 1 == words.len()
+            && !words_quoted.get(self.idx).copied().unwrap_or(false)
+            && words[self.idx] == "function"
+    }
+
+    fn is_at_bare_function_kw(
+        &mut self,
+        words: &[String],
+        words_quoted: &[bool],
+        redirects: &[Redirect],
+    ) -> bool {
+        if self.is_at_cmd_pos_for_group(words, words_quoted, redirects, false) {
+            return false;
+        }
+        !self.dead
+            && redirects.is_empty()
+            && self.idx + 1 == words.len()
+            && !words_quoted.get(self.idx).copied().unwrap_or(false)
+            && words[self.idx] == "function"
     }
 
     fn is_at_cmd_pos(
@@ -6911,9 +7068,17 @@ impl CmdPosCursor {
                 }
                 "function" => {
                     if self.idx + 1 < words.len() {
-                        if is_valid_first_func_name_after_kw(
+                        if !self.bash_brace_func
+                            && is_unquoted(self.idx + 1)
+                            && words[self.idx + 1] == "{"
+                        {
+                            self.idx += 2;
+                            self.after_func_header = false;
+                            self.in_func_names = false;
+                        } else if is_valid_first_func_name_after_kw(
                             &words[self.idx + 1],
                             !is_unquoted(self.idx + 1),
+                            self.bash_brace_func,
                         ) {
                             self.idx += 2;
                             self.in_func_names = true;
@@ -6942,6 +7107,7 @@ impl CmdPosCursor {
                             &words[self.idx..],
                             &words_quoted[self.idx..],
                             redirects,
+                            self.bash_brace_func,
                         );
                     }
                 }
@@ -7005,9 +7171,17 @@ impl CmdPosCursor {
                 }
                 "function" => {
                     if self.idx + 1 < words.len() {
-                        if is_valid_first_func_name_after_kw(
+                        if !self.bash_brace_func
+                            && is_unquoted(self.idx + 1)
+                            && words[self.idx + 1] == "{"
+                        {
+                            self.idx += 2;
+                            self.after_func_header = false;
+                            self.in_func_names = false;
+                        } else if is_valid_first_func_name_after_kw(
                             &words[self.idx + 1],
                             !is_unquoted(self.idx + 1),
+                            self.bash_brace_func,
                         ) {
                             self.idx += 2;
                             self.in_func_names = true;
@@ -7044,6 +7218,7 @@ impl CmdPosCursor {
                             &words_quoted[self.idx..],
                             redirects,
                             incoming_opens_group,
+                            self.bash_brace_func,
                         );
                     }
                 }
@@ -7084,6 +7259,7 @@ fn is_after_function_header(
     words: &[String],
     words_quoted: &[bool],
     redirects: &[Redirect],
+    bash_brace_func: bool,
 ) -> bool {
     if !redirects.is_empty() {
         return false;
@@ -7127,11 +7303,26 @@ fn is_after_function_header(
                 }
             }
             "function" => {
+                if !bash_brace_func
+                    && i + 1 < words.len()
+                    && is_unquoted(i + 1)
+                    && words[i + 1] == "{"
+                {
+                    i += 2;
+                    after_func = false;
+                    continue;
+                }
                 let mut j = i + 1;
-                if j < words.len() && is_valid_first_func_name_after_kw(&words[j], !is_unquoted(j))
+                if j < words.len()
+                    && is_valid_first_func_name_after_kw(
+                        &words[j],
+                        !is_unquoted(j),
+                        bash_brace_func,
+                    )
                 {
                     j += 1;
-                    while j < words.len() && is_valid_func_name_word(&words[j], !is_unquoted(j)) {
+                    while j < words.len() && is_valid_func_name_after_kw(&words[j], !is_unquoted(j))
+                    {
                         j += 1;
                     }
                 }
@@ -7164,7 +7355,7 @@ fn is_after_function_header(
 /// comando ejecutable): `{`, `}`, `if`, `then`, `fi`, `do`, `done`, `esac`, `else`, `elif`,
 /// `!`, `time [-p] [--]`, `for`/`select` sin `do` + comando, `case <w> in [esac]`,
 /// `function <nombre>`, `coproc`.
-fn is_syntax_only_cmd(words: &[String], words_quoted: &[bool]) -> bool {
+fn is_syntax_only_cmd(words: &[String], words_quoted: &[bool], bash_brace_func: bool) -> bool {
     if words.is_empty() || words_quoted.first().copied().unwrap_or(false) {
         return false;
     }
@@ -7217,11 +7408,25 @@ fn is_syntax_only_cmd(words: &[String], words_quoted: &[bool]) -> bool {
                 }
             }
             "function" => {
+                if !bash_brace_func
+                    && i + 1 < words.len()
+                    && is_unquoted(i + 1)
+                    && words[i + 1] == "{"
+                {
+                    i += 2;
+                    continue;
+                }
                 let mut j = i + 1;
-                if j < words.len() && is_valid_first_func_name_after_kw(&words[j], !is_unquoted(j))
+                if j < words.len()
+                    && is_valid_first_func_name_after_kw(
+                        &words[j],
+                        !is_unquoted(j),
+                        bash_brace_func,
+                    )
                 {
                     j += 1;
-                    while j < words.len() && is_valid_func_name_word(&words[j], !is_unquoted(j)) {
+                    while j < words.len() && is_valid_func_name_after_kw(&words[j], !is_unquoted(j))
+                    {
                         j += 1;
                     }
                 }
@@ -7265,6 +7470,7 @@ fn parent_shell_builtin(
     words_quoted: &[bool],
     words_assign_kind: &[AssignKind],
     first_redir_word_idx: Option<usize>,
+    bash_brace_func: bool,
 ) -> Option<ParentBuiltin> {
     let is_unquoted = |idx: usize| !words_quoted.get(idx).copied().unwrap_or(false);
     let kw_limit = first_redir_word_idx.unwrap_or(words.len());
@@ -7293,12 +7499,10 @@ fn parent_shell_builtin(
                 }
             }
             "function" => {
-                // Función anónima de `zsh` (`function { cd sub; }`): corre en el shell padre;
-                // en `bash`, `function { { …; }` define la función `{`, así que no la saltamos.
-                if i + 1 < kw_limit
-                    && is_unquoted(i + 1)
-                    && words[i + 1] == "{"
-                    && !(i + 2 < kw_limit && is_unquoted(i + 2) && words[i + 2] == "{")
+                // Función anónima de `zsh` (`function { cd sub; }`, `function { { cd sub; }; }`):
+                // corre en el shell padre en lectura `zsh` (`!bash_brace_func`); en lectura `bash`
+                // (`bash_brace_func`), `{` es el nombre de la función y no la saltamos.
+                if !bash_brace_func && i + 1 < kw_limit && is_unquoted(i + 1) && words[i + 1] == "{"
                 {
                     certain = false;
                     i += 1;
@@ -7375,7 +7579,12 @@ fn parent_shell_builtin(
 /// Regla exacta de T-22c-2b-1 para el flujo (`[[`, `case`, `esac`, `brace_starts`): verdadero si
 /// no hubo redirecciones delante y `words` solo contiene prefijos compuestos sin comillas que
 /// dejan la siguiente palabra en posición de comando.
-fn is_at_cmd_pos(words: &[String], words_quoted: &[bool], redirects: &[Redirect]) -> bool {
+fn is_at_cmd_pos(
+    words: &[String],
+    words_quoted: &[bool],
+    redirects: &[Redirect],
+    bash_brace_func: bool,
+) -> bool {
     if !redirects.is_empty() {
         return false;
     }
@@ -7416,11 +7625,25 @@ fn is_at_cmd_pos(words: &[String], words_quoted: &[bool], redirects: &[Redirect]
                 }
             }
             "function" => {
+                if !bash_brace_func
+                    && i + 1 < words.len()
+                    && is_unquoted(i + 1)
+                    && words[i + 1] == "{"
+                {
+                    i += 2;
+                    continue;
+                }
                 let mut j = i + 1;
-                if j < words.len() && is_valid_first_func_name_after_kw(&words[j], !is_unquoted(j))
+                if j < words.len()
+                    && is_valid_first_func_name_after_kw(
+                        &words[j],
+                        !is_unquoted(j),
+                        bash_brace_func,
+                    )
                 {
                     j += 1;
-                    while j < words.len() && is_valid_func_name_word(&words[j], !is_unquoted(j)) {
+                    while j < words.len() && is_valid_func_name_after_kw(&words[j], !is_unquoted(j))
+                    {
                         j += 1;
                     }
                 }
@@ -7449,6 +7672,7 @@ fn is_at_cmd_pos_for_group(
     words_quoted: &[bool],
     redirects: &[Redirect],
     incoming_opens_group: bool,
+    bash_brace_func: bool,
 ) -> bool {
     if !redirects.is_empty() {
         return false;
@@ -7488,11 +7712,25 @@ fn is_at_cmd_pos_for_group(
                 }
             }
             "function" => {
+                if !bash_brace_func
+                    && i + 1 < words.len()
+                    && is_unquoted(i + 1)
+                    && words[i + 1] == "{"
+                {
+                    i += 2;
+                    continue;
+                }
                 let mut j = i + 1;
-                if j < words.len() && is_valid_first_func_name_after_kw(&words[j], !is_unquoted(j))
+                if j < words.len()
+                    && is_valid_first_func_name_after_kw(
+                        &words[j],
+                        !is_unquoted(j),
+                        bash_brace_func,
+                    )
                 {
                     j += 1;
-                    while j < words.len() && is_valid_func_name_word(&words[j], !is_unquoted(j)) {
+                    while j < words.len() && is_valid_func_name_after_kw(&words[j], !is_unquoted(j))
+                    {
                         j += 1;
                     }
                 }
@@ -8136,6 +8374,8 @@ pub(crate) mod tests {
                 true,
                 false,
                 false,
+                false,
+                0,
                 &mut truncated,
                 &mut ambiguous,
                 &mut tight_budget,
@@ -8152,6 +8392,8 @@ pub(crate) mod tests {
                 true,
                 true,
                 false,
+                false,
+                4,
                 &mut truncated,
                 &mut ambiguous,
                 &mut tight_budget,
@@ -10684,18 +10926,18 @@ pub(crate) mod tests {
         let mut gc0 = CmdPosCursor::default();
         assert_eq!(
             fc0.is_at_cmd_pos(&[], &[], &no_redir),
-            is_at_cmd_pos(&[], &[], &no_redir)
+            is_at_cmd_pos(&[], &[], &no_redir, false)
         );
         assert_eq!(
             gc0.is_at_cmd_pos_for_group(&[], &[], &no_redir, false),
-            is_at_cmd_pos_for_group(&[], &[], &no_redir, false)
+            is_at_cmd_pos_for_group(&[], &[], &no_redir, false, false)
         );
         assert_eq!(
             gc0.is_at_cmd_pos_for_group(&[], &[], &no_redir, true),
-            is_at_cmd_pos_for_group(&[], &[], &no_redir, true)
+            is_at_cmd_pos_for_group(&[], &[], &no_redir, true, false)
         );
         assert!(!fc0.is_at_cmd_pos(&[], &[], &one_redir));
-        assert!(!is_at_cmd_pos(&[], &[], &one_redir));
+        assert!(!is_at_cmd_pos(&[], &[], &one_redir, false));
         assert!(!gc0.is_at_cmd_pos_for_group(&[], &[], &one_redir, false));
         assert!(!gc0.is_at_cmd_pos_for_group(&[], &[], &one_redir, true));
 
@@ -10717,25 +10959,25 @@ pub(crate) mod tests {
                 let mut fc = flow_cur;
                 let mut gc = group_cur;
                 let got_flow = fc.is_at_cmd_pos(words, quoted, &[]);
-                let exp_flow = is_at_cmd_pos(words, quoted, &[]);
+                let exp_flow = is_at_cmd_pos(words, quoted, &[], false);
                 assert_eq!(
                     got_flow, exp_flow,
                     "flujo difiere en words={words:?} quoted={quoted:?}"
                 );
                 let got_gf = gc.is_at_cmd_pos_for_group(words, quoted, &[], false);
-                let exp_gf = is_at_cmd_pos_for_group(words, quoted, &[], false);
+                let exp_gf = is_at_cmd_pos_for_group(words, quoted, &[], false, false);
                 assert_eq!(
                     got_gf, exp_gf,
                     "grupo(false) difiere en words={words:?} quoted={quoted:?}"
                 );
                 let got_gt = gc.is_at_cmd_pos_for_group(words, quoted, &[], true);
-                let exp_gt = is_at_cmd_pos_for_group(words, quoted, &[], true);
+                let exp_gt = is_at_cmd_pos_for_group(words, quoted, &[], true, false);
                 assert_eq!(
                     got_gt, exp_gt,
                     "grupo(true) difiere en words={words:?} quoted={quoted:?}"
                 );
                 let got_fn = gc.is_after_function_header(words, quoted, &[]);
-                let exp_fn = is_after_function_header(words, quoted, &[]);
+                let exp_fn = is_after_function_header(words, quoted, &[], false);
                 assert_eq!(
                     got_fn, exp_fn,
                     "is_after_function_header difiere en words={words:?} quoted={quoted:?}"
@@ -10862,25 +11104,25 @@ pub(crate) mod tests {
                     &no_redir
                 };
                 let got_flow = fc.is_at_cmd_pos(&words, &quoted, redirs);
-                let exp_flow = is_at_cmd_pos(&words, &quoted, redirs);
+                let exp_flow = is_at_cmd_pos(&words, &quoted, redirs, false);
                 assert_eq!(
                     got_flow, exp_flow,
                     "random flujo difiere en seq {seq_idx} step {step} words={words:?} quoted={quoted:?}"
                 );
                 let got_gf = gc.is_at_cmd_pos_for_group(&words, &quoted, redirs, false);
-                let exp_gf = is_at_cmd_pos_for_group(&words, &quoted, redirs, false);
+                let exp_gf = is_at_cmd_pos_for_group(&words, &quoted, redirs, false, false);
                 assert_eq!(
                     got_gf, exp_gf,
                     "random grupo(false) difiere en seq {seq_idx} step {step} words={words:?} quoted={quoted:?}"
                 );
                 let got_gt = gc.is_at_cmd_pos_for_group(&words, &quoted, redirs, true);
-                let exp_gt = is_at_cmd_pos_for_group(&words, &quoted, redirs, true);
+                let exp_gt = is_at_cmd_pos_for_group(&words, &quoted, redirs, true, false);
                 assert_eq!(
                     got_gt, exp_gt,
                     "random grupo(true) difiere en seq {seq_idx} step {step} words={words:?} quoted={quoted:?}"
                 );
                 let got_fn = gc.is_after_function_header(&words, &quoted, redirs);
-                let exp_fn = is_after_function_header(&words, &quoted, redirs);
+                let exp_fn = is_after_function_header(&words, &quoted, redirs, false);
                 assert_eq!(
                     got_fn, exp_fn,
                     "random is_after_function_header difiere en seq {seq_idx} step {step} words={words:?} quoted={quoted:?}"

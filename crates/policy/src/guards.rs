@@ -19,8 +19,9 @@ use crate::rules::{
     collect_env_assignments, exec_env_values, git_exec_entries, interpreter_inline_code,
     interpreter_reads_stdin, make_eval_texts, normalize_env_split_readings, positionals,
     rg_exec_commands, sed_exec_texts, short_group_valued_flag, sort_exec_commands,
-    strip_make_recipe_prefixes, strip_wrappers_detail_readings, tar_exec_commands, unwrap_flock,
-    unwrap_rtk, words_byte_len,
+    strip_make_recipe_prefixes, strip_wrappers_detail_readings,
+    strip_wrappers_detail_readings_with_assigns, tar_exec_commands, unwrap_flock, unwrap_rtk,
+    words_byte_len,
 };
 use crate::shell::{
     self, LexMode, Redirect, RedirectOp, SYNTHETIC_EVAL_BASE_COST, TRUNCATED_SENTINEL,
@@ -782,6 +783,8 @@ fn nested_cli_parsed_with_redirects(
                 deferred_scope: None,
                 parent_builtin: None,
                 words_assign_kind: Vec::new(),
+                words_quoted: Vec::new(),
+                pass_id: 0,
             });
         } else {
             for cmd in &mut parsed.commands {
@@ -789,8 +792,7 @@ fn nested_cli_parsed_with_redirects(
             }
         }
     }
-    let mut all_cmds: Vec<(Cow<'_, [String]>, &[Redirect])> =
-        Vec::with_capacity(parsed.commands.len());
+    let mut all_cmds = Vec::with_capacity(parsed.commands.len());
     for cmd in &parsed.commands {
         let norm = normalize_env_split_readings(&cmd.words, false, mode);
         if norm.exhausted {
@@ -798,17 +800,20 @@ fn nested_cli_parsed_with_redirects(
         }
         all_cmds.push((
             Cow::Borrowed(cmd.words.as_slice()),
+            cmd.words_assign_kind.as_slice(),
+            cmd.words_quoted.as_slice(),
             cmd.redirects.as_slice(),
         ));
         for exp in norm.expanded {
-            all_cmds.push((Cow::Owned(exp), cmd.redirects.as_slice()));
+            all_cmds.push((Cow::Owned(exp), &[], &[], cmd.redirects.as_slice()));
         }
     }
     let mut reading_words: Vec<&[String]> = Vec::with_capacity(all_cmds.len());
     let mut reading_redirects: Vec<&[Redirect]> = Vec::with_capacity(all_cmds.len());
     let mut details: Vec<Unwrapped<'_>> = Vec::with_capacity(all_cmds.len());
-    for (words, redirects) in &all_cmds {
-        let (base, alt) = strip_wrappers_detail_readings(words, mode);
+    for (words, assign_kinds, words_quoted, redirects) in &all_cmds {
+        let (base, alt) =
+            strip_wrappers_detail_readings_with_assigns(words, assign_kinds, words_quoted, mode);
         reading_words.push(words.as_ref());
         reading_redirects.push(redirects);
         details.push(base);
