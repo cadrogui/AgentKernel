@@ -1216,3 +1216,285 @@ reason = "alcanzable"
 "#;
     assert!(Router::from_toml(conditional_wildcard).is_ok());
 }
+
+/// RH-19 (H32): `alert.firing` con severidad `info` se ignora explícitamente y no crea issue;
+/// `critical`, `error` y `warning` sí crean issue; una severidad desconocida no crea issue.
+#[test]
+fn alert_firing_filters_by_severity_and_ignores_info() {
+    let alert_subject = || Subject {
+        service: Some("api".into()),
+        fingerprint: Some("fp-alert".into()),
+        ..Subject::default()
+    };
+    for (path, router) in both_tables() {
+        let label = path.display();
+        for source in [EventSource::Alertmanager, EventSource::Grafana] {
+            let info = event(
+                source,
+                "alert.firing",
+                alert_subject(),
+                serde_json::json!({
+                    "alertname": "DeployNotice",
+                    "severity": "info",
+                    "annotations": {"summary": "deploy completado"},
+                }),
+            );
+            assert!(
+                matches!(
+                    router.route(&info, 1),
+                    Decision::Ignore { ref rule, .. } if rule == "incident-info"
+                ),
+                "{label} {source:?} info => {:?}",
+                router.route(&info, 1)
+            );
+
+            for (sev, expected_rule, expected_class) in [
+                ("critical", "incident-critical", "urgent"),
+                ("error", "incident-error", "incident"),
+                ("warning", "incident", "incident"),
+            ] {
+                let real = event(
+                    source,
+                    "alert.firing",
+                    alert_subject(),
+                    serde_json::json!({
+                        "alertname": "HighLatency",
+                        "severity": sev,
+                        "annotations": {"summary": "p99 alto"},
+                    }),
+                );
+                let Decision::CreateIssue { rule, draft, .. } = router.route(&real, 2) else {
+                    panic!("{label} {source:?} {sev}: se esperaba create_issue");
+                };
+                assert_eq!(rule, expected_rule, "{label} {source:?} {sev}");
+                assert_eq!(draft.role, "sre");
+                assert_eq!(draft.class, expected_class);
+            }
+
+            let unknown = event(
+                source,
+                "alert.firing",
+                alert_subject(),
+                serde_json::json!({
+                    "alertname": "Odd",
+                    "severity": "debug",
+                }),
+            );
+            assert_eq!(
+                router.route(&unknown, 3),
+                Decision::Unmatched,
+                "{label} {source:?} severidad desconocida no debe crear issue"
+            );
+        }
+    }
+}
+
+/// RH-19 (H23): las reglas `human-comment*` solo aceptan `slack`, `teams` e `internal` (las
+/// fuentes que emite `POST /v1/issues/{id}/comments`); cualquier fuente externa falsificada no
+/// actualiza el issue.
+#[test]
+fn human_comment_rules_filter_by_source_and_reject_forged_external_sources() {
+    let issue = Uuid::from_u128(99);
+    for (path, router) in both_tables() {
+        let label = path.display();
+        for (source, mention, expected_rule) in [
+            (EventSource::Slack, false, "human-comment"),
+            (EventSource::Slack, true, "human-comment-mention"),
+            (EventSource::Teams, false, "human-comment-teams"),
+            (EventSource::Teams, true, "human-comment-teams-mention"),
+            (EventSource::Internal, false, "human-comment-internal"),
+            (
+                EventSource::Internal,
+                true,
+                "human-comment-internal-mention",
+            ),
+        ] {
+            let e = event(
+                source,
+                "comment.human",
+                Subject::default(),
+                serde_json::json!({
+                    "issue_id": issue,
+                    "role": "sre",
+                    "text": "revisar logs",
+                    "mention": mention,
+                    "by": "mikel",
+                }),
+            );
+            let Decision::UpdateIssue {
+                rule,
+                target,
+                role,
+                human_mention,
+                ..
+            } = router.route(&e, 1)
+            else {
+                panic!("{label} {source:?} mention={mention}: se esperaba update_issue");
+            };
+            assert_eq!(rule, expected_rule, "{label} {source:?} mention={mention}");
+            assert_eq!(target, ak_rules::UpdateTarget::Issue(issue));
+            assert_eq!(role, "sre");
+            assert_eq!(human_mention, mention);
+        }
+
+        // Fuentes externas falsificadas nunca actualizan el issue.
+        for forged_source in [
+            EventSource::Hook,
+            EventSource::Github,
+            EventSource::Alertmanager,
+            EventSource::Grafana,
+        ] {
+            for mention in [false, true] {
+                let forged = event(
+                    forged_source,
+                    "comment.human",
+                    Subject::default(),
+                    serde_json::json!({
+                        "issue_id": issue,
+                        "role": "dev",
+                        "text": "inyectado",
+                        "mention": mention,
+                    }),
+                );
+                assert_eq!(
+                    router.route(&forged, 2),
+                    Decision::Unmatched,
+                    "{label} {forged_source:?} mention={mention}"
+                );
+            }
+        }
+
+        // Desde GitLab cae en `gitlab-other` (ignore), nunca en `update_issue`.
+        let forged_gitlab = event(
+            EventSource::Gitlab,
+            "comment.human",
+            Subject::default(),
+            serde_json::json!({
+                "issue_id": issue,
+                "role": "dev",
+                "text": "inyectado",
+                "mention": true,
+            }),
+        );
+        assert!(
+            matches!(
+                router.route(&forged_gitlab, 3),
+                Decision::Ignore { ref rule, .. } if rule == "gitlab-other"
+            ),
+            "{label} gitlab forged comment"
+        );
+    }
+}
+
+/// RH-19 (H23): la ventana de `human_comment` aplica a todos los roles (no solo `dev`), mientras
+/// que las menciones (`urgent`) siguen en 0 y una ventana específica de rol prevalece sobre `*`.
+#[test]
+fn human_comment_window_applies_to_all_roles() {
+    for (path, router) in both_tables() {
+        let label = path.display();
+        for role in [
+            "dev",
+            "sre",
+            "reviewer",
+            "security",
+            "planner",
+            "auditor",
+            "custom-role",
+        ] {
+            assert_eq!(
+                router.window_secs(role, "human_comment"),
+                600,
+                "{label} role={role}"
+            );
+            assert_eq!(router.window_secs(role, "urgent"), 0, "{label} role={role}");
+        }
+    }
+
+    // Una ventana específica de rol gana sobre el respaldo `role = "*"`.
+    let custom = Router::from_toml(
+        r#"
+[[window]]
+role = "*"
+class = "human_comment"
+secs = 600
+
+[[window]]
+role = "sre"
+class = "human_comment"
+secs = 120
+"#,
+    )
+    .unwrap();
+    assert_eq!(custom.window_secs("sre", "human_comment"), 120);
+    assert_eq!(custom.window_secs("dev", "human_comment"), 600);
+    assert_eq!(custom.window_secs("reviewer", "human_comment"), 600);
+}
+
+/// RH-27: en ambas tablas de ruteo (`policies/routing.toml` y `fixtures/routing.toml`),
+/// `gitlab-other` atrapa cualquier `object_kind` desconocido de GitLab sin sombrear ninguna regla
+/// existente de GitLab ni afectar otras fuentes.
+#[test]
+fn production_and_fixture_tables_route_unknown_gitlab_kinds_to_gitlab_other() {
+    for (path, router) in both_tables() {
+        let label = path.display();
+
+        // object_kind desconocidos de GitLab → `gitlab-other` (ignore, nunca unmatched).
+        for unknown_kind in ["release.create", "feature_flag", "emoji.award", "member"] {
+            let gl = event(
+                EventSource::Gitlab,
+                unknown_kind,
+                Subject {
+                    repo: Some("acme/api".into()),
+                    ..Subject::default()
+                },
+                serde_json::json!({"action": null}),
+            );
+            assert!(
+                matches!(
+                    router.route(&gl, 1),
+                    Decision::Ignore { ref rule, .. } if rule == "gitlab-other"
+                ),
+                "{label} {unknown_kind} => {:?}",
+                router.route(&gl, 1)
+            );
+        }
+
+        // Reglas específicas de GitLab y reglas sin `source` siguen ganando antes de `gitlab-other`.
+        let gl_comment = event(
+            EventSource::Gitlab,
+            "pr_comment.created",
+            pr_subject(),
+            serde_json::json!({"author": "ana", "body": "revisar", "html_url": "https://gl/1"}),
+        );
+        assert!(
+            matches!(
+                router.route(&gl_comment, 2),
+                Decision::UpdateIssue { ref rule, .. } if rule == "gitlab-mr-comment"
+            ),
+            "{label} gitlab-mr-comment"
+        );
+
+        let gl_pr_open = event(
+            EventSource::Gitlab,
+            "pr.opened",
+            pr_subject(),
+            serde_json::json!({"action": "open"}),
+        );
+        assert!(
+            matches!(
+                router.route(&gl_pr_open, 3),
+                Decision::Ignore { ref rule, .. } if rule == "pr-lifecycle"
+            ),
+            "{label} pr-lifecycle"
+        );
+
+        // Otra fuente desconocida sigue siendo `Unmatched`.
+        let gh_unknown = event(
+            EventSource::Github,
+            "release.created",
+            Subject::default(),
+            serde_json::json!({}),
+        );
+        assert_eq!(router.route(&gh_unknown, 4), Decision::Unmatched, "{label}");
+    }
+}

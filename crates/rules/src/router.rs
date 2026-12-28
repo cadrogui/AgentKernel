@@ -481,12 +481,14 @@ impl Router {
     }
 
     /// Ventana de coalescing del rol y la clase (0 si no está configurada o es urgente).
+    /// Si no hay entrada específica para `(role, class)`, busca el respaldo `("*", class)`.
     pub fn window_secs(&self, role: &str, class: &str) -> u32 {
         if class == URGENT_CLASS {
             return 0;
         }
         self.windows
             .get(&(role.to_owned(), class.to_owned()))
+            .or_else(|| self.windows.get(&("*".to_owned(), class.to_owned())))
             .copied()
             .unwrap_or(0)
     }
