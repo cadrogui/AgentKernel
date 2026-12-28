@@ -162,6 +162,14 @@ mod tests {
             "sh -c 'env -v -i git status'",
             "bash -c \"export H\\\"O\\\"ME=/tmp; git status\"",
             "sh -c'export H\\OME=/tmp; git status'",
+            "sh \\\n -c 'export H\\OME=/tmp; git status'",
+            "\"env\" \\\n -i git status",
+            "env -v \\\n -i git status",
+            "sh -ce 'export H\\OME=/tmp; git status'",
+            "bash -cl 'export H\\OME=/tmp; git status'",
+            "sh +x -c 'env -i git status'",
+            "bash +o pipefail -c 'env -i git status'",
+            "bash -c -- 'env -i git status'",
         ] {
             assert!(denied(&run_hook(bad, true)), "{bad}");
         }
@@ -306,6 +314,8 @@ print JSON::PP::encode_json({
             "'/opt/bin'/terraform plan",
             "echo `terraform plan`",
             "PLAN=\"$(terraform show -json tfplan)\"",
+            "bash -c \"echo \\`terraform plan\\`\"",
+            "bash -c \"sh -c \\\"terraform plan\\\"\"",
         ] {
             let out = run_hook_with_rtk_script(tf, "/workspace", Some(realistic_rtk));
             assert!(
@@ -317,6 +327,10 @@ print JSON::PP::encode_json({
         // Compuestos mixtos: se revierte `rtk` sobre `terraform` y se PRESERVA `rtk` en
         // `git`/`cargo`/`rg`/`ruff`/`rubocop`/`rspec`/`cat`->`rtk read`.
         for (cmd, expected) in [
+            (
+                "bash -c \"sh -c \\\"rg foo && terraform plan\\\"\"",
+                "bash -c \"sh -c \\\"rtk rg foo && terraform plan\\\"\"",
+            ),
             (
                 "terraform plan && git status",
                 "terraform plan && rtk git status",

@@ -253,11 +253,11 @@ sub check_b3 {
         }
     }
 
-    my $toks = tokenize_shell($cmd, 0, 0);
+    my $toks = tokenize_shell($folded, 0, 1);
     my $ntoks = scalar(@$toks);
     for (my $idx = 0; $idx < $ntoks; $idx++) {
         my $t = $toks->[$idx];
-        next if $t->{op};
+        next if $t->{op} || $t->{unq} eq "";
         my $u = $t->{unq};
         if ($u =~ $env_var_re) {
             deny("AgentKernel: el comando no puede tocar HOME, XDG_* ni RTK_* (desactivarian el filtro de RTK). Usa \$HOME para leerlo.");
@@ -268,6 +268,10 @@ sub check_b3 {
             my $j = $idx + 1;
             while ($j < $ntoks && !$toks->[$j]{op}) {
                 my $arg = $toks->[$j]{unq};
+                if ($arg eq "") {
+                    $j++;
+                    next;
+                }
                 if ($arg eq "-") {
                     deny("AgentKernel: env -i, env -u y env - estan bloqueados en el sandbox.");
                 }
@@ -341,12 +345,20 @@ sub check_b3 {
             }
         }
 
-        # Subshells `sh`/`bash`/`dash`/`zsh`/`ash`/`ksh` con `-c` (separado o pegado `-c'\''...'\''`).
+        # Subshells `sh`/`bash`/`dash`/`zsh`/`ash`/`ksh`: parser POSIX/Bash de opciones
+        # (`-c`, `-ce`, `-cl`, `+x -c`, `+o pipefail -c`, `-c --`, `-c'\''...'\''`).
         if ($u =~ m{\A(?:.*/)?(?:sh|bash|dash|zsh|ash|ksh)\z}) {
             my $j = $idx + 1;
+            my $has_c = 0;
             while ($j < $ntoks && !$toks->[$j]{op}) {
                 my $arg = $toks->[$j]{unq};
-                if ($arg eq "--") {
+                my $raw_arg = $toks->[$j]{raw};
+                if ($arg eq "") {
+                    $j++;
+                    next;
+                }
+                if ($arg eq "--" || $arg eq "-") {
+                    $j++;
                     last;
                 }
                 if (substr($arg, 0, 2) eq "--") {
@@ -357,24 +369,31 @@ sub check_b3 {
                     }
                     next;
                 }
-                if (substr($arg, 0, 1) eq "-" && $arg ne "-") {
-                    if ($arg =~ /\A-[A-Za-z]*c(.*)\z/s) {
-                        my $attached = $1;
-                        if (length($attached) > 0) {
-                            check_b3($attached, $depth + 1);
-                        } elsif ($j + 1 < $ntoks && !$toks->[$j + 1]{op}) {
-                            check_b3($toks->[$j + 1]{unq}, $depth + 1);
-                        }
+                my $first = substr($arg, 0, 1);
+                if (($first eq "-" || $first eq "+") && length($arg) > 1) {
+                    if ($arg =~ /\A[-+][A-Za-z]*[oO]\z/) {
+                        $has_c = 1 if $first eq "-" && $arg =~ /c/;
+                        $j += 2;
+                        next;
+                    }
+                    if ($first eq "-" && $raw_arg =~ /\A-[A-Za-z]*c([\x27"].*)\z/s) {
+                        my $cpos = index($arg, "c");
+                        check_b3(substr($arg, $cpos + 1), $depth + 1) if $cpos >= 0;
+                        $has_c = 0;
                         last;
                     }
-                    if ($arg =~ /\A-[A-Za-z]*[oO]\z/) {
-                        $j += 2;
-                    } else {
+                    if ($first eq "-" && $arg =~ /\A-[A-Za-z]*c[A-Za-z]*\z/) {
+                        $has_c = 1;
                         $j++;
+                        next;
                     }
+                    $j++;
                     next;
                 }
                 last;
+            }
+            if ($has_c && $j < $ntoks && !$toks->[$j]{op}) {
+                check_b3($toks->[$j]{unq}, $depth + 1);
             }
         }
     }
@@ -537,16 +556,21 @@ sub is_tf_token {
     return ($cur =~ m{\A(?:.*/)?terraform\z}) ? 1 : 0;
 }
 
+sub map_off {
+    my ($pos_map, $off) = @_;
+    return defined($pos_map) ? $pos_map->[$off] : $off;
+}
+
 # Escanea tokens en `$s` (incluyendo recursión dentro de comillas embebidas, backticks `` `...` ``
-# y `$(...)` que contengan `terraform`) y devuelve cada ocurrencia de comando `terraform` con su
-# eventual prefijo `rtk` (y flags intermedios de `rtk`, como `-u 1`) más sus offsets exactos en `$s`.
+# y `$(...)` que contengan `terraform`, des-escapando `\"`/`\` `/`\\`/`\$` dentro de `"..."` con
+# mapa exacto de offsets `@pos_map`) y devuelve cada ocurrencia de comando `terraform` con su
+# eventual prefijo `rtk` (y flags intermedios de `rtk`, como `-u 1`) más sus offsets exactos.
 sub scan_tf_hits {
-    my ($s, $base_off, $depth) = @_;
-    $base_off ||= 0;
-    $depth    ||= 0;
+    my ($s, $pos_map, $depth) = @_;
+    $depth ||= 0;
     return [] if $depth > 5 || index($s, "terraform") < 0;
 
-    my $toks = tokenize_shell($s, $base_off, 1);
+    my $toks = tokenize_shell($s, 0, 1);
     my @hits;
     my $n = scalar(@$toks);
     my $idx = 0;
@@ -573,8 +597,8 @@ sub scan_tf_hits {
             if ($k < $n && !$toks->[$k]{op} && is_tf_token($toks->[$k]{raw})) {
                 push @hits, {
                     has_rtk   => 1,
-                    rtk_start => $t->{start},
-                    tf_start  => $toks->[$k]{start},
+                    rtk_start => map_off($pos_map, $t->{start}),
+                    tf_start  => map_off($pos_map, $toks->[$k]{start}),
                 };
                 $idx = $k + 1;
                 next;
@@ -586,15 +610,16 @@ sub scan_tf_hits {
             push @hits, {
                 has_rtk   => 0,
                 rtk_start => -1,
-                tf_start  => $t->{start},
+                tf_start  => map_off($pos_map, $t->{start}),
             };
             $idx++;
             next;
         }
 
-        # Caso 3: subcadenas citadas embebidas (`'\''...'\''`, `"..."`), backticks `` `...` ``
-        # o `$(...)` dentro de un token (p. ej. `sh -c'\''rg foo && terraform plan'\''`,
-        # `PLAN="$(terraform show -json tfplan)"`, ``echo `terraform plan` ``).
+        # Caso 3: subcadenas citadas embebidas (`'\''...'\''`, `"..."`) y backticks `` `...` ``
+        # dentro de un token (p. ej. `sh -c'\''rg foo && terraform plan'\''`,
+        # `PLAN="$(terraform show -json tfplan)"`, ``echo `terraform plan` ``,
+        # `bash -c "sh -c \"terraform plan\""`, `bash -c "echo \`terraform plan\`"`).
         my $raw_tok = $t->{raw};
         if (index($raw_tok, "terraform") >= 0) {
             my ($p, $rlen) = (0, length($raw_tok));
@@ -605,7 +630,9 @@ sub scan_tf_hits {
                     last if $end < 0;
                     my $inner = substr($raw_tok, $p + 1, $end - $p - 1);
                     if (index($inner, "terraform") >= 0) {
-                        push @hits, @{ scan_tf_hits($inner, $t->{start} + $p + 1, $depth + 1) };
+                        my $base = $t->{start} + $p + 1;
+                        my @sub_map = map { map_off($pos_map, $base + $_) } (0 .. length($inner) - 1);
+                        push @hits, @{ scan_tf_hits($inner, \@sub_map, $depth + 1) };
                     }
                     $p = $end + 1;
                 } elsif ($ch eq "\"") {
@@ -619,7 +646,30 @@ sub scan_tf_hits {
                     last if $end >= $rlen;
                     my $inner = substr($raw_tok, $p + 1, $end - $p - 1);
                     if (index($inner, "terraform") >= 0) {
-                        push @hits, @{ scan_tf_hits($inner, $t->{start} + $p + 1, $depth + 1) };
+                        my $base = $t->{start} + $p + 1;
+                        my $unesc = "";
+                        my @sub_map;
+                        my ($q, $ilen) = (0, length($inner));
+                        while ($q < $ilen) {
+                            my $ic = substr($inner, $q, 1);
+                            if ($ic eq "\\" && $q + 1 < $ilen) {
+                                my $nx = substr($inner, $q + 1, 1);
+                                if ($nx eq "\n") {
+                                    $q += 2;
+                                    next;
+                                }
+                                if ($nx eq "\"" || $nx eq "`" || $nx eq "\\" || $nx eq "\$") {
+                                    $unesc .= $nx;
+                                    push @sub_map, map_off($pos_map, $base + $q);
+                                    $q += 2;
+                                    next;
+                                }
+                            }
+                            $unesc .= $ic;
+                            push @sub_map, map_off($pos_map, $base + $q);
+                            $q++;
+                        }
+                        push @hits, @{ scan_tf_hits($unesc, \@sub_map, $depth + 1) };
                     }
                     $p = $end + 1;
                 } elsif ($ch eq "`") {
@@ -633,7 +683,9 @@ sub scan_tf_hits {
                     last if $end >= $rlen;
                     my $inner = substr($raw_tok, $p + 1, $end - $p - 1);
                     if (index($inner, "terraform") >= 0) {
-                        push @hits, @{ scan_tf_hits($inner, $t->{start} + $p + 1, $depth + 1) };
+                        my $base = $t->{start} + $p + 1;
+                        my @sub_map = map { map_off($pos_map, $base + $_) } (0 .. length($inner) - 1);
+                        push @hits, @{ scan_tf_hits($inner, \@sub_map, $depth + 1) };
                     }
                     $p = $end + 1;
                 } elsif ($ch eq "\\") {
@@ -648,8 +700,8 @@ sub scan_tf_hits {
     return \@hits;
 }
 
-my $orig_hits = scan_tf_hits($orig, 0, 0);
-my $new_hits  = scan_tf_hits($new,  0, 0);
+my $orig_hits = scan_tf_hits($orig, undef, 0);
+my $new_hits  = scan_tf_hits($new,  undef, 0);
 
 my @cuts;
 if (scalar(@$orig_hits) == scalar(@$new_hits)) {
@@ -679,9 +731,11 @@ for my $c (sort { $b->[0] <=> $a->[0] } @cuts) {
     substr($out, $s_off, $e_off - $s_off, "") if $s_off >= 0 && $e_off > $s_off;
 }
 
-# Defensa en profundidad: nunca emitir más ocurrencias de `rtk ... terraform` que `$orig`.
+# Defensa en profundidad: revalida guardas B3 sobre `$out` y verifica que no queden
+# ocurrencias adicionales de `rtk ... terraform`.
+check_b3($out, 0);
 my $orig_rtk_tf = grep { $_->{has_rtk} } @$orig_hits;
-my $out_rtk_tf  = grep { $_->{has_rtk} } @{ scan_tf_hits($out, 0, 0) };
+my $out_rtk_tf  = grep { $_->{has_rtk} } @{ scan_tf_hits($out, undef, 0) };
 if ($out_rtk_tf > $orig_rtk_tf) {
     exit 0;
 }
