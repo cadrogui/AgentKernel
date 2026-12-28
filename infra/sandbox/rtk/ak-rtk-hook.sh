@@ -142,8 +142,145 @@ sub unquote_word_once {
     return $out;
 }
 
+# Pliega `\<LF>` solo cuando la cantidad de `\` consecutivos es impar y fuera de `'\''...'\''` y `#...`.
+sub fold_line_continuations {
+    my ($s) = @_;
+    return $s if index($s, "\\\n") < 0;
+    my $out = "";
+    my ($k, $len) = (0, length($s));
+    my $in_sq = 0;
+    my $in_dq = 0;
+    my $word_start = 1;
+    while ($k < $len) {
+        my $c = substr($s, $k, 1);
+        if ($in_sq) {
+            my $end = index($s, "\x27", $k);
+            if ($end < 0) {
+                $out .= substr($s, $k);
+                last;
+            }
+            $out .= substr($s, $k, $end - $k + 1);
+            $k = $end + 1;
+            $in_sq = 0;
+            $word_start = 0;
+            next;
+        }
+        if (!$in_dq && $word_start && $c eq "#") {
+            my $nl = index($s, "\n", $k);
+            if ($nl < 0) {
+                $out .= substr($s, $k);
+                last;
+            }
+            $out .= substr($s, $k, $nl - $k + 1);
+            $k = $nl + 1;
+            $word_start = 1;
+            next;
+        }
+        if ($c eq "\\") {
+            my $run = $k;
+            while ($run < $len && substr($s, $run, 1) eq "\\") { $run++; }
+            my $bs_count = $run - $k;
+            if ($run < $len && substr($s, $run, 1) eq "\n" && ($bs_count % 2) == 1) {
+                $out .= "\\" x ($bs_count - 1) if $bs_count > 1;
+                $k = $run + 1;
+                next;
+            }
+            $out .= "\\" x $bs_count;
+            $k = $run;
+            if ($k < $len && ($bs_count % 2) == 1) {
+                $out .= substr($s, $k, 1);
+                $k++;
+            }
+            $word_start = 0;
+            next;
+        }
+        if ($c eq "\x27" && !$in_dq) {
+            $in_sq = 1;
+            $out .= $c;
+            $k++;
+            $word_start = 0;
+            next;
+        }
+        if ($c eq "\"") {
+            $in_dq = !$in_dq;
+            $out .= $c;
+            $k++;
+            $word_start = 0;
+            next;
+        }
+        $out .= $c;
+        $k++;
+        $word_start = (!$in_dq && $c =~ /[\s;|&()\n\r]/) ? 1 : 0;
+    }
+    return $out;
+}
+
+# Avanza `$k` desde la comilla doble de apertura hasta después de su cierre, respetando
+# escapes `\` y sustituciones `$(...)` anidadas (p. ej. `echo "$(echo '\''"'\'')" && ...`).
+sub scan_dquote_end {
+    my ($s, $k, $len, $depth) = @_;
+    $depth ||= 0;
+    return $len if $depth > 16;
+    $k++;
+    while ($k < $len) {
+        pos($s) = $k;
+        if ($s =~ /\G[^"\\\$]+/gc) { $k = pos($s); next; }
+        my $dc = substr($s, $k, 1);
+        if ($dc eq "\\") { $k += ($k + 1 < $len) ? 2 : 1; next; }
+        if ($dc eq "\$" && $k + 1 < $len && substr($s, $k + 1, 1) eq "(") {
+            $k = scan_cmdsubst_end($s, $k + 2, $len, $depth + 1);
+            next;
+        }
+        if ($dc eq "\"") { return $k + 1; }
+        $k++;
+    }
+    return $len;
+}
+
+sub scan_cmdsubst_end {
+    my ($s, $k, $len, $depth) = @_;
+    return $len if $depth > 16;
+    my $parens = 1;
+    while ($k < $len && $parens > 0) {
+        my $c = substr($s, $k, 1);
+        if ($c eq "\x27") {
+            my $end = index($s, "\x27", $k + 1);
+            $k = ($end < 0) ? $len : ($end + 1);
+        } elsif ($c eq "\"") {
+            $k = scan_dquote_end($s, $k, $len, $depth + 1);
+        } elsif ($c eq "`") {
+            $k++;
+            while ($k < $len) {
+                pos($s) = $k;
+                if ($s =~ /\G[^`\\]+/gc) { $k = pos($s); next; }
+                my $bc = substr($s, $k, 1);
+                if ($bc eq "\\") { $k += ($k + 1 < $len) ? 2 : 1; next; }
+                if ($bc eq "`") { $k++; last; }
+                $k++;
+            }
+        } elsif ($c eq "\\") {
+            $k += ($k + 1 < $len) ? 2 : 1;
+        } elsif ($c eq "(") {
+            $parens++;
+            $k++;
+        } elsif ($c eq ")") {
+            $parens--;
+            $k++;
+        } else {
+            pos($s) = $k;
+            if ($s =~ /\G[^\x27"`\\()]+/gc) {
+                $k = pos($s);
+            } else {
+                $k++;
+            }
+        }
+    }
+    return $k;
+}
+
 # Tokenizador lineal O(|$s|) de palabras y operadores shell, con offsets exactos en `$s`.
-# Mantiene intactas las secciones entre comillas simples, dobles y backticks `` `...` ``.
+# Respeta comentarios `#` al inicio de palabra hasta `\n`, comillas simples, dobles (con
+# `$(...)` anidado) y backticks `` `...` ``.
 sub tokenize_shell {
     my ($s, $base_off, $split_linecont) = @_;
     $base_off ||= 0;
@@ -153,6 +290,11 @@ sub tokenize_shell {
         my $c = substr($s, $k, 1);
         if ($c eq " " || $c eq "\t" || $c eq "\r") {
             $k++;
+            next;
+        }
+        if ($c eq "#") {
+            my $nl = index($s, "\n", $k);
+            $k = ($nl < 0) ? $len : $nl;
             next;
         }
         if ($c eq "\n") {
@@ -183,15 +325,7 @@ sub tokenize_shell {
                 my $end = index($s, "\x27", $k + 1);
                 $k = ($end < 0) ? $len : ($end + 1);
             } elsif ($ch eq "\"") {
-                $k++;
-                while ($k < $len) {
-                    pos($s) = $k;
-                    if ($s =~ /\G[^"\\]+/gc) { $k = pos($s); next; }
-                    my $dc = substr($s, $k, 1);
-                    if ($dc eq "\\") { $k += 2; next; }
-                    if ($dc eq "\"") { $k++; last; }
-                    $k++;
-                }
+                $k = scan_dquote_end($s, $k, $len, 0);
             } elsif ($ch eq "`") {
                 $k++;
                 while ($k < $len) {
@@ -242,9 +376,9 @@ sub check_b3 {
         deny("AgentKernel: profundidad de subshell excedida en el hook de RTK (invariante 8).");
     }
 
-    my $folded = $cmd;
-    $folded =~ s/\\\n//g;
-    for my $cand ($cmd, $folded) {
+    my $folded = fold_line_continuations($cmd);
+    my @variants = ($folded eq $cmd) ? ($cmd) : ($cmd, $folded);
+    for my $cand (@variants) {
         if ($cand =~ $env_var_re) {
             deny("AgentKernel: el comando no puede tocar HOME, XDG_* ni RTK_* (desactivarian el filtro de RTK). Usa \$HOME para leerlo.");
         }
@@ -253,147 +387,143 @@ sub check_b3 {
         }
     }
 
-    my $toks = tokenize_shell($folded, 0, 1);
-    my $ntoks = scalar(@$toks);
-    for (my $idx = 0; $idx < $ntoks; $idx++) {
-        my $t = $toks->[$idx];
-        next if $t->{op} || $t->{unq} eq "";
-        my $u = $t->{unq};
-        if ($u =~ $env_var_re) {
-            deny("AgentKernel: el comando no puede tocar HOME, XDG_* ni RTK_* (desactivarian el filtro de RTK). Usa \$HOME para leerlo.");
-        }
+    for my $cand (@variants) {
+        my $toks = tokenize_shell($cand, 0, 1);
+        my $ntoks = scalar(@$toks);
+        for (my $idx = 0; $idx < $ntoks; $idx++) {
+            my $t = $toks->[$idx];
+            next if $t->{op} || $t->{unq} eq "";
+            my $u = $t->{unq};
+            if ($u =~ $env_var_re) {
+                deny("AgentKernel: el comando no puede tocar HOME, XDG_* ni RTK_* (desactivarian el filtro de RTK). Usa \$HOME para leerlo.");
+            }
 
-        # Parser char-a-char de flags de `env` (cubre `-C/tmp`, `-C.`, `-Ca`, `-uFOO`, `-S`, `--split-string`).
-        if ($u =~ m{\A(?:.*/)?env\z}) {
-            my $j = $idx + 1;
-            while ($j < $ntoks && !$toks->[$j]{op}) {
-                my $arg = $toks->[$j]{unq};
-                if ($arg eq "") {
-                    $j++;
-                    next;
-                }
-                if ($arg eq "-") {
-                    deny("AgentKernel: env -i, env -u y env - estan bloqueados en el sandbox.");
-                }
-                if ($arg eq "--") {
-                    last;
-                }
-                if (substr($arg, 0, 2) eq "--") {
-                    if ($arg eq "--ignore-environment" || $arg eq "--unset" || $arg =~ /\A--unset=/) {
-                        deny("AgentKernel: env -i, env -u y env - estan bloqueados en el sandbox.");
-                    }
-                    if ($arg =~ /\A--split-string=(.*)\z/s) {
-                        check_b3("env " . $1, $depth + 1);
+            # Parser char-a-char de flags de `env` (cubre `-C/tmp`, `-C.`, `-Ca`, `-uFOO`, `-S`, `--split-string`).
+            if ($u =~ m{\A(?:.*/)?env\z}) {
+                my $j = $idx + 1;
+                while ($j < $ntoks && !$toks->[$j]{op}) {
+                    my $arg = $toks->[$j]{unq};
+                    if ($arg eq "") {
                         $j++;
                         next;
                     }
-                    if ($arg eq "--split-string") {
-                        if ($j + 1 < $ntoks && !$toks->[$j + 1]{op}) {
-                            check_b3("env " . $toks->[$j + 1]{unq}, $depth + 1);
+                    if ($arg eq "-") {
+                        deny("AgentKernel: env -i, env -u y env - estan bloqueados en el sandbox.");
+                    }
+                    if ($arg eq "--") {
+                        last;
+                    }
+                    if (substr($arg, 0, 2) eq "--") {
+                        if ($arg eq "--ignore-environment" || $arg eq "--unset" || $arg =~ /\A--unset=/) {
+                            deny("AgentKernel: env -i, env -u y env - estan bloqueados en el sandbox.");
+                        }
+                        if ($arg =~ /\A--split-string=(.*)\z/s) {
+                            check_b3("env " . $1, $depth + 1);
+                            $j++;
+                            next;
+                        }
+                        if ($arg eq "--split-string") {
+                            if ($j + 1 < $ntoks && !$toks->[$j + 1]{op}) {
+                                check_b3("env " . $toks->[$j + 1]{unq}, $depth + 1);
+                                $j += 2;
+                            } else {
+                                $j++;
+                            }
+                            next;
+                        }
+                        if ($arg eq "--chdir" || $arg eq "--argv0"
+                            || $arg eq "--block-signal" || $arg eq "--default-signal" || $arg eq "--ignore-signal")
+                        {
+                            $j += 2;
+                            next;
+                        }
+                        $j++;
+                        next;
+                    }
+                    if (substr($arg, 0, 1) eq "-") {
+                        my $alen = length($arg);
+                        my $step = 1;
+                        for (my $ci = 1; $ci < $alen; $ci++) {
+                            my $ch = substr($arg, $ci, 1);
+                            if ($ch eq "i" || $ch eq "u") {
+                                deny("AgentKernel: env -i, env -u y env - estan bloqueados en el sandbox.");
+                            }
+                            if ($ch eq "C" || $ch eq "P" || $ch eq "a") {
+                                $step = ($ci + 1 < $alen) ? 1 : 2;
+                                last;
+                            }
+                            if ($ch eq "S") {
+                                if ($ci + 1 < $alen) {
+                                    check_b3("env " . substr($arg, $ci + 1), $depth + 1);
+                                    $step = 1;
+                                } elsif ($j + 1 < $ntoks && !$toks->[$j + 1]{op}) {
+                                    check_b3("env " . $toks->[$j + 1]{unq}, $depth + 1);
+                                    $step = 2;
+                                } else {
+                                    $step = 1;
+                                }
+                                last;
+                            }
+                        }
+                        $j += $step;
+                        next;
+                    }
+                    if ($arg =~ /\A([A-Za-z_][A-Za-z0-9_]*)=/) {
+                        my $lhs = $1;
+                        if ($lhs eq "HOME" || $lhs =~ /\A(?:XDG|RTK)_/) {
+                            deny("AgentKernel: el comando no puede tocar HOME, XDG_* ni RTK_* (desactivarian el filtro de RTK). Usa \$HOME para leerlo.");
+                        }
+                        $j++;
+                        next;
+                    }
+                    last;
+                }
+            }
+
+            # Subshells `sh`/`bash`/`dash`/`zsh`/`ash`/`ksh`: parser POSIX/Bash de opciones
+            # (`-c`, `-ce`, `-cl`, `-oc`, `-oe`, `+oe`, `+x -c`, `-c""`, `-c"e"`, `-c --`, `-c'\''...'\''`).
+            if ($u =~ m{\A(?:.*/)?(?:sh|bash|dash|zsh|ash|ksh)\z}) {
+                my $j = $idx + 1;
+                my $has_c = 0;
+                while ($j < $ntoks && !$toks->[$j]{op}) {
+                    my $arg = $toks->[$j]{unq};
+                    if ($arg eq "") {
+                        $j++;
+                        next;
+                    }
+                    if ($arg eq "--" || $arg eq "-") {
+                        $j++;
+                        last;
+                    }
+                    if (substr($arg, 0, 2) eq "--") {
+                        if ($arg eq "--rcfile" || $arg eq "--init-file") {
                             $j += 2;
                         } else {
                             $j++;
                         }
                         next;
                     }
-                    if ($arg eq "--chdir" || $arg eq "--argv0"
-                        || $arg eq "--block-signal" || $arg eq "--default-signal" || $arg eq "--ignore-signal")
-                    {
-                        $j += 2;
+                    my $first = substr($arg, 0, 1);
+                    if (($first eq "-" || $first eq "+") && length($arg) > 1) {
+                        if ($arg =~ /\A[-+][A-Za-z]+\z/) {
+                            my $o_count = ($arg =~ tr/oO//);
+                            $has_c = 1 if $first eq "-" && $arg =~ /c/;
+                            $j += 1 + $o_count;
+                            next;
+                        }
+                        if ($first eq "-" && $arg =~ /\A-[A-Za-z]*c(.*)\z/s) {
+                            check_b3($1, $depth + 1) if length($1) > 0;
+                            $has_c = 0;
+                            last;
+                        }
+                        $j++;
                         next;
                     }
-                    $j++;
-                    next;
-                }
-                if (substr($arg, 0, 1) eq "-") {
-                    my $alen = length($arg);
-                    my $step = 1;
-                    for (my $ci = 1; $ci < $alen; $ci++) {
-                        my $ch = substr($arg, $ci, 1);
-                        if ($ch eq "i" || $ch eq "u") {
-                            deny("AgentKernel: env -i, env -u y env - estan bloqueados en el sandbox.");
-                        }
-                        if ($ch eq "C" || $ch eq "P" || $ch eq "a") {
-                            $step = ($ci + 1 < $alen) ? 1 : 2;
-                            last;
-                        }
-                        if ($ch eq "S") {
-                            if ($ci + 1 < $alen) {
-                                check_b3("env " . substr($arg, $ci + 1), $depth + 1);
-                                $step = 1;
-                            } elsif ($j + 1 < $ntoks && !$toks->[$j + 1]{op}) {
-                                check_b3("env " . $toks->[$j + 1]{unq}, $depth + 1);
-                                $step = 2;
-                            } else {
-                                $step = 1;
-                            }
-                            last;
-                        }
-                    }
-                    $j += $step;
-                    next;
-                }
-                if ($arg =~ /\A([A-Za-z_][A-Za-z0-9_]*)=/) {
-                    my $lhs = $1;
-                    if ($lhs eq "HOME" || $lhs =~ /\A(?:XDG|RTK)_/) {
-                        deny("AgentKernel: el comando no puede tocar HOME, XDG_* ni RTK_* (desactivarian el filtro de RTK). Usa \$HOME para leerlo.");
-                    }
-                    $j++;
-                    next;
-                }
-                last;
-            }
-        }
-
-        # Subshells `sh`/`bash`/`dash`/`zsh`/`ash`/`ksh`: parser POSIX/Bash de opciones
-        # (`-c`, `-ce`, `-cl`, `+x -c`, `+o pipefail -c`, `-c --`, `-c'\''...'\''`).
-        if ($u =~ m{\A(?:.*/)?(?:sh|bash|dash|zsh|ash|ksh)\z}) {
-            my $j = $idx + 1;
-            my $has_c = 0;
-            while ($j < $ntoks && !$toks->[$j]{op}) {
-                my $arg = $toks->[$j]{unq};
-                my $raw_arg = $toks->[$j]{raw};
-                if ($arg eq "") {
-                    $j++;
-                    next;
-                }
-                if ($arg eq "--" || $arg eq "-") {
-                    $j++;
                     last;
                 }
-                if (substr($arg, 0, 2) eq "--") {
-                    if ($arg eq "--rcfile" || $arg eq "--init-file") {
-                        $j += 2;
-                    } else {
-                        $j++;
-                    }
-                    next;
+                if ($has_c && $j < $ntoks && !$toks->[$j]{op}) {
+                    check_b3($toks->[$j]{unq}, $depth + 1);
                 }
-                my $first = substr($arg, 0, 1);
-                if (($first eq "-" || $first eq "+") && length($arg) > 1) {
-                    if ($arg =~ /\A[-+][A-Za-z]*[oO]\z/) {
-                        $has_c = 1 if $first eq "-" && $arg =~ /c/;
-                        $j += 2;
-                        next;
-                    }
-                    if ($first eq "-" && $raw_arg =~ /\A-[A-Za-z]*c([\x27"].*)\z/s) {
-                        my $cpos = index($arg, "c");
-                        check_b3(substr($arg, $cpos + 1), $depth + 1) if $cpos >= 0;
-                        $has_c = 0;
-                        last;
-                    }
-                    if ($first eq "-" && $arg =~ /\A-[A-Za-z]*c[A-Za-z]*\z/) {
-                        $has_c = 1;
-                        $j++;
-                        next;
-                    }
-                    $j++;
-                    next;
-                }
-                last;
-            }
-            if ($has_c && $j < $ntoks && !$toks->[$j]{op}) {
-                check_b3($toks->[$j]{unq}, $depth + 1);
             }
         }
     }
@@ -636,14 +766,9 @@ sub scan_tf_hits {
                     }
                     $p = $end + 1;
                 } elsif ($ch eq "\"") {
-                    my $end = $p + 1;
-                    while ($end < $rlen) {
-                        my $dc = substr($raw_tok, $end, 1);
-                        if ($dc eq "\\") { $end += 2; next; }
-                        last if $dc eq "\"";
-                        $end++;
-                    }
-                    last if $end >= $rlen;
+                    my $end_after = scan_dquote_end($raw_tok, $p, $rlen, 0);
+                    my $end = $end_after - 1;
+                    last if $end <= $p || substr($raw_tok, $end, 1) ne "\"";
                     my $inner = substr($raw_tok, $p + 1, $end - $p - 1);
                     if (index($inner, "terraform") >= 0) {
                         my $base = $t->{start} + $p + 1;
@@ -684,8 +809,29 @@ sub scan_tf_hits {
                     my $inner = substr($raw_tok, $p + 1, $end - $p - 1);
                     if (index($inner, "terraform") >= 0) {
                         my $base = $t->{start} + $p + 1;
-                        my @sub_map = map { map_off($pos_map, $base + $_) } (0 .. length($inner) - 1);
-                        push @hits, @{ scan_tf_hits($inner, \@sub_map, $depth + 1) };
+                        my $unesc = "";
+                        my @sub_map;
+                        my ($q, $ilen) = (0, length($inner));
+                        while ($q < $ilen) {
+                            my $ic = substr($inner, $q, 1);
+                            if ($ic eq "\\" && $q + 1 < $ilen) {
+                                my $nx = substr($inner, $q + 1, 1);
+                                if ($nx eq "\n") {
+                                    $q += 2;
+                                    next;
+                                }
+                                if ($nx eq "`" || $nx eq "\\" || $nx eq "\$") {
+                                    $unesc .= $nx;
+                                    push @sub_map, map_off($pos_map, $base + $q);
+                                    $q += 2;
+                                    next;
+                                }
+                            }
+                            $unesc .= $ic;
+                            push @sub_map, map_off($pos_map, $base + $q);
+                            $q++;
+                        }
+                        push @hits, @{ scan_tf_hits($unesc, \@sub_map, $depth + 1) };
                     }
                     $p = $end + 1;
                 } elsif ($ch eq "\\") {

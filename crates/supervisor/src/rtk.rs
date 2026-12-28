@@ -170,6 +170,17 @@ mod tests {
             "sh +x -c 'env -i git status'",
             "bash +o pipefail -c 'env -i git status'",
             "bash -c -- 'env -i git status'",
+            ": x\\\\\nsh -c 'export H\\OME=/tmp; git status'",
+            ": x\\\\\nenv -v -i git status",
+            "bash -oc pipefail 'export H\\OME=/tmp; git status'",
+            "bash -oe pipefail -c 'env -v -i git status'",
+            "bash +oe pipefail -c 'env -v -i git status'",
+            "sh -c\"\" 'export H\\OME=/tmp; git status'",
+            "bash -c\"e\" 'env -v -i git status'",
+            "sh -c'' 'env -v -i git status'",
+            "echo ok # don't\nenv -v -i git status",
+            "echo ok # don't\nsh -c \"export H\\\"O\\\"ME=/tmp; git status\"",
+            "echo \"$(echo '\"')\" && env -v -i git status",
         ] {
             assert!(denied(&run_hook(bad, true)), "{bad}");
         }
@@ -243,6 +254,7 @@ print JSON::PP::encode_json({
             "cat ~/.bashrc",
             "printenv PATH",
             "env | sort",
+            "bash -c 'echo ok' --",
         ] {
             let out = run_hook(ok, true);
             assert!(!denied(&out), "{ok}: {out}");
@@ -316,6 +328,9 @@ print JSON::PP::encode_json({
             "PLAN=\"$(terraform show -json tfplan)\"",
             "bash -c \"echo \\`terraform plan\\`\"",
             "bash -c \"sh -c \\\"terraform plan\\\"\"",
+            "echo `echo \\`terraform plan\\``",
+            "echo ok # don't\nterraform plan",
+            "echo \"$(echo '\"')\" && terraform plan",
         ] {
             let out = run_hook_with_rtk_script(tf, "/workspace", Some(realistic_rtk));
             assert!(
@@ -373,9 +388,12 @@ print JSON::PP::encode_json({
             ),
             (
                 "git status # ; terraform plan",
-                "rtk git status # ; terraform plan",
+                "rtk git status # ; rtk terraform plan",
             ),
-            ("cargo test # (terraform)", "rtk cargo test # (terraform)"),
+            (
+                "cargo test # (terraform)",
+                "rtk cargo test # (rtk terraform)",
+            ),
             (
                 "echo \\\" \"&& terraform plan\" && git status",
                 "echo \\\" \"&& terraform plan\" && rtk git status",
