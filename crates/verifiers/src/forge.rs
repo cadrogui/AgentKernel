@@ -323,6 +323,34 @@ fn map_error_status(
     }
 }
 
+fn evaluate_reviews(
+    last: &std::collections::BTreeMap<String, (String, Option<String>)>,
+    self_logins: &[String],
+    allowed_approvers: &[&str],
+    head_sha: &str,
+) -> Option<String> {
+    let own: Vec<String> = self_logins.iter().map(|l| l.to_ascii_lowercase()).collect();
+    let allowed: Vec<String> = allowed_approvers
+        .iter()
+        .map(|l| l.to_ascii_lowercase())
+        .collect();
+    let is_eligible = |login: &String| {
+        !own.contains(login) && !login.ends_with("[bot]") && allowed.contains(login)
+    };
+    // Veto (Carbon r1): si cualquier `allowed_approver` tiene `CHANGES_REQUESTED` vigente,
+    // el PR no se considera aprobado aunque otro `allowed_approver` haya aprobado `head_sha`.
+    if last
+        .iter()
+        .any(|(login, (state, _))| is_eligible(login) && state == "CHANGES_REQUESTED")
+    {
+        return None;
+    }
+    last.iter().find_map(|(login, (state, commit))| {
+        (is_eligible(login) && state == "APPROVED" && commit.as_deref() == Some(head_sha))
+            .then(|| login.clone())
+    })
+}
+
 fn auth(token: Option<&str>) -> Result<Option<HeaderValue>, String> {
     token
         .map(|t| {
@@ -558,19 +586,12 @@ impl GithubForge {
                 last.insert(user.login.to_ascii_lowercase(), (r.state, r.commit_id));
             }
             if n < 100 {
-                let own: Vec<String> = self_logins.iter().map(|l| l.to_ascii_lowercase()).collect();
-                let allowed: Vec<String> = allowed_approvers
-                    .iter()
-                    .map(|l| l.to_ascii_lowercase())
-                    .collect();
-                return Ok(last.into_iter().find_map(|(login, (state, commit))| {
-                    (!own.contains(&login)
-                        && !login.ends_with("[bot]")
-                        && allowed.contains(&login)
-                        && state == "APPROVED"
-                        && commit.as_deref() == Some(head_sha))
-                    .then_some(login)
-                }));
+                return Ok(evaluate_reviews(
+                    &last,
+                    self_logins,
+                    allowed_approvers,
+                    head_sha,
+                ));
             }
         }
         // Más de MAX_REVIEW_PAGES * 100 revisiones: no vimos el final (una anulación podría
@@ -726,5 +747,40 @@ impl GithubForge {
             return Err(ForgeCallError::InvalidResponse);
         }
         Ok(pr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn changes_requested_from_another_allowed_approver_vetoes_approval() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let self_logins = vec!["ak-bot".to_owned()];
+        let allowed = ["ana", "bob"];
+
+        let mut last = BTreeMap::new();
+        last.insert(
+            "ana".to_owned(),
+            ("APPROVED".to_owned(), Some(sha.to_owned())),
+        );
+        last.insert(
+            "bob".to_owned(),
+            ("CHANGES_REQUESTED".to_owned(), Some(sha.to_owned())),
+        );
+        assert_eq!(evaluate_reviews(&last, &self_logins, &allowed, sha), None);
+
+        // Un tercero fuera de `allowed` no veta a un aprobador autorizado.
+        last.remove("bob");
+        last.insert(
+            "stranger".to_owned(),
+            ("CHANGES_REQUESTED".to_owned(), Some(sha.to_owned())),
+        );
+        assert_eq!(
+            evaluate_reviews(&last, &self_logins, &allowed, sha).as_deref(),
+            Some("ana")
+        );
     }
 }

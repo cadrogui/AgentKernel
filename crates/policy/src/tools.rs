@@ -635,6 +635,49 @@ pub fn classify_write(tool: &str, path: Option<&str>, cwd: Option<&str>) -> Clas
     Classification::new(RiskClass::R1, RiskReason::Reversible, raw)
 }
 
+/// Clasificación léxica pura de una ruta relativa de repositorio (sin acceder al filesystem
+/// del host: sin `canonicalize` ni `symlink_metadata`; RH-17 r2).
+///
+/// Falla cerrado a `R3` si la ruta es vacía, absoluta (`/`), empieza con `~`, contiene `\` o
+/// NUL, o tiene algún segmento `..`. Preserva `R2` (`RiskReason::Unknown`) para rutas sensibles
+/// de escritura sin degradarlas a `R1`.
+pub(crate) fn classify_repo_path_lexical(raw: &str) -> Classification {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('~')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Classification::new(RiskClass::R3, RiskReason::Secrets, raw);
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in trimmed.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return Classification::new(RiskClass::R3, RiskReason::Secrets, raw),
+            p => parts.push(p),
+        }
+    }
+    if parts.is_empty() {
+        return Classification::new(RiskClass::R3, RiskReason::Secrets, raw);
+    }
+    let rel = format!("/{}", parts.join("/")).to_ascii_lowercase();
+    let single_segment = parts.len() <= 1;
+    if is_secret_path(&rel)
+        || is_ci_or_hook(&rel)
+        || is_authorized_keys(&rel)
+        || is_user_persistence_anchored(&rel)
+        || (single_segment && is_rc_or_gitconfig(&rel))
+    {
+        return Classification::new(RiskClass::R3, RiskReason::Secrets, raw);
+    }
+    if is_sensitive_for_write(&rel) {
+        return Classification::unknown(raw);
+    }
+    Classification::new(RiskClass::R1, RiskReason::Reversible, raw)
+}
+
 /// Cantidad de combinaciones de [`DirState`] para indexar cachés sin alocar claves.
 pub(crate) const DIR_STATE_BUCKETS: usize = 64;
 

@@ -1411,3 +1411,75 @@ async fn platform_halt_denies_run_and_merge_credentials_but_allows_verification(
         .unwrap();
     broker.revoke_merge(&mcred).await.unwrap();
 }
+
+/// RH-17 r2 (Carbon bloqueante 3): `github-merge` está reservada exclusivamente a
+/// `Binding::Merge`; `Broker::issue` y `Broker::issue_for_verification` la niegan incluso si
+/// está en el catálogo y `credentials.cedar` la concede al rol.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn github_merge_credential_is_denied_for_run_and_verification(pool: PgPool) {
+    let env = setup(pool).await;
+    // Agregamos `github-merge` al catálogo y un motor que la concede a `dev`.
+    {
+        let mut admin = env.admin.acquire().await.unwrap();
+        ak_store::credentials::catalog_set(
+            &mut admin,
+            &ak_store::credentials::CatalogEntry {
+                name: "github-merge".to_owned(),
+                kind: "github_installation_token".to_owned(),
+                provider: "static".to_owned(),
+                risk: 1,
+                reason: "reversible".to_owned(),
+                ttl_secs: 600,
+                env_var: "GH_MERGE_TOKEN".to_owned(),
+                scope: serde_json::json!({ "repositories": ["acme/api"] }),
+            },
+            "ana",
+        )
+        .await
+        .unwrap();
+    }
+    let mut files = ak_policy::PolicyFiles::read_dir(&policies_dir()).unwrap();
+    for (name, text) in &mut files.policies {
+        if name == "credentials.cedar" {
+            *text = text.replace(
+                r#"["credential:github-dev"].contains(resource.tool)"#,
+                r#"["credential:github-dev", "credential:github-merge"].contains(resource.tool)"#,
+            );
+        }
+    }
+    let engine = Arc::new(ak_policy::PolicyEngine::from_files(&files).unwrap());
+    {
+        let mut conn = env.app.acquire().await.unwrap();
+        ak_store::policies::record_version(
+            &mut conn,
+            "unknown",
+            engine.digest(),
+            &engine.policy_ids(),
+        )
+        .await
+        .unwrap();
+    }
+    let broker =
+        Broker::new(env.app.clone(), engine, "dev").with_provider(Arc::new(Fake::default()));
+
+    let active_run = env.run("dev", 0).await;
+    assert_eq!(
+        denied(
+            broker
+                .issue(&request(active_run, "github-merge", 600))
+                .await
+        ),
+        "merge_credential_not_for_run"
+    );
+
+    let verify_run = env.run("dev", 0).await;
+    env.end_run(verify_run).await;
+    assert_eq!(
+        denied(
+            broker
+                .issue_for_verification(verify_run, "github-merge")
+                .await
+        ),
+        "merge_credential_not_for_verification"
+    );
+}

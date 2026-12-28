@@ -391,7 +391,8 @@ fn pr_content_classifier_elevates_r3_and_fails_closed() {
     }
 
     // Diff con llave privada -> R3 Secrets.
-    let pem_diff = "+++ b/src/key.txt\n+-----BEGIN RSA PRIVATE KEY-----\n";
+    let pem_diff =
+        "--- /dev/null\n+++ b/src/key.txt\n@@ -0,0 +1 @@\n+-----BEGIN RSA PRIVATE KEY-----\n";
     let c = engine.classify_pr_content(Some(&files(&["src/key.txt"])), Some(pem_diff));
     assert_eq!(
         (c.class, c.reason, c.detail),
@@ -399,7 +400,7 @@ fn pr_content_classifier_elevates_r3_and_fails_closed() {
     );
 
     // Diff con token secreto -> R3 Secrets.
-    let tok_diff = "+++ b/src/cfg.rs\n+const T: &str = \"ghp_0123456789abcdef0123\";\n";
+    let tok_diff = "--- /dev/null\n+++ b/src/cfg.rs\n@@ -0,0 +1 @@\n+const T: &str = \"ghp_0123456789abcdef0123456789abcdef0123\";\n";
     let c = engine.classify_pr_content(Some(&files(&["src/cfg.rs"])), Some(tok_diff));
     assert_eq!(
         (c.class, c.reason, c.detail),
@@ -407,13 +408,13 @@ fn pr_content_classifier_elevates_r3_and_fails_closed() {
     );
 
     // Diff Terraform IAM / Secrets / borrado stateful -> R3.
-    let tf_iam = "+++ b/infra/main.tf\n+resource \"aws_iam_policy\" \"p\" {}\n";
+    let tf_iam = "--- /dev/null\n+++ b/infra/main.tf\n@@ -0,0 +1 @@\n+resource \"aws_iam_policy\" \"p\" {}\n";
     let c = engine.classify_pr_content(Some(&files(&["infra/main.tf"])), Some(tf_iam));
     assert_eq!(
         (c.class, c.reason, c.detail),
         (RiskClass::R3, RiskReason::Iam, "pr_diff_terraform_iam")
     );
-    let tf_sec = "+++ b/infra/main.tf\n+resource \"aws_secretsmanager_secret\" \"s\" {}\n";
+    let tf_sec = "--- /dev/null\n+++ b/infra/main.tf\n@@ -0,0 +1 @@\n+resource \"aws_secretsmanager_secret\" \"s\" {}\n";
     let c = engine.classify_pr_content(Some(&files(&["infra/main.tf"])), Some(tf_sec));
     assert_eq!(
         (c.class, c.reason, c.detail),
@@ -423,7 +424,7 @@ fn pr_content_classifier_elevates_r3_and_fails_closed() {
             "pr_diff_terraform_secret"
         )
     );
-    let tf_del = "--- a/infra/main.tf\n-resource \"aws_db_instance\" \"prod\" {\n";
+    let tf_del = "--- a/infra/main.tf\n+++ /dev/null\n@@ -1 +0,0 @@\n-resource \"aws_db_instance\" \"prod\" {\n";
     let c = engine.classify_pr_content(Some(&files(&["infra/main.tf"])), Some(tf_del));
     assert_eq!(
         (c.class, c.reason, c.detail),
@@ -435,7 +436,7 @@ fn pr_content_classifier_elevates_r3_and_fails_closed() {
     );
 
     // Diff Kubernetes RBAC / Secret -> R3.
-    let k8s_rbac = "+++ b/k8s/rbac.yaml\n+kind: ClusterRoleBinding\n";
+    let k8s_rbac = "--- /dev/null\n+++ b/k8s/rbac.yaml\n@@ -0,0 +1 @@\n+kind: ClusterRoleBinding\n";
     let c = engine.classify_pr_content(Some(&files(&["k8s/rbac.yaml"])), Some(k8s_rbac));
     assert_eq!(
         (c.class, c.reason, c.detail),
@@ -443,7 +444,7 @@ fn pr_content_classifier_elevates_r3_and_fails_closed() {
     );
 
     // Diff SQL destructivo -> R3 DataDestruction.
-    let sql_drop = "+++ b/migrations/01.sql\n+DROP TABLE users;\n";
+    let sql_drop = "--- /dev/null\n+++ b/migrations/01.sql\n@@ -0,0 +1 @@\n+DROP TABLE users;\n";
     let c = engine.classify_pr_content(Some(&files(&["migrations/01.sql"])), Some(sql_drop));
     assert_eq!(
         (c.class, c.reason, c.detail),

@@ -277,6 +277,13 @@ impl Broker {
                 )
                 .await);
         }
+        // RH-17 (criterio 5): `github-merge` está reservada exclusivamente a `Binding::Merge`;
+        // nunca se emite para corridas del agente aunque `credentials.cedar` la otorgue al rol.
+        if req.name == "github-merge" {
+            return Err(self
+                .deny(req.run_id, req.name, "merge_credential_not_for_run", empty)
+                .await);
+        }
         let Some(entry) = entry else {
             return Err(self
                 .deny(req.run_id, req.name, "unknown_credential", empty)
@@ -465,6 +472,11 @@ impl Broker {
         let empty = binding.details(run.workspace_repo.as_deref());
         match binding {
             Binding::Publish => {
+                if name == "github-merge" {
+                    return Err(self
+                        .deny(run_id, name, "merge_credential_not_for_publish", empty)
+                        .await);
+                }
                 let Some(repo) = run.workspace_repo.as_deref() else {
                     return Err(self
                         .deny(run_id, name, "run_without_workspace_repo", empty)
@@ -484,7 +496,20 @@ impl Broker {
                     Some(_) => {}
                 }
             }
-            Binding::Merge(_) | Binding::Verification => {
+            Binding::Verification => {
+                if self.publish_credentials.values().any(|c| c == name) {
+                    return Err(self
+                        .deny(run_id, name, "publish_credential_not_for_run", empty)
+                        .await);
+                }
+                // RH-17 (criterio 5): `github-merge` nunca se emite para verificadores (p. ej. canary).
+                if name == "github-merge" {
+                    return Err(self
+                        .deny(run_id, name, "merge_credential_not_for_verification", empty)
+                        .await);
+                }
+            }
+            Binding::Merge(_) => {
                 if self.publish_credentials.values().any(|c| c == name) {
                     return Err(self
                         .deny(run_id, name, "publish_credential_not_for_run", empty)

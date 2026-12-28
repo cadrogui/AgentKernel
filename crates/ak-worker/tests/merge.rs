@@ -70,7 +70,13 @@ fn pr_json(f: &ForgeState) -> Value {
 
 fn default_clean_diff(files: &[String]) -> String {
     let target = files.first().map(String::as_str).unwrap_or("src/lib.rs");
-    format!("--- a/{target}\n+++ b/{target}\n@@ -1 +1 @@\n-old\n+new\n")
+    if target.ends_with(".tf") {
+        format!(
+            "--- a/{target}\n+++ b/{target}\n@@ -1,3 +1,3 @@\n resource \"aws_instance\" \"web\" {{\n-  instance_type = \"t3.micro\"\n+  instance_type = \"t3.small\"\n }}\n"
+        )
+    } else {
+        format!("--- a/{target}\n+++ b/{target}\n@@ -1 +1 @@\n-old\n+new\n")
+    }
 }
 
 fn wants_diff(headers: &HeaderMap) -> bool {
@@ -2341,7 +2347,7 @@ async fn rh17_awaiting_review_expires_and_emits_review_timeout_event(pool: PgPoo
 async fn rh17_r3_is_decided_from_pr_diff_content(pool: PgPool) {
     let c = ctx(&pool, &["src/main.tf"]).await;
     c.forge.lock().unwrap().diff = Some(
-        "--- a/src/main.tf\n+++ b/src/main.tf\n@@ -1 +1,3 @@\n+resource \"aws_iam_role\" \"admin\" {\n+  name = \"admin\"\n+}\n"
+        "--- a/src/main.tf\n+++ b/src/main.tf\n@@ -0,0 +1,3 @@\n+resource \"aws_iam_role\" \"admin\" {\n+  name = \"admin\"\n+}\n"
             .into(),
     );
     let id = issue_from_pr(&pool, RiskClass::R1).await;
@@ -2476,4 +2482,56 @@ async fn rh17_merge_requires_dedicated_github_merge_credential(pool: PgPool) {
         );
         assert!(forge.lock().unwrap().merges.is_empty());
     }
+}
+
+/// RH-17 r2 (Carbon bloqueante 3): el worker rechaza arrancar si un verificador `canary`
+/// intenta usar la credencial reservada `github-merge`.
+#[sqlx::test(migrator = "ak_store::MIGRATOR")]
+async fn rh17_canary_verifier_cannot_use_github_merge_credential(pool: PgPool) {
+    let s = setup("success", None);
+    let policies = test_merge_policies(&[], None);
+    write_role(
+        &s.roles,
+        &format!(
+            "name = \"{ROLE}\"\n\
+             tools = [\"Bash\", \"Read\"]\n\
+             [[verifiers]]\n\
+             name = \"rollout\"\n\
+             kind = \"canary\"\n\
+             namespace = \"prod\"\n\
+             deployment = \"api\"\n\
+             server = \"https://k8s.example.invalid\"\n\
+             credential = \"github-merge\"\n\
+             window_secs = 30\n\
+             interval_secs = 5\n\
+             rollout_timeout_secs = 60\n\
+             [[verifiers.slo]]\n\
+             name = \"errors\"\n\
+             query = \"up\"\n\
+             max = 0.05\n\
+             [[profiles]]\n\
+             name = \"dev-subscription\"\n\
+             harness = \"claude_code_cli\"\n\
+             provider = \"subscription\"\n\
+             model = \"claude-sonnet-5-5\"\n\
+             max_turns = 30\n"
+        ),
+    );
+    let mut cfg = s.config.clone();
+    cfg.policies_dir = policies.path().to_path_buf();
+    cfg.prometheus_url = Some("http://127.0.0.1:9090".into());
+    let err = match ak_worker::Worker::new(
+        cfg,
+        app_pool(&pool).await,
+        ak_scheduler::Metrics::new().unwrap(),
+    )
+    .await
+    {
+        Ok(_) => panic!("un verificador canary no puede declarar github-merge"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("github-merge") && err.to_string().contains("canary"),
+        "error inesperado: {err}"
+    );
 }

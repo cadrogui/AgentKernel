@@ -750,6 +750,7 @@ impl Worker {
             &config.roles_dir,
             &roles,
             &variants,
+            &verifier_specs,
             &merge_specs,
             &config.repos,
         )?;
@@ -7395,11 +7396,13 @@ fn check_publish_credentials(
 }
 
 /// RH-17 (criterio 5): la operación de merge exige la credencial dedicada `github-merge`,
-/// distinta de `publish_credential` y nunca declarada en los roles/sandbox del agente.
+/// distinta de `publish_credential` y nunca declarada en los roles/sandbox del agente ni en un
+/// verificador `canary`.
 fn check_merge_credentials(
     roles_dir: &Path,
     roles: &BTreeMap<String, Arc<Role>>,
     variants: &BTreeMap<(String, String), Variant>,
+    verifier_specs: &BTreeMap<String, Vec<VerifierSpec>>,
     merge_specs: &BTreeMap<String, ak_verifiers::merge::MergeSpec>,
     repos: &ak_policy::repos::RepoRegistry,
 ) -> Result<(), WorkerError> {
@@ -7414,6 +7417,22 @@ fn check_merge_credentials(
                     spec.credential
                 ),
             });
+        }
+    }
+    for (role_name, specs) in verifier_specs {
+        for spec in specs {
+            if let VerifierSpec::Canary { credential, .. } = spec
+                && credential == merge_cred
+            {
+                return Err(WorkerError::Roles {
+                    path: roles_dir.display().to_string(),
+                    message: format!(
+                        "el rol {role_name:?} declara la credencial {merge_cred:?} en un \
+                         verificador canary, pero {merge_cred:?} está reservada exclusivamente \
+                         para [merge] (RH-17)"
+                    ),
+                });
+            }
         }
     }
     for repo in repos.iter() {
