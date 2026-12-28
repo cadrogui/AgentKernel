@@ -454,12 +454,19 @@ const PREFIX_RULES: &[PrefixRule] = &[
     },
 ];
 
-/// Primera regla que dispara el texto, si alguna. Determinista y sin estado.
+/// Longitud máxima del esquema URL (RFC 3986) al buscar credenciales embebidas `esquema://u:p@`.
+/// Acota el retroceso a O(1) para que `find_secret` sea estrictamente O(N) incluso en líneas de 2 MiB.
+const MAX_URL_SCHEME_LEN: usize = 32;
+
+/// Primera regla que dispara el texto, si alguna. Determinista, sin estado y O(N).
 pub fn find_secret(text: &str) -> Option<SecretRule> {
     let bytes = text.as_bytes();
     for start in 0..bytes.len() {
+        let rest = &bytes[start..];
+        if bytes[start] == b':' && rest.starts_with(b"://") && url_credentials_at(bytes, start) {
+            return Some(SecretRule::UrlCredentials);
+        }
         let at_boundary = start == 0 || !is_alnum(bytes[start - 1]);
-        let rest = &text.as_bytes()[start..];
         if at_boundary {
             for rule in PREFIX_RULES {
                 for prefix in rule.prefixes {
@@ -479,6 +486,38 @@ pub fn find_secret(text: &str) -> Option<SecretRule> {
         return Some(SecretRule::PrivateKey);
     }
     None
+}
+
+/// Comprueba `esquema://usuario:clave@` anclado en `://` (`colon_idx`), retrocediendo como mucho
+/// [`MAX_URL_SCHEME_LEN`] bytes para validar el esquema RFC 3986. Estrictamente O(1) amortizado.
+fn url_credentials_at(bytes: &[u8], colon_idx: usize) -> bool {
+    if colon_idx == 0 {
+        return false;
+    }
+    let min_start = colon_idx.saturating_sub(MAX_URL_SCHEME_LEN);
+    let mut scheme_start = colon_idx;
+    while scheme_start > min_start
+        && (bytes[scheme_start - 1].is_ascii_alphanumeric()
+            || matches!(bytes[scheme_start - 1], b'+' | b'-' | b'.'))
+    {
+        scheme_start -= 1;
+    }
+    if scheme_start == colon_idx || !bytes[scheme_start].is_ascii_alphabetic() {
+        return false;
+    }
+    if scheme_start > 0 && is_alnum(bytes[scheme_start - 1]) {
+        return false;
+    }
+    let userinfo_at = colon_idx + 3;
+    let userinfo = run_len(bytes, userinfo_at, |b| {
+        !b.is_ascii_whitespace() && !matches!(b, b'/' | b'@' | b'?' | b'#')
+    });
+    let userinfo_bytes = &bytes[userinfo_at..userinfo_at + userinfo];
+    bytes.get(userinfo_at + userinfo) == Some(&b'@')
+        && userinfo_bytes
+            .iter()
+            .position(|b| *b == b':')
+            .is_some_and(|colon| colon > 0 && userinfo_bytes.len() - colon > 3)
 }
 
 fn structured_at(bytes: &[u8], start: usize) -> Option<SecretRule> {
@@ -510,25 +549,6 @@ fn structured_at(bytes: &[u8], start: usize) -> Option<SecretRule> {
             && run_len(bytes, secret_at.min(bytes.len()), is_hex) >= 32
         {
             return Some(SecretRule::AgentKernelKey);
-        }
-    }
-    // Credenciales en una URL: `esquema://usuario:clave@`.
-    if bytes[start].is_ascii_alphabetic() {
-        let scheme = run_len(bytes, start, |b| b.is_ascii_alphanumeric() || b == b'+');
-        let after = start + scheme;
-        if bytes[after..].starts_with(b"://") {
-            let userinfo_at = after + 3;
-            let userinfo = run_len(bytes, userinfo_at, |b| {
-                !b.is_ascii_whitespace() && !matches!(b, b'/' | b'@' | b'?' | b'#')
-            });
-            let userinfo_bytes = &bytes[userinfo_at..userinfo_at + userinfo];
-            if bytes.get(userinfo_at + userinfo) == Some(&b'@')
-                && let Some(colon) = userinfo_bytes.iter().position(|b| *b == b':')
-                && colon > 0
-                && userinfo_bytes.len() - colon > 3
-            {
-                return Some(SecretRule::UrlCredentials);
-            }
         }
     }
     // `password = <valor>`: el valor tiene 12+ caracteres sin espacios, con letras y dígitos.
@@ -745,5 +765,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(draft.secret(), Some(SecretRule::GithubToken));
+    }
+
+    #[test]
+    fn find_secret_is_linear_on_two_megabyte_plus_repeated_line() {
+        let big = "a+".repeat(1_000_000);
+        let start = std::time::Instant::now();
+        assert_eq!(find_secret(&big), None);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "find_secret tardó {:?} en 2 MiB (posible regresión O(N^2))",
+            start.elapsed()
+        );
     }
 }

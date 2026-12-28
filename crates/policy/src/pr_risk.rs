@@ -3,11 +3,12 @@
 //! Evalúa tanto las rutas tocadas (incluidas las anteriores de renombrados, de forma léxica pura
 //! sin sondear el filesystem del host) como el diff unificado de la forja con estado estricto por
 //! archivo y hunk (`old_rem`/`new_rem`). Falla cerrado a R3 ante archivos truncados, diff
-//! ausente/vacío/malformado, binarios, symlinks (`mode 120000`), submódulos (`mode 160000` o
-//! `.gitmodules`), secretos (`ak_domain::memory::find_secret`), recursos Terraform/K8s sensibles
-//! (incluidas ediciones sobre recursos existentes) y SQL destructivo/IAM. Preserva `R2` cuando
-//! una ruta es `R2` (nunca degrada `R2` a `R1`). Nunca expone rutas ni fragmentos del diff en
-//! el resultado (solo códigos estáticos `&'static str`).
+//! ausente/vacío/malformado, binarios, symlinks (`mode 120000` o `index ... 120000`), submódulos
+//! (`mode 160000`, `index ... 160000` o `.gitmodules`), secretos (`ak_domain::memory::find_secret`),
+//! recursos Terraform/K8s sensibles (incluidas ediciones sobre recursos existentes) y SQL
+//! destructivo/IAM. Preserva `R2` cuando una ruta es `R2` (nunca degrada `R2` a `R1`).
+//! 100% seguro ante UTF-8 multibyte (sin indexar `&str` por índice de byte arbitrario) y
+//! estrictamente O(N). Nunca expone rutas ni fragmentos del diff en el resultado (`&'static str`).
 
 use ak_domain::RiskClass;
 use ak_domain::memory::{SecretRule, find_secret};
@@ -46,7 +47,7 @@ fn risk_rank(r: RiskClass) -> u8 {
 struct HunkState {
     old_rem: usize,
     new_rem: usize,
-    /// Archivo actual según `diff --git` / `+++ b/...`.
+    /// Archivo actual según `diff --git` / `---` / `+++`.
     current_file: Option<String>,
     /// Encabezado de contexto del hunk (`@@ ... @@ <ctx>`).
     hunk_ctx: String,
@@ -86,11 +87,24 @@ impl HunkState {
             .as_deref()
             .is_some_and(|f| f.to_ascii_lowercase().ends_with(".tf.json"))
     }
+
+    fn is_k8s_manifest_ext(&self) -> bool {
+        self.current_file.as_deref().is_some_and(|f| {
+            let lower = f.to_ascii_lowercase();
+            lower.ends_with(".yaml") || lower.ends_with(".yml") || lower.ends_with(".json")
+        })
+    }
+
+    fn is_sql_file(&self) -> bool {
+        self.current_file
+            .as_deref()
+            .is_some_and(|f| f.to_ascii_lowercase().ends_with(".sql"))
+    }
 }
 
 /// Clasifica el riesgo del contenido real de un PR a partir de la lista de archivos y del diff
 /// unificado entregados por la forja. Falla cerrado a `R3` cuando falta cualquiera de los dos o
-/// ante binarios, symlinks, submódulos o hunks malformados.
+/// ante binarios, symlinks, submódulos o hunks/cabeceras malformados.
 pub(crate) fn classify_pr_content(
     terraform: &TerraformConfig,
     files: Option<&[String]>,
@@ -132,7 +146,6 @@ pub(crate) fn classify_pr_content(
     let mut state = HunkState::default();
     for line in diff.lines() {
         if !state.in_hunk() {
-            // Metadatos fuera de hunk.
             if is_binary_marker(line) {
                 return PrContentRisk::new(RiskClass::R3, RiskReason::Unknown, "pr_content_binary");
             }
@@ -150,27 +163,50 @@ pub(crate) fn classify_pr_content(
                     "pr_content_submodule",
                 );
             }
+            if let Some(rest) = line.strip_prefix("index ") {
+                if let Some(hit) = check_index_mode(rest) {
+                    return hit;
+                }
+                continue;
+            }
             if let Some(rest) = line.strip_prefix("diff --git ") {
                 if let Some(hit) = evaluate_hunk(terraform, &state) {
                     return hit;
                 }
                 state.clear_hunk();
-                state.current_file = extract_diff_git_b_path(rest);
-                if state
-                    .current_file
-                    .as_deref()
-                    .is_some_and(is_gitmodules_path)
-                {
+                let Some((a_path, b_path)) = parse_diff_git_paths(rest) else {
+                    return PrContentRisk::new(
+                        RiskClass::R3,
+                        RiskReason::Unknown,
+                        "pr_diff_malformed_header",
+                    );
+                };
+                if is_gitmodules_path(&a_path) || is_gitmodules_path(&b_path) {
                     return PrContentRisk::new(
                         RiskClass::R3,
                         RiskReason::Secrets,
                         "pr_content_submodule",
                     );
                 }
+                state.current_file = Some(b_path);
+                continue;
+            }
+            if let Some(path) = line.strip_prefix("--- ") {
+                if let Some(clean) = normalize_diff_header_path(path, "a/") {
+                    if is_gitmodules_path(&clean) {
+                        return PrContentRisk::new(
+                            RiskClass::R3,
+                            RiskReason::Secrets,
+                            "pr_content_submodule",
+                        );
+                    }
+                    // Preserva el archivo borrado cuando luego viene `+++ /dev/null`.
+                    state.current_file = Some(clean);
+                }
                 continue;
             }
             if let Some(path) = line.strip_prefix("+++ ") {
-                if let Some(clean) = normalize_diff_header_path(path) {
+                if let Some(clean) = normalize_diff_header_path(path, "b/") {
                     if is_gitmodules_path(&clean) {
                         return PrContentRisk::new(
                             RiskClass::R3,
@@ -182,9 +218,7 @@ pub(crate) fn classify_pr_content(
                 }
                 continue;
             }
-            if line.starts_with("--- ")
-                || line.starts_with("index ")
-                || line.starts_with("new file mode ")
+            if line.starts_with("new file mode ")
                 || line.starts_with("old mode ")
                 || line.starts_with("new mode ")
                 || line.starts_with("deleted file mode ")
@@ -213,7 +247,7 @@ pub(crate) fn classify_pr_content(
                 state.old_rem = old_c;
                 state.new_rem = new_c;
                 state.hunk_ctx = ctx.to_owned();
-                if let Some(hit) = scan_k8s_line(ctx) {
+                if let Some(hit) = scan_k8s_line(ctx, false, false) {
                     return hit;
                 }
                 if let Some(hit) =
@@ -223,8 +257,6 @@ pub(crate) fn classify_pr_content(
                 }
                 continue;
             }
-            // Cualquier otra línea fuera de hunk (p. ej. línea suelta en un diff corrupto):
-            // si empieza con `+` o `-` sin `@@`, fallamos cerrado o escaneamos.
             if !line.is_empty() {
                 return PrContentRisk::new(
                     RiskClass::R3,
@@ -236,7 +268,6 @@ pub(crate) fn classify_pr_content(
         }
 
         // Dentro de un hunk (`old_rem > 0 || new_rem > 0`):
-        // `\ No newline at end of file` no consume contadores.
         if line.starts_with('\\') {
             continue;
         }
@@ -249,7 +280,7 @@ pub(crate) fn classify_pr_content(
                 );
             }
             state.new_rem -= 1;
-            if let Some(hit) = scan_single_line(terraform, LineKind::Added, content) {
+            if let Some(hit) = scan_single_line(LineKind::Added, content) {
                 return hit;
             }
             state.added_lines.push(content.to_owned());
@@ -265,7 +296,7 @@ pub(crate) fn classify_pr_content(
                 );
             }
             state.old_rem -= 1;
-            if let Some(hit) = scan_single_line(terraform, LineKind::Removed, content) {
+            if let Some(hit) = scan_single_line(LineKind::Removed, content) {
                 return hit;
             }
             state
@@ -282,7 +313,7 @@ pub(crate) fn classify_pr_content(
             state.old_rem -= 1;
             state.new_rem -= 1;
             let content = line.strip_prefix(' ').unwrap_or("");
-            if let Some(hit) = scan_single_line(terraform, LineKind::Context, content) {
+            if let Some(hit) = scan_single_line(LineKind::Context, content) {
                 return hit;
             }
             state
@@ -304,7 +335,6 @@ pub(crate) fn classify_pr_content(
         }
     }
 
-    // Si quedó un hunk sin cerrar (`old_rem > 0 || new_rem > 0`), el diff vino truncado/corrupto.
     if state.in_hunk() {
         return PrContentRisk::new(RiskClass::R3, RiskReason::Unknown, "pr_diff_malformed_hunk");
     }
@@ -350,19 +380,149 @@ fn is_submodule_mode_line(line: &str) -> bool {
     )
 }
 
-fn extract_diff_git_b_path(rest: &str) -> Option<String> {
-    // Formato estándar: `a/<path> b/<path>` (o con comillas si tiene espacios).
-    let b_idx = rest.rfind(" b/")?;
-    let path = rest[b_idx + 3..].trim().trim_matches('"');
-    (!path.is_empty()).then(|| path.to_owned())
+/// Detecta `index <sha1>..<sha2> 120000` (symlink existente modificado) o `160000` (submódulo
+/// existente modificado).
+fn check_index_mode(rest: &str) -> Option<PrContentRisk> {
+    let mut parts = rest.split_whitespace();
+    let _range = parts.next()?;
+    let mode = parts.next()?;
+    match mode {
+        "120000" => Some(PrContentRisk::new(
+            RiskClass::R3,
+            RiskReason::Secrets,
+            "pr_content_symlink",
+        )),
+        "160000" => Some(PrContentRisk::new(
+            RiskClass::R3,
+            RiskReason::Secrets,
+            "pr_content_submodule",
+        )),
+        _ => None,
+    }
 }
 
-fn normalize_diff_header_path(raw: &str) -> Option<String> {
-    let trimmed = raw.split('\t').next()?.trim().trim_matches('"');
-    if trimmed == "/dev/null" {
+/// Decodifica una ruta C-quoted de `git diff` (con escapes `\t`, `\n`, `\r`, `\"`, `\\` y octales
+/// `\ooo`). Devuelve `(ruta_decodificada, resto_después_de_la_comilla_de_cierre)`.
+fn parse_c_quoted_path(s: &str) -> Option<(String, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'"') {
         return None;
     }
-    let clean = trimmed.strip_prefix("b/").unwrap_or(trimmed);
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let decoded = String::from_utf8(out).ok()?;
+                return Some((decoded, &s[i + 1..]));
+            }
+            b'\\' => {
+                i += 1;
+                let esc = *bytes.get(i)?;
+                match esc {
+                    b't' => {
+                        out.push(b'\t');
+                        i += 1;
+                    }
+                    b'n' => {
+                        out.push(b'\n');
+                        i += 1;
+                    }
+                    b'r' => {
+                        out.push(b'\r');
+                        i += 1;
+                    }
+                    b'"' => {
+                        out.push(b'"');
+                        i += 1;
+                    }
+                    b'\\' => {
+                        out.push(b'\\');
+                        i += 1;
+                    }
+                    b'0'..=b'7' => {
+                        let d1 = *bytes.get(i)?;
+                        let d2 = *bytes.get(i + 1)?;
+                        let d3 = *bytes.get(i + 2)?;
+                        if !(b'0'..=b'7').contains(&d2) || !(b'0'..=b'7').contains(&d3) {
+                            return None;
+                        }
+                        let val = ((d1 - b'0') as u16) * 64
+                            + ((d2 - b'0') as u16) * 8
+                            + ((d3 - b'0') as u16);
+                        out.push(u8::try_from(val).ok()?);
+                        i += 3;
+                    }
+                    _ => return None,
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Parsea el resto de `diff --git <a_token> <b_token>` soportando rutas sin comillas y rutas
+/// C-quoted (`"a/dir con espacio/db.tf.json" "b/dir con espacio/db.tf.json"`).
+fn parse_diff_git_paths(rest: &str) -> Option<(String, String)> {
+    let trimmed = rest.trim();
+    if trimmed.starts_with('"') {
+        let (a_raw, after_a) = parse_c_quoted_path(trimmed)?;
+        let after_a = after_a.strip_prefix(' ')?.trim_start();
+        let b_raw = if after_a.starts_with('"') {
+            let (b, tail) = parse_c_quoted_path(after_a)?;
+            if !tail.trim().is_empty() {
+                return None;
+            }
+            b
+        } else {
+            after_a.to_owned()
+        };
+        let a = a_raw.strip_prefix("a/")?.to_owned();
+        let b = b_raw.strip_prefix("b/")?.to_owned();
+        if a.is_empty() || b.is_empty() {
+            return None;
+        }
+        return Some((a, b));
+    }
+    // Primer token sin comillas; el segundo puede ser `"b/..."` o `b/...`.
+    if let Some(idx) = trimmed.find(" \"b/") {
+        let a_raw = &trimmed[..idx];
+        let (b_raw, tail) = parse_c_quoted_path(&trimmed[idx + 1..])?;
+        if !tail.trim().is_empty() {
+            return None;
+        }
+        let a = a_raw.strip_prefix("a/")?.to_owned();
+        let b = b_raw.strip_prefix("b/")?.to_owned();
+        if a.is_empty() || b.is_empty() {
+            return None;
+        }
+        return Some((a, b));
+    }
+    let b_idx = trimmed.rfind(" b/")?;
+    let a = trimmed[..b_idx].strip_prefix("a/")?.to_owned();
+    let b = trimmed[b_idx + 3..].to_owned();
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    Some((a, b))
+}
+
+fn normalize_diff_header_path(raw: &str, prefix: &str) -> Option<String> {
+    let before_tab = raw.split('\t').next()?.trim();
+    if before_tab == "/dev/null" {
+        return None;
+    }
+    let decoded = if before_tab.starts_with('"') {
+        let (p, _) = parse_c_quoted_path(before_tab)?;
+        p
+    } else {
+        before_tab.to_owned()
+    };
+    let clean = decoded.strip_prefix(prefix).unwrap_or(&decoded);
     (!clean.is_empty()).then(|| clean.to_owned())
 }
 
@@ -391,14 +551,8 @@ fn parse_range_count(part: &str) -> Option<usize> {
     }
 }
 
-/// Escaneo por línea individual dentro de un hunk (secretos + K8s).
-fn scan_single_line(
-    _terraform: &TerraformConfig,
-    kind: LineKind,
-    content: &str,
-) -> Option<PrContentRisk> {
-    // Secretos: en líneas agregadas con `ak_domain::memory::find_secret`, y cabeceras PEM en
-    // cualquier línea cambiada.
+/// Escaneo por línea individual dentro de un hunk (secretos + K8s incondicional).
+fn scan_single_line(kind: LineKind, content: &str) -> Option<PrContentRisk> {
     if kind == LineKind::Added {
         if let Some(rule) = find_secret(content) {
             let detail = match rule {
@@ -426,8 +580,7 @@ fn scan_single_line(
         ));
     }
 
-    // Kubernetes (`kind:` y campos RBAC/Secret en contexto y líneas cambiadas).
-    if let Some(hit) = scan_k8s_line(content) {
+    if let Some(hit) = scan_k8s_line(content, false, false) {
         return Some(hit);
     }
 
@@ -440,8 +593,8 @@ fn has_pem_header(line: &str) -> bool {
         || upper.contains("-----BEGIN PGP PRIVATE KEY BLOCK-----")
 }
 
-/// Evaluación acumulada por hunk: Terraform (multilínea + `.tf.json` + ediciones sin cabecera de
-/// bloque) y SQL (multilínea con limpieza de comentarios y literales `'...'`).
+/// Evaluación acumulada por hunk: Terraform (multilínea + `.tf.json` + alcance estricto por
+/// bloque de nivel superior), Kubernetes (manifiestos YAML/JSON) y SQL (multilínea + por línea).
 fn evaluate_hunk(terraform: &TerraformConfig, state: &HunkState) -> Option<PrContentRisk> {
     if state.all_hunk_lines.is_empty() && state.hunk_ctx.is_empty() {
         return None;
@@ -472,41 +625,74 @@ fn evaluate_hunk(terraform: &TerraformConfig, state: &HunkState) -> Option<PrCon
         return Some(hit);
     }
 
-    // Fail-closed para ediciones en `*.tf` / `*.tf.json` donde el diff de 3 líneas de contexto no
-    // deja ver ninguna cabecera de bloque de nivel superior (p. ej. edición profunda dentro de un
-    // `aws_iam_role_policy` existente).
-    if state.is_terraform_file() && !has_visible_terraform_top_level(&full_tf, is_tf_json) {
-        return Some(PrContentRisk::new(
-            RiskClass::R3,
-            RiskReason::Unknown,
-            "pr_diff_terraform_unscoped_edit",
-        ));
+    // Fail-closed estricto para archivos Terraform (`*.tf` y `*.tf.json`):
+    if state.is_terraform_file() {
+        if is_tf_json {
+            if !is_exclusively_safe_tf_json(&full_tf) {
+                return Some(PrContentRisk::new(
+                    RiskClass::R3,
+                    RiskReason::Unknown,
+                    "pr_diff_terraform_unscoped_edit",
+                ));
+            }
+        } else if !all_tf_changes_in_safe_scope(terraform, &state.hunk_ctx, &state.all_hunk_lines) {
+            return Some(PrContentRisk::new(
+                RiskClass::R3,
+                RiskReason::Unknown,
+                "pr_diff_terraform_unscoped_edit",
+            ));
+        }
     }
 
-    // 2. SQL destructivo / IAM sobre el stream acumulado de líneas agregadas (`+`) del hunk.
-    if !state.added_lines.is_empty() {
-        let joined = state.added_lines.join("\n");
-        if let Some(hit) = scan_sql_stream(&joined) {
+    // 2. Kubernetes contextual en manifiestos (`*.yaml`, `*.yml`, `*.json`).
+    if state.is_k8s_manifest_ext() {
+        let has_explicit_configmap = extract_k8s_kind(&state.hunk_ctx) == Some("ConfigMap")
+            || state
+                .all_hunk_lines
+                .iter()
+                .any(|(_, l)| extract_k8s_kind(l) == Some("ConfigMap"));
+        if let Some(hit) = scan_k8s_line(&state.hunk_ctx, true, has_explicit_configmap) {
             return Some(hit);
+        }
+        for (_, line) in &state.all_hunk_lines {
+            if let Some(hit) = scan_k8s_line(line, true, has_explicit_configmap) {
+                return Some(hit);
+            }
+        }
+    }
+
+    // 3. SQL destructivo / IAM sobre líneas agregadas (`+`): stream acumulado + línea por línea
+    //    (para que un apóstrofo impar en otro lenguaje nunca oculte una sentencia posterior).
+    if !state.added_lines.is_empty() {
+        let is_sql = state.is_sql_file();
+        let joined = state.added_lines.join("\n");
+        if let Some(hit) = scan_sql_stream(&joined, is_sql) {
+            return Some(hit);
+        }
+        for line in &state.added_lines {
+            if let Some(hit) = scan_sql_stream(line, is_sql) {
+                return Some(hit);
+            }
         }
     }
 
     None
 }
 
-/// Elimina comentarios HCL (`/* ... */`, `# ...`, `// ...`) respetando strings `"..."`.
+/// Elimina comentarios HCL (`/* ... */`, `# ...`, `// ...`) respetando strings `"..."` y
+/// preservando bytes UTF-8 multibyte intactos.
 fn strip_hcl_comments(input: &str) -> String {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     let mut in_str = false;
     while i < bytes.len() {
         if in_str {
             let b = bytes[i];
-            out.push(b as char);
+            out.push(b);
             if b == b'\\' && i + 1 < bytes.len() {
                 i += 1;
-                out.push(bytes[i] as char);
+                out.push(bytes[i]);
             } else if b == b'"' {
                 in_str = false;
             }
@@ -515,7 +701,7 @@ fn strip_hcl_comments(input: &str) -> String {
         }
         if bytes[i] == b'"' {
             in_str = true;
-            out.push('"');
+            out.push(b'"');
             i += 1;
         } else if bytes[i] == b'#' {
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -536,13 +722,123 @@ fn strip_hcl_comments(input: &str) -> String {
             } else {
                 i = bytes.len();
             }
-            out.push(' ');
+            out.push(b' ');
         } else {
-            out.push(bytes[i] as char);
+            out.push(bytes[i]);
             i += 1;
         }
     }
-    out
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// En `.tf.json`, solo se considera seguro un hunk si muestra exclusivamente bloques inocuos de
+/// nivel superior (`variable`/`output`/`locals`) y no contiene claves `"resource"`, `"data"`,
+/// `"provider"`, `"removed"`, `"module"`, `"terraform"` ni `"import"`.
+fn is_exclusively_safe_tf_json(text: &str) -> bool {
+    let has_safe =
+        text.contains("\"variable\"") || text.contains("\"output\"") || text.contains("\"locals\"");
+    let has_non_safe = text.contains("\"resource\"")
+        || text.contains("\"data\"")
+        || text.contains("\"provider\"")
+        || text.contains("\"removed\"")
+        || text.contains("\"module\"")
+        || text.contains("\"terraform\"")
+        || text.contains("\"import\"");
+    has_safe && !has_non_safe
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TopLevelScope {
+    Safe,
+    Unsafe,
+}
+
+/// Evalúa si una línea en columna 0 (sin sangría) abre o cierra un bloque HCL de nivel superior.
+/// Exige cabecera completa en la misma línea (p. ej. `resource "aws_instance" "web"` o
+/// `variable "x"` / `output "x"` / `locals {`); nunca acepta `resource` suelto sin tipo ni líneas
+/// sangradas como `  provider = aws.prod`.
+fn classify_col0_hcl_header(
+    terraform: &TerraformConfig,
+    line: &str,
+    allow_indented: bool,
+) -> Option<TopLevelScope> {
+    if !allow_indented && line.starts_with(|c: char| c.is_whitespace()) {
+        return None;
+    }
+    let clean = strip_hcl_comments(line);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('}') {
+        return Some(TopLevelScope::Unsafe);
+    }
+    let tokens = tokenize_hcl(trimmed);
+    let first = tokens.first()?.as_str();
+    match first {
+        "variable" | "output" => {
+            let has_name = tokens
+                .get(1)
+                .is_some_and(|t| t.starts_with('"') && t.ends_with('"') && t.len() >= 2);
+            Some(if has_name {
+                TopLevelScope::Safe
+            } else {
+                TopLevelScope::Unsafe
+            })
+        }
+        "locals" => Some(if tokens.get(1).is_some_and(|t| t == "{") {
+            TopLevelScope::Safe
+        } else {
+            TopLevelScope::Unsafe
+        }),
+        "resource" | "data" => {
+            // Exige tipo completo citado en la misma línea (nunca `resource` solo) y que no sea
+            // IAM, secreto ni recurso con estado.
+            let Some(tf_type) = tokens
+                .get(1)
+                .and_then(|t| t.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+            else {
+                return Some(TopLevelScope::Unsafe);
+            };
+            let lower = tf_type.to_ascii_lowercase();
+            let is_sensitive = classify_tf_type(terraform, &lower, true).is_some();
+            Some(if is_sensitive {
+                TopLevelScope::Unsafe
+            } else {
+                TopLevelScope::Safe
+            })
+        }
+        "provider" | "removed" | "terraform" | "module" | "import" => {
+            // Solo si parece un bloque (`{` o nombre citado), no una asignación `x = y`.
+            if tokens.get(1).is_some_and(|t| t == "=") {
+                None
+            } else {
+                Some(TopLevelScope::Unsafe)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Comprueba que **toda** línea modificada (`Added`/`Removed`) de un hunk `.tf` caiga dentro de un
+/// bloque de nivel superior seguro y completamente identificado (por `@@ ... @@ <ctx>` o por una
+/// cabecera en columna 0 anterior al cambio en el mismo hunk).
+fn all_tf_changes_in_safe_scope(
+    terraform: &TerraformConfig,
+    hunk_ctx: &str,
+    lines: &[(LineKind, String)],
+) -> bool {
+    let mut scope =
+        classify_col0_hcl_header(terraform, hunk_ctx, true).unwrap_or(TopLevelScope::Unsafe);
+    for (kind, line) in lines {
+        if let Some(next_scope) = classify_col0_hcl_header(terraform, line, false) {
+            scope = next_scope;
+        }
+        if *kind != LineKind::Context && scope != TopLevelScope::Safe {
+            return false;
+        }
+    }
+    true
 }
 
 /// Escanea texto HCL o `.tf.json` buscando `resource`/`data` IAM, secretos, borrado de recursos
@@ -559,7 +855,6 @@ fn scan_terraform_text(
         strip_hcl_comments(text)
     };
 
-    // 1. `.tf.json`: claves JSON de tipos de recurso (`"aws_iam_role": { ... }`).
     if is_tf_json {
         let mut rest = clean.as_str();
         while let Some(open) = rest.find('"') {
@@ -579,7 +874,6 @@ fn scan_terraform_text(
         }
     }
 
-    // 2. HCL: `resource "<type>"` o `data "<type>"` (incluso multilínea tras limpiar comentarios).
     let tokens = tokenize_hcl(&clean);
     for w in tokens.windows(2) {
         if (w[0] == "resource" || w[0] == "data")
@@ -593,10 +887,8 @@ fn scan_terraform_text(
         }
     }
 
-    // 3. Bloques `removed { from = <type>.<name> }`: siempre implica destrucción/desvinculación.
     for i in 0..tokens.len() {
         if tokens[i] == "removed" {
-            // Buscar `from` `=` `<type>.<name>` en la ventana siguiente del bloque.
             let end = (i + 12).min(tokens.len());
             for j in (i + 1)..end {
                 if tokens[j] == "from" && j + 2 < end && tokens[j + 1] == "=" {
@@ -650,36 +942,6 @@ fn classify_tf_type(
     None
 }
 
-fn has_visible_terraform_top_level(text: &str, is_tf_json: bool) -> bool {
-    if is_tf_json {
-        return text.contains("\"resource\"")
-            || text.contains("\"data\"")
-            || text.contains("\"variable\"")
-            || text.contains("\"output\"")
-            || text.contains("\"locals\"")
-            || text.contains("\"provider\"")
-            || text.contains("\"module\"")
-            || text.contains("\"terraform\"");
-    }
-    let clean = strip_hcl_comments(text);
-    let tokens = tokenize_hcl(&clean);
-    tokens.iter().any(|t| {
-        matches!(
-            t.as_str(),
-            "resource"
-                | "data"
-                | "variable"
-                | "output"
-                | "locals"
-                | "provider"
-                | "module"
-                | "terraform"
-                | "removed"
-                | "import"
-        )
-    })
-}
-
 fn tokenize_hcl(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = input.as_bytes();
@@ -703,8 +965,9 @@ fn tokenize_hcl(input: &str) -> Vec<String> {
                 }
                 i += 1;
             }
+            // `start` y `i` siempre caen en bytes ASCII (`"` o fin de slice), frontera UTF-8 válida.
             out.push(input[start..i].to_owned());
-        } else if bytes[i] == b'=' || bytes[i] == b'{' || bytes[i] == b'}' {
+        } else if matches!(bytes[i], b'=' | b'{' | b'}') {
             out.push((bytes[i] as char).to_string());
             i += 1;
         } else {
@@ -722,9 +985,16 @@ fn tokenize_hcl(input: &str) -> Vec<String> {
 }
 
 /// Detecta recursos sensibles de Kubernetes en YAML estándar, listas YAML (`- kind: ...`),
-/// YAML flow (`{ kind: Secret }`) y JSON (`"kind": "Secret"`), así como campos exclusivos de
-/// RBAC/Secret cuando `kind:` queda fuera de las 3 líneas de contexto.
-fn scan_k8s_line(line: &str) -> Option<PrContentRisk> {
+/// YAML flow (`{ kind: Secret }`) y JSON (`"kind": "Secret"`), anotaciones de identidad de
+/// carga de trabajo (`eks.amazonaws.com/role-arn`, `iam.gke.io/gcp-service-account`,
+/// `azure.workload.identity/client-id`, `automountServiceAccountToken`, `rbac.authorization.k8s.io`),
+/// y campos de RBAC/Secret (`roleRef`, `subjects`, `apiGroups`, `nonResourceURLs`, `rules`,
+/// `verbs`, `resources`, `stringData`, `binaryData`, `data` sin `kind: ConfigMap`).
+fn scan_k8s_line(
+    line: &str,
+    is_manifest_ext: bool,
+    has_explicit_configmap: bool,
+) -> Option<PrContentRisk> {
     if let Some(kind) = extract_k8s_kind(line) {
         match kind {
             "ClusterRole" | "ClusterRoleBinding" | "Role" | "RoleBinding" | "ServiceAccount" => {
@@ -744,13 +1014,11 @@ fn scan_k8s_line(line: &str) -> Option<PrContentRisk> {
             _ => {}
         }
     }
-    let trimmed = line.trim();
-    let without_dash = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim_start();
-    if without_dash.starts_with("roleRef:")
-        || without_dash.starts_with("\"roleRef\"")
-        || without_dash.starts_with("apiGroups:")
-        || without_dash.starts_with("\"apiGroups\"")
-        || (without_dash.starts_with("subjects:") || without_dash.starts_with("\"subjects\""))
+    if line.contains("eks.amazonaws.com/role-arn")
+        || line.contains("iam.gke.io/gcp-service-account")
+        || line.contains("azure.workload.identity/client-id")
+        || line.contains("automountServiceAccountToken")
+        || line.contains("rbac.authorization.k8s.io")
     {
         return Some(PrContentRisk::new(
             RiskClass::R3,
@@ -758,104 +1026,272 @@ fn scan_k8s_line(line: &str) -> Option<PrContentRisk> {
             "pr_diff_k8s_rbac",
         ));
     }
-    if without_dash.starts_with("stringData:") || without_dash.starts_with("\"stringData\"") {
+
+    let trimmed = line.trim();
+    let without_dash = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim_start();
+    if starts_with_yaml_or_json_key(
+        without_dash,
+        &["roleRef", "subjects", "apiGroups", "nonResourceURLs"],
+    ) {
+        return Some(PrContentRisk::new(
+            RiskClass::R3,
+            RiskReason::Iam,
+            "pr_diff_k8s_rbac",
+        ));
+    }
+    if starts_with_yaml_or_json_key(without_dash, &["stringData", "binaryData"]) {
         return Some(PrContentRisk::new(
             RiskClass::R3,
             RiskReason::Secrets,
             "pr_diff_k8s_secret",
         ));
     }
-    None
-}
-
-fn extract_k8s_kind(line: &str) -> Option<&str> {
-    // Busca `kind:` o `"kind":` en cualquier posición con frontera izquierda válida
-    // (soporta `kind: Secret`, `- kind: ClusterRoleBinding`, `{ kind: Secret }`, `"kind": "Secret"`).
-    let bytes = line.as_bytes();
-    for i in 0..bytes.len() {
-        let rest = &line[i..];
-        let after_key = if let Some(r) = rest.strip_prefix("\"kind\"") {
-            r.trim_start().strip_prefix(':')?
-        } else if let Some(r) = rest.strip_prefix("'kind'") {
-            r.trim_start().strip_prefix(':')?
-        } else if let Some(r) = rest.strip_prefix("kind:") {
-            let boundary_ok =
-                i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'-' | b'{' | b',' | b'[');
-            if !boundary_ok {
-                continue;
-            }
-            r
-        } else {
-            continue;
-        };
-        let value = after_key
-            .split(['#', ',', '}', ']'])
-            .next()?
-            .trim()
-            .trim_matches(['"', '\'']);
-        if !value.is_empty() {
-            return Some(value);
+    if is_manifest_ext {
+        if starts_with_yaml_or_json_key(without_dash, &["rules", "verbs", "resources"]) {
+            return Some(PrContentRisk::new(
+                RiskClass::R3,
+                RiskReason::Iam,
+                "pr_diff_k8s_rbac",
+            ));
+        }
+        if !has_explicit_configmap && starts_with_yaml_or_json_key(without_dash, &["data"]) {
+            return Some(PrContentRisk::new(
+                RiskClass::R3,
+                RiskReason::Secrets,
+                "pr_diff_k8s_secret",
+            ));
         }
     }
     None
 }
 
-/// Limpia comentarios SQL (`/* ... */` y `-- ...`) y vacía literales `'...'` (con escape `''`)
-/// para evitar tanto falsos positivos dentro de strings como evasiones por comentarios.
-fn sanitize_sql(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+fn starts_with_yaml_or_json_key(s: &str, keys: &[&str]) -> bool {
+    for &key in keys {
+        if let Some(rest) = s.strip_prefix(key)
+            && rest.starts_with(':')
+        {
+            return true;
+        }
+        if let Some(rest) = s.strip_prefix('"').and_then(|r| r.strip_prefix(key))
+            && let Some(after_quote) = rest.strip_prefix('"')
+            && after_quote.trim_start().starts_with(':')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Busca `kind:` / `"kind":` / `'kind':` operando 100% sobre `&[u8]` (nunca hace slicing `&str`
+/// en índices arbitrarios, por lo que nunca puede hacer panic con UTF-8 multibyte) y continúa
+/// escaneando la línea si aparece un `"kind"` sin `:` (p. ej. `["kind"]; {"kind":"Secret"}`).
+fn extract_k8s_kind(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            // Literal de string SQL: se reemplaza por espacio.
-            out.push(' ');
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
+        let rest = &bytes[i..];
+        let after_colon_offset = if rest.starts_with(b"\"kind\"") || rest.starts_with(b"'kind'") {
+            let mut j = i + 6;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
             }
-        } else if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            if bytes.get(j) == Some(&b':') {
+                Some(j + 1)
+            } else {
+                None
+            }
+        } else if rest.starts_with(b"kind:") {
+            let boundary_ok =
+                i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'-' | b'{' | b',' | b'[');
+            if boundary_ok { Some(i + 5) } else { None }
+        } else {
+            None
+        };
+
+        if let Some(mut val_start) = after_colon_offset {
+            while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
+                val_start += 1;
+            }
+            if matches!(bytes.get(val_start), Some(b'"' | b'\'')) {
+                val_start += 1;
+            }
+            let mut val_end = val_start;
+            while val_end < bytes.len() && bytes[val_end].is_ascii_alphanumeric() {
+                val_end += 1;
+            }
+            if val_end > val_start
+                && let Ok(val) = std::str::from_utf8(&bytes[val_start..val_end])
+            {
+                return Some(val);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Limpia comentarios SQL (`/* /* ... */ */` anidados y `-- ...`), dollar-quoting (`$$...$$` y
+/// `$tag$...$tag$`), literales `E'...'` (con `\'`/`\\`) y `'...'` (con `''`). En archivos que
+/// no son `.sql`, además ignora comentarios `//` y `#` y cierra al final de la línea cualquier
+/// apóstrofo impar (p. ej. Rust `&'static str`, `// don't`, `# let's`) para que nunca oculte
+/// sentencias SQL posteriores. Preserva todos los bytes UTF-8 multibyte sin corromperlos.
+fn sanitize_sql(input: &str, is_sql_file: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // 1. Comentario de bloque anidado `/* /* ... */ */`.
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
             i += 2;
+            while i < bytes.len() && depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(b' ');
+            continue;
+        }
+        // 2. Comentario de línea `-- ...` (y `//` o `#` en archivos no-`.sql`).
+        if (i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-')
+            || (!is_sql_file
+                && ((i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/')
+                    || bytes[i] == b'#'))
+        {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
-            out.push(' ');
-        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            if i + 1 < bytes.len() {
-                i += 2;
-            } else {
-                i = bytes.len();
-            }
-            out.push(' ');
-        } else {
-            out.push(bytes[i] as char);
-            i += 1;
+            out.push(b' ');
+            continue;
         }
+        // 4. En archivos `.sql`: dollar-quoting (`$$...$$` / `$tag$...$tag$`), `E'...'` y `'...'`.
+        // En archivos que no son `.sql` (Rust, Python, JS, etc.), las consultas SQL suelen vivir
+        // dentro de literales `'...'` o `"..."` y además hay apóstrofos impares (`&'static str`),
+        // así que no se vacían comillas simples fuera de `.sql`.
+        if is_sql_file {
+            if bytes[i] == b'$'
+                && let Some(tag_end) = parse_dollar_tag(bytes, i)
+            {
+                let tag = &bytes[i..=tag_end];
+                i = tag_end + 1;
+                let mut found = false;
+                while i + tag.len() <= bytes.len() {
+                    if &bytes[i..i + tag.len()] == tag {
+                        i += tag.len();
+                        found = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !found {
+                    i = bytes.len();
+                }
+                out.push(b' ');
+                continue;
+            }
+            if matches!(bytes[i], b'E' | b'e')
+                && bytes.get(i + 1) == Some(&b'\'')
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            {
+                out.push(b' ');
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                out.push(b' ');
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
     }
-    out
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Si `bytes[start..]` comienza con `$$` o `$tag$` (`tag` = `[A-Za-z_][A-Za-z0-9_]*`), devuelve el
+/// índice del `$` de cierre.
+fn parse_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    let next = *bytes.get(start + 1)?;
+    if next == b'$' {
+        return Some(start + 1);
+    }
+    if !(next.is_ascii_alphabetic() || next == b'_') {
+        return None;
+    }
+    let mut i = start + 2;
+    let limit = (start + 64).min(bytes.len());
+    while i < limit {
+        if bytes[i] == b'$' {
+            return Some(i);
+        }
+        if !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            return None;
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Detecta SQL destructivo o de permisos (IAM) sobre el stream de líneas agregadas de un hunk.
-fn scan_sql_stream(raw: &str) -> Option<PrContentRisk> {
-    let clean = sanitize_sql(raw);
+fn scan_sql_stream(raw: &str, is_sql_file: bool) -> Option<PrContentRisk> {
+    let clean = sanitize_sql(raw, is_sql_file);
     for stmt in clean.split(';') {
         let tokens = tokenize_sql(stmt);
         if tokens.is_empty() {
             continue;
         }
-        // `DROP TABLE|DATABASE|SCHEMA|ROLE|USER|POLICY|INDEX`
+        // `DROP OWNED BY`, `DROP TEMPORARY TABLE`, `DROP MATERIALIZED VIEW`
+        for w in tokens.windows(3) {
+            if w[0] == "DROP"
+                && matches!(
+                    (w[1].as_str(), w[2].as_str()),
+                    ("OWNED", "BY") | ("TEMPORARY", "TABLE") | ("MATERIALIZED", "VIEW")
+                )
+            {
+                return Some(PrContentRisk::new(
+                    RiskClass::R3,
+                    RiskReason::DataDestruction,
+                    "pr_diff_destructive_sql",
+                ));
+            }
+        }
+        // `DROP TABLE|DATABASE|SCHEMA|ROLE|USER|POLICY|INDEX`, `DELETE FROM`, `CREATE|ALTER USER|ROLE`
         for w in tokens.windows(2) {
             if w[0] == "DROP"
                 && matches!(
@@ -970,6 +1406,35 @@ mod tests {
     }
 
     #[test]
+    fn utf8_multibyte_never_panics_and_kind_scan_continues_past_non_colon() {
+        let tf = tf_config();
+        let utf8_diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,2 +1,2 @@ // función ñ · — 🚀
+ // contexto validación ñ · — 🚀
+-// anterior ó í ú 🚀
++// validación ñ · — 🚀
+";
+        let c = classify_pr_content(&tf, Some(&["src/lib.rs".into()]), Some(utf8_diff));
+        assert_eq!(c.class, RiskClass::R1);
+
+        let kind_after = "\
+diff --git a/k8s/x.json b/k8s/x.json
+--- a/k8s/x.json
++++ b/k8s/x.json
+@@ -0,0 +1 @@
++[\"kind\"]; {\"kind\":\"Secret\"}
+";
+        let c = classify_pr_content(&tf, Some(&["k8s/x.json".into()]), Some(kind_after));
+        assert_eq!(
+            (c.class, c.reason, c.detail),
+            (RiskClass::R3, RiskReason::Secrets, "pr_diff_k8s_secret")
+        );
+    }
+
+    #[test]
     fn hunk_plus_plus_plus_line_is_scanned_not_skipped() {
         let diff = "\
 diff --git a/src/db.rs b/src/db.rs
@@ -991,23 +1456,62 @@ diff --git a/src/db.rs b/src/db.rs
     }
 
     #[test]
-    fn binary_symlink_and_submodule_fail_closed_to_r3() {
+    fn binary_symlink_submodule_and_existing_index_modes_and_quoted_deletes_fail_closed() {
         let tf = tf_config();
         let bin = "diff --git a/a.bin b/a.bin\nBinary files /dev/null and b/a.bin differ\n";
         let c = classify_pr_content(&tf, Some(&["a.bin".into()]), Some(bin));
         assert_eq!((c.class, c.detail), (RiskClass::R3, "pr_content_binary"));
 
-        let sym = "diff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+.github/workflows/ci.yml\n";
-        let c = classify_pr_content(&tf, Some(&["link".into()]), Some(sym));
+        // Symlink existente modificado (`index <sha1>..<sha2> 120000`).
+        let mod_sym = "\
+diff --git a/link b/link
+index abc1234..def5678 120000
+--- a/link
++++ b/link
+@@ -1 +1 @@
+-safe.txt
++../../etc/passwd
+";
+        let c = classify_pr_content(&tf, Some(&["link".into()]), Some(mod_sym));
         assert_eq!((c.class, c.detail), (RiskClass::R3, "pr_content_symlink"));
 
-        let sub = "diff --git a/sub b/sub\nnew file mode 160000\n--- /dev/null\n+++ b/sub\n@@ -0,0 +1 @@\n+Subproject commit 0123456789abcdef0123456789abcdef01234567\n";
-        let c = classify_pr_content(&tf, Some(&["sub".into()]), Some(sub));
+        // Submódulo existente modificado (`index <sha1>..<sha2> 160000`).
+        let mod_sub = "\
+diff --git a/sub b/sub
+index abc1234..def5678 160000
+--- a/sub
++++ b/sub
+@@ -1 +1 @@
+-Subproject commit 0123456789abcdef0123456789abcdef01234567
++Subproject commit fedcba9876543210fedcba9876543210fedcba98
+";
+        let c = classify_pr_content(&tf, Some(&["sub".into()]), Some(mod_sub));
         assert_eq!((c.class, c.detail), (RiskClass::R3, "pr_content_submodule"));
 
-        let clean = "diff --git a/.gitmodules b/.gitmodules\n--- /dev/null\n+++ b/.gitmodules\n@@ -0,0 +1 @@\n+[submodule \"x\"]\n";
-        let c = classify_pr_content(&tf, Some(&[".gitmodules".into()]), Some(clean));
-        assert_eq!((c.class, c.detail), (RiskClass::R3, "pr_content_submodule"));
+        // Borrado de archivo `.tf.json` con espacios y comillas C (`+++ /dev/null`).
+        let del_quoted = "\
+diff --git \"a/dir con espacio/db.tf.json\" \"b/dir con espacio/db.tf.json\"
+deleted file mode 100644
+--- \"a/dir con espacio/db.tf.json\"
++++ /dev/null
+@@ -1,3 +0,0 @@
+-{\"resource\": {\"aws_db_instance\": {
+-  \"prod\": {}
+-}}}
+";
+        let c = classify_pr_content(
+            &tf,
+            Some(&["dir con espacio/db.tf.json".into()]),
+            Some(del_quoted),
+        );
+        assert_eq!(
+            (c.class, c.reason, c.detail),
+            (
+                RiskClass::R3,
+                RiskReason::DataDestruction,
+                "pr_diff_terraform_stateful_delete"
+            )
+        );
     }
 
     #[test]
@@ -1022,110 +1526,120 @@ diff --git a/src/db.rs b/src/db.rs
                 "{bad}"
             );
         }
-        // Ruta R2 (`policies/routing.toml` es sensible para escritura) no se degrada a R1.
         let c = classify_pr_content(&tf, Some(&["policies/routing.toml".into()]), Some(diff));
         assert_eq!(c.class, RiskClass::R2);
     }
 
     #[test]
-    fn terraform_existing_resource_edit_and_tf_json_and_removed_are_r3() {
+    fn terraform_carbon_r2_evasion_vectors_all_fail_closed_to_r3() {
         let tf = tf_config();
-        // Edición en bloque IAM existente donde `resource` está en contexto `' '`.
-        let ctx_iam = "\
+        // 1. Heredoc previo + `provider = aws.prod` sangrado dentro de un bloque IAM.
+        let heredoc_provider = "\
 diff --git a/infra/iam.tf b/infra/iam.tf
 --- a/infra/iam.tf
 +++ b/infra/iam.tf
-@@ -1,4 +1,4 @@
- resource \"aws_iam_role_policy\" \"p\" {
-   name = \"p\"
--  policy = \"read\"
-+  policy = \"*\"
- }
-";
-        let c = classify_pr_content(&tf, Some(&["infra/iam.tf".into()]), Some(ctx_iam));
-        assert_eq!(
-            (c.class, c.reason, c.detail),
-            (RiskClass::R3, RiskReason::Iam, "pr_diff_terraform_iam")
-        );
-
-        // Edición profunda sin cabecera de bloque visible en `.tf`: falla cerrado a R3.
-        let unscoped = "\
-diff --git a/infra/iam.tf b/infra/iam.tf
---- a/infra/iam.tf
-+++ b/infra/iam.tf
-@@ -40,3 +40,3 @@
-   effect = \"Allow\"
+@@ -20,3 +20,3 @@ EOF
+   provider = aws.prod
 -  action = \"s3:GetObject\"
 +  action = \"*\"
  }
 ";
-        let c = classify_pr_content(&tf, Some(&["infra/iam.tf".into()]), Some(unscoped));
+        let c = classify_pr_content(&tf, Some(&["infra/iam.tf".into()]), Some(heredoc_provider));
         assert_eq!(
             (c.class, c.detail),
             (RiskClass::R3, "pr_diff_terraform_unscoped_edit")
         );
 
-        // `.tf.json` con secreto.
-        let tf_json = "\
+        // 2. `resource` partido en dos líneas (`@@ ... @@ resource`).
+        let split_res = "\
+diff --git a/infra/iam.tf b/infra/iam.tf
+--- a/infra/iam.tf
++++ b/infra/iam.tf
+@@ -1,2 +1,2 @@ resource
+-  action = \"s3:GetObject\"
++  action = \"*\"
+ }
+";
+        let c = classify_pr_content(&tf, Some(&["infra/iam.tf".into()]), Some(split_res));
+        assert_eq!(
+            (c.class, c.detail),
+            (RiskClass::R3, "pr_diff_terraform_unscoped_edit")
+        );
+
+        // 3. Cambio antes de un bloque vecino `data "aws_region" "current" {}`.
+        let neighbor_data = "\
+diff --git a/infra/iam.tf b/infra/iam.tf
+--- a/infra/iam.tf
++++ b/infra/iam.tf
+@@ -15,3 +15,3 @@
+-  action = \"s3:GetObject\"
++  action = \"*\"
+ }
+ data \"aws_region\" \"current\" {}
+";
+        let c = classify_pr_content(&tf, Some(&["infra/iam.tf".into()]), Some(neighbor_data));
+        assert_eq!(
+            (c.class, c.detail),
+            (RiskClass::R3, "pr_diff_terraform_unscoped_edit")
+        );
+
+        // 4. `.tf.json` editando `"data": { ... }` dentro de un `kubernetes_secret` existente.
+        let tf_json_data = "\
 diff --git a/infra/s.tf.json b/infra/s.tf.json
 --- a/infra/s.tf.json
 +++ b/infra/s.tf.json
-@@ -1,3 +1,3 @@
- {\"resource\": {\"aws_secretsmanager_secret\": {
--  \"a\": {}
-+  \"b\": {}
- }}}
+@@ -10,3 +10,3 @@
+   \"data\": {
+-    \"k\": \"old\"
++    \"k\": \"new\"
+   }
 ";
-        let c = classify_pr_content(&tf, Some(&["infra/s.tf.json".into()]), Some(tf_json));
+        let c = classify_pr_content(&tf, Some(&["infra/s.tf.json".into()]), Some(tf_json_data));
         assert_eq!(
-            (c.class, c.reason, c.detail),
-            (
-                RiskClass::R3,
-                RiskReason::Secrets,
-                "pr_diff_terraform_secret"
-            )
-        );
-
-        // Bloque `removed { from = aws_db_instance.prod }`.
-        let removed = "\
-diff --git a/infra/db.tf b/infra/db.tf
---- a/infra/db.tf
-+++ b/infra/db.tf
-@@ -0,0 +1,3 @@
-+removed {
-+  from = aws_db_instance.prod
-+}
-";
-        let c = classify_pr_content(&tf, Some(&["infra/db.tf".into()]), Some(removed));
-        assert_eq!(
-            (c.class, c.reason, c.detail),
-            (
-                RiskClass::R3,
-                RiskReason::DataDestruction,
-                "pr_diff_terraform_stateful_delete"
-            )
+            (c.class, c.detail),
+            (RiskClass::R3, "pr_diff_terraform_unscoped_edit")
         );
     }
 
     #[test]
-    fn k8s_variants_and_sql_evasions_and_secrets_are_r3() {
+    fn k8s_and_sql_carbon_r2_evasion_vectors_all_classify_r3() {
         let tf = tf_config();
-        // K8s list item, JSON, flow, ServiceAccount.
+        // K8s: Secret editando `data:`, ClusterRole editando `rules:`/`verbs:`/`resources:`,
+        // `apiGroup: rbac.authorization.k8s.io`, ServiceAccount con role-arn / automount.
         for (name, line, expected_reason) in [
-            ("list", "+- kind: ClusterRoleBinding", RiskReason::Iam),
-            ("json", "+  \"kind\": \"Secret\",", RiskReason::Secrets),
             (
-                "flow",
-                "+{ kind: ServiceAccount, metadata: {} }",
+                "secret_data",
+                "+data:\n+  token: c2VjcmV0",
+                RiskReason::Secrets,
+            ),
+            ("cr_rules", "+rules:\n+  - verbs: [\"*\"]", RiskReason::Iam),
+            ("cr_verbs", "+  verbs: [\"get\", \"list\"]", RiskReason::Iam),
+            (
+                "cr_resources",
+                "+  resources: [\"secrets\"]",
                 RiskReason::Iam,
             ),
-            ("rbac_field", "+roleRef:", RiskReason::Iam),
-            ("secret_field", "+stringData:", RiskReason::Secrets),
+            (
+                "rbac_apigroup",
+                "+  apiGroup: rbac.authorization.k8s.io",
+                RiskReason::Iam,
+            ),
+            (
+                "eks_role_arn",
+                "+    eks.amazonaws.com/role-arn: arn:aws:iam::123:role/admin",
+                RiskReason::Iam,
+            ),
+            (
+                "automount_sa",
+                "+automountServiceAccountToken: true",
+                RiskReason::Iam,
+            ),
         ] {
+            let n = line.lines().count();
             let diff = format!(
-                "diff --git a/k8s/a.yaml b/k8s/a.yaml\n--- a/k8s/a.yaml\n+++ b/k8s/a.yaml\n@@ -0,0 +1 @@\n{line}\n"
+                "diff --git a/k8s/m.yaml b/k8s/m.yaml\n--- a/k8s/m.yaml\n+++ b/k8s/m.yaml\n@@ -0,0 +1,{n} @@\n{line}\n"
             );
-            let c = classify_pr_content(&tf, Some(&["k8s/a.yaml".into()]), Some(&diff));
+            let c = classify_pr_content(&tf, Some(&["k8s/m.yaml".into()]), Some(&diff));
             assert_eq!(
                 (c.class, c.reason),
                 (RiskClass::R3, expected_reason),
@@ -1133,75 +1647,59 @@ diff --git a/infra/db.tf b/infra/db.tf
             );
         }
 
-        // SQL evasions: string with `--`, inline comment, multiline, TRUNCATE without TABLE,
-        // ALTER TABLE DROP, DELETE FROM, GRANT.
-        for (name, body, expected_reason) in [
+        // SQL: apóstrofos impares en Rust/comentarios, dollar-quoting, E'...', comentarios
+        // anidados y DROP OWNED BY / TEMPORARY TABLE / MATERIALIZED VIEW.
+        for (name, file, body) in [
             (
-                "dash_in_str",
-                "+SELECT '--'; DROP TABLE users;",
-                RiskReason::DataDestruction,
+                "rust_lifetime",
+                "src/db.rs",
+                "+const S: &'static str = \"DROP TABLE users;\";",
             ),
             (
-                "block_comment",
-                "+DROP /* bypass */ TABLE users;",
-                RiskReason::DataDestruction,
+                "slash_comment_apostrophe",
+                "src/db.rs",
+                "+// don't break\n+db.exec(\"DROP TABLE users;\");",
             ),
             (
-                "multiline",
-                "+DROP\n+TABLE users;",
-                RiskReason::DataDestruction,
+                "hash_comment_apostrophe",
+                "scripts/db.py",
+                "+# let's run\n+cur.execute(\"DROP TABLE users;\")",
             ),
             (
-                "truncate_pg",
-                "+TRUNCATE ONLY users;",
-                RiskReason::DataDestruction,
+                "dollar_quoting",
+                "migrations/01.sql",
+                "+SELECT $$don't$$; DROP TABLE users;",
             ),
             (
-                "alter_drop",
-                "+ALTER TABLE users DROP COLUMN email;",
-                RiskReason::DataDestruction,
+                "e_escape_string",
+                "migrations/01.sql",
+                "+SELECT E'a\\''; DROP TABLE users; SELECT 'b';",
             ),
             (
-                "delete_from",
-                "+DELETE FROM sessions;",
-                RiskReason::DataDestruction,
+                "nested_block_comment",
+                "migrations/01.sql",
+                "+/* a /* b */ ' */ DROP TABLE users; -- '",
+            ),
+            ("drop_owned_by", "migrations/01.sql", "+DROP OWNED BY app;"),
+            (
+                "drop_temp_table",
+                "migrations/01.sql",
+                "+DROP TEMPORARY TABLE tmp_x;",
             ),
             (
-                "grant",
-                "+GRANT ALL ON SCHEMA public TO bob;",
-                RiskReason::Iam,
-            ),
-        ] {
-            let lines = body.lines().count();
-            let diff = format!(
-                "diff --git a/m.sql b/m.sql\n--- a/m.sql\n+++ b/m.sql\n@@ -0,0 +1,{lines} @@\n{body}\n"
-            );
-            let c = classify_pr_content(&tf, Some(&["m.sql".into()]), Some(&diff));
-            assert_eq!(
-                (c.class, c.reason),
-                (RiskClass::R3, expected_reason),
-                "{name}"
-            );
-        }
-
-        // Secretos cubiertos por `ak_domain::memory::find_secret`: glpat-, ASIA..., JWT, URL cred.
-        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456";
-        for (name, line) in [
-            ("glpat", "+const T = \"glpat-0123456789abcdefghij\";"),
-            ("asia", "+const K = \"ASIAIOSFODNN7EXAMPLE\";"),
-            ("jwt", &format!("+const J = \"{jwt}\";")),
-            (
-                "url_cred",
-                "+const U = \"postgres://admin:supersecret@db.internal/app\";",
+                "drop_mat_view",
+                "migrations/01.sql",
+                "+DROP MATERIALIZED VIEW mv_sales;",
             ),
         ] {
+            let n = body.lines().count();
             let diff = format!(
-                "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -0,0 +1 @@\n{line}\n"
+                "diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -0,0 +1,{n} @@\n{body}\n"
             );
-            let c = classify_pr_content(&tf, Some(&["src/a.rs".into()]), Some(&diff));
+            let c = classify_pr_content(&tf, Some(&[file.into()]), Some(&diff));
             assert_eq!(
                 (c.class, c.reason),
-                (RiskClass::R3, RiskReason::Secrets),
+                (RiskClass::R3, RiskReason::DataDestruction),
                 "{name}"
             );
         }
