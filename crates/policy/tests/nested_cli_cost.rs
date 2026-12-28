@@ -1121,18 +1121,31 @@ fn t22c2a_lexer_cost_and_depth_limits_stay_linear() {
     );
     assert!(matches!(host_verdict, HostVerdict::Deny(_)));
 
-    // 2. Comillas invertidas repetidas (100 KiB bajo DEADLINE/5).
+    // 2. Comillas invertidas repetidas (100 KiB bajo DEADLINE/5). En host_guard, RH-16 B2 bloquea
+    //    sustituciones de comando en posición de `argv[0]` (`` `a` ``).
     let backticks = "`a` ".repeat(25_000);
-    assert_linear_matches_main(
-        &engine,
-        "backticks 100KiB",
-        &backticks,
-        MAX_EVAL_DURATION,
-        RiskClass::R2,
-        RiskReason::Unknown,
-        Verdict::Allow,
-        HostVerdict::Allow,
+    let inp_bt = serde_json::json!({ "command": &backticks });
+    let ((bt_class, bt_dec), bt_elapsed) = measure_bounded_limit(MAX_EVAL_DURATION, || {
+        engine
+            .evaluate_tool("Bash", &inp_bt, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        bt_elapsed <= MAX_EVAL_DURATION,
+        "backticks 100KiB (evaluate_tool) tardó {bt_elapsed:?}"
     );
+    assert_eq!(
+        (bt_class.class, bt_class.reason, bt_dec.decision),
+        (RiskClass::R2, RiskReason::Unknown, Verdict::Allow)
+    );
+    let (bt_host, bt_host_elapsed) = measure_bounded_limit(MAX_EVAL_DURATION, || {
+        ak_policy::host_guard::check_command(&backticks)
+    });
+    assert!(
+        bt_host_elapsed <= MAX_EVAL_DURATION,
+        "backticks 100KiB (host_guard) tardó {bt_host_elapsed:?}"
+    );
+    assert!(matches!(bt_host, HostVerdict::Deny(_)));
 
     // 3. Here-doc de 1 MiB.
     let hd_1m = format!("cat <<'EOF'\n{}EOF\n", "echo ok\n".repeat(131_072));
@@ -1252,31 +1265,56 @@ fn t22c2a_r1_heredoc_queue_and_nesting_cost() {
         text
     };
 
-    // Fila 4: 12 here-docs sin comillas anidados con carga de 100 KB.
+    // Fila 4: 12 here-docs sin comillas anidados con carga de 100 KB. En host_guard, RH-16 B2
+    // bloquea `$(...)` en posición de comando en las líneas del here-doc sin comillas.
     let nested_12_100k = build_nested(12, 100_000);
-    assert_linear_matches_main(
-        &engine,
-        "12 nested heredocs 100KB",
-        &nested_12_100k,
-        MAX_EVAL_DURATION,
-        RiskClass::R2,
-        RiskReason::Unknown,
-        Verdict::Allow,
-        HostVerdict::Allow,
+    let inp_12 = serde_json::json!({ "command": &nested_12_100k });
+    let ((c12, d12), dt12) = measure_bounded_limit(MAX_EVAL_DURATION, || {
+        engine
+            .evaluate_tool("Bash", &inp_12, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        dt12 <= MAX_EVAL_DURATION,
+        "12 nested heredocs 100KB tardó {dt12:?}"
     );
+    assert_eq!(
+        (c12.class, c12.reason, d12.decision),
+        (RiskClass::R2, RiskReason::Unknown, Verdict::Allow)
+    );
+    let (h12, hdt12) = measure_bounded_limit(MAX_EVAL_DURATION, || {
+        ak_policy::host_guard::check_command(&nested_12_100k)
+    });
+    assert!(
+        hdt12 <= MAX_EVAL_DURATION,
+        "12 nested heredocs 100KB (host_guard) tardó {hdt12:?}"
+    );
+    assert!(matches!(h12, HostVerdict::Deny(_)));
 
     // Fila 5: 8 here-docs sin comillas anidados con carga de 1 KB -> debe seguir en R2 (no R3).
     let nested_8_1k = build_nested(8, 1_000);
-    assert_linear_matches_main(
-        &engine,
-        "8 nested heredocs 1KB",
-        &nested_8_1k,
-        MAX_EVAL_DURATION,
-        RiskClass::R2,
-        RiskReason::Unknown,
-        Verdict::Allow,
-        HostVerdict::Allow,
+    let inp_8 = serde_json::json!({ "command": &nested_8_1k });
+    let ((c8, d8), dt8) = measure_bounded_limit(MAX_EVAL_DURATION, || {
+        engine
+            .evaluate_tool("Bash", &inp_8, Some("/workspace"), WHO)
+            .unwrap()
+    });
+    assert!(
+        dt8 <= MAX_EVAL_DURATION,
+        "8 nested heredocs 1KB tardó {dt8:?}"
     );
+    assert_eq!(
+        (c8.class, c8.reason, d8.decision),
+        (RiskClass::R2, RiskReason::Unknown, Verdict::Allow)
+    );
+    let (h8, hdt8) = measure_bounded_limit(MAX_EVAL_DURATION, || {
+        ak_policy::host_guard::check_command(&nested_8_1k)
+    });
+    assert!(
+        hdt8 <= MAX_EVAL_DURATION,
+        "8 nested heredocs 1KB (host_guard) tardó {hdt8:?}"
+    );
+    assert!(matches!(h8, HostVerdict::Deny(_)));
 }
 
 /// T-22c-2a ronda 4 (3d): los peores casos del lexer heredado (`"$((` anidado y repetido, miles
@@ -2855,6 +2893,432 @@ fn t22c2b2b_exact_graph_cost_nesting_groups_and_prop_cap() {
             dt_hg <= hg_limit,
             "T-22c-2b-2b {label} (host_guard, {} B) tardó {dt_hg:?} (tope {hg_limit:?})",
             cmd.len()
+        );
+    }
+}
+
+/// RH-16 r2 (B3): `ln -s -t d /0 … /N && rm -rf b0 … bN` (~257 KiB con N=20 000) debe mantenerse
+/// lineal (`HashSet` + prefijos por `'/'` + cobro a `HostBudget`), muy por debajo de `DEADLINE`.
+#[test]
+fn rh16_b3_symlink_recursive_rm_stays_linear_at_257kib() {
+    use std::fmt::Write;
+    const N: usize = 20_000;
+    let mut cmd = String::with_capacity(270_000);
+    cmd.push_str("ln -s -t d");
+    for i in 0..N {
+        let _ = write!(cmd, " /{i}");
+    }
+    cmd.push_str(" && rm -rf");
+    for i in 0..N {
+        let _ = write!(cmd, " b{i}");
+    }
+    assert!(
+        cmd.len() >= 250_000,
+        "entrada demasiado chica: {} B",
+        cmd.len()
+    );
+
+    let limit = if cfg!(debug_assertions) {
+        MAX_EVAL_DURATION
+    } else {
+        Duration::from_millis(500)
+    };
+    let (verdict, elapsed) =
+        measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+    assert!(
+        elapsed <= limit,
+        "RH-16 B3 ({} B) tardó {elapsed:?} (tope {limit:?})",
+        cmd.len()
+    );
+    assert_eq!(
+        verdict,
+        ak_policy::host_guard::HostVerdict::Allow,
+        "el comando benigno de 257 KiB debe seguir en Allow"
+    );
+}
+
+/// RH-16 r3 (B3): `glob_match` sobre 257 KiB (`ln -s / a…a && rm -rf *a…ab ; ''`) debe terminar
+/// en < 500 ms en `--release` (sin vencer `DEADLINE`), un patrón cuadrático multi-`*` sin sufijo
+/// debe fallar cerrado dentro del presupuesto, y 500 enlaces × 500 globs disjuntos (5,3 KiB) no
+/// deben agotar falsamente `HostBudget` (Allow).
+#[test]
+fn rh16_r3_b3_glob_match_257kib_and_500x500_disjoint_globs() {
+    use std::fmt::Write;
+    let limit = if cfg!(debug_assertions) {
+        MAX_EVAL_DURATION
+    } else {
+        Duration::from_millis(500)
+    };
+
+    // 1. Payload exacto de Carbon a ~257 KiB: `ln -s / a…a && rm -rf *a…ab ; ''`
+    let half = 128 * 1024;
+    let aaa = "a".repeat(half);
+    let cmd_257k = format!("ln -s / {aaa} && rm -rf *{aaa}b ; ''");
+    assert!(cmd_257k.len() >= 256 * 1024);
+    let (verdict_257k, dt_257k) =
+        measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd_257k));
+    assert!(
+        dt_257k <= limit,
+        "RH-16 r3 B3 257 KiB glob ({} B) tardó {dt_257k:?} (tope {limit:?})",
+        cmd_257k.len()
+    );
+    assert_eq!(
+        verdict_257k,
+        ak_policy::host_guard::HostVerdict::Allow,
+        "el patrón *a…ab no coincide con a…a"
+    );
+
+    // 2. Patrón cuadrático real sin sufijo literal (`*<32 KiB a>b*` contra `<128 KiB a>`):
+    //    el retroceso supera `HostBudget` y falla cerrado (`Deny`), siempre en < 500 ms.
+    let pat_a = "a".repeat(32 * 1024);
+    let cmd_quad = format!("ln -s / {aaa} && rm -rf *{pat_a}b* ; ''");
+    let (verdict_quad, dt_quad) =
+        measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd_quad));
+    assert!(
+        dt_quad <= limit,
+        "RH-16 r3 B3 quad glob ({} B) tardó {dt_quad:?} (tope {limit:?})",
+        cmd_quad.len()
+    );
+    assert!(
+        matches!(verdict_quad, ak_policy::host_guard::HostVerdict::Deny(_)),
+        "el patrón cuadrático que excede HostBudget debe fallar cerrado en Deny"
+    );
+
+    // 3. 500 enlaces × 500 globs disjuntos (~5,3 KiB): no debe dar FP por agotamiento de HostBudget.
+    let mut cmd_500 = String::with_capacity(6_000);
+    cmd_500.push_str("ln -s -t d");
+    for i in 0..500 {
+        let _ = write!(cmd_500, " /{i}");
+    }
+    cmd_500.push_str(" && rm -rf");
+    for i in 0..500 {
+        let _ = write!(cmd_500, " z{i}*");
+    }
+    let (verdict_500, dt_500) =
+        measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd_500));
+    assert!(
+        dt_500 <= limit,
+        "RH-16 r3 B3 500x500 ({} B) tardó {dt_500:?} (tope {limit:?})",
+        cmd_500.len()
+    );
+    assert_eq!(
+        verdict_500,
+        ak_policy::host_guard::HostVerdict::Allow,
+        "500 enlaces × 500 globs disjuntos benignos deben quedar en Allow"
+    );
+}
+
+/// RH-16 r4 (B3): `cd <aaa…> && ln -s -t sub /0 … /N && rm -rf other` a 250 KiB y 491 KiB no puede
+/// provocar `O(|cwd| · N · log N)` en `BTreeSet` ni vencer `DEADLINE`: `insert_norm` cobra
+/// `norm.len()` en `HostBudget` y falla cerrado en `Deny` en pocos milisegundos.
+#[test]
+fn rh16_r4_b3_long_cwd_many_symlinks_250kib_and_491kib_stay_bounded() {
+    use std::fmt::Write;
+    let limit = if cfg!(debug_assertions) {
+        MAX_EVAL_DURATION
+    } else {
+        Duration::from_millis(500)
+    };
+
+    for (label, cwd_len, n_links) in [
+        ("250 KiB", 138 * 1024usize, 18_000usize),
+        ("491 KiB", 256 * 1024usize, 36_000usize),
+    ] {
+        let mut cmd = String::with_capacity(cwd_len + n_links * 8 + 64);
+        cmd.push_str("cd ");
+        for _ in 0..cwd_len {
+            cmd.push('a');
+        }
+        cmd.push_str(" && ln -s -t sub");
+        for i in 0..n_links {
+            let _ = write!(cmd, " /{i}");
+        }
+        cmd.push_str(" && rm -rf other");
+
+        let (verdict, dt) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r4 B3 {label} ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+        assert!(
+            matches!(verdict, ak_policy::host_guard::HostVerdict::Deny(_)),
+            "RH-16 r4 B3 {label} que agota HostBudget debe fallar cerrado en Deny"
+        );
+    }
+}
+
+/// RH-16 r5 (B3): los 3 lazos que vencían `DEADLINE` entre 180 KiB y 275 KiB deben terminar en
+/// pocos milisegundos (< 500 ms en `--release`):
+/// 1) `is_dangerous_symlink_target`: `ln -s / z && cd <aaa…> && ln -s -t sub a … a` (~250 KiB)
+/// 2) `check_rm_on_links`: `cd <aaa…> && ln -s / x && rm -rf b … b` (~250 KiB)
+/// 3) `match_char_class`: `ln -s / x && rm -rf [[:[:…z]` (~275 KiB)
+#[test]
+fn rh16_r5_b3_symlink_target_rm_and_char_class_stay_bounded() {
+    let limit = if cfg!(debug_assertions) {
+        MAX_EVAL_DURATION
+    } else {
+        Duration::from_millis(500)
+    };
+
+    // 1. `is_dangerous_symlink_target` con cwd largo y miles de destinos relativos benignos (~250 KiB).
+    {
+        let cwd_len = 138 * 1024usize;
+        let n_targets = 56_000usize;
+        let mut cmd = String::with_capacity(cwd_len + n_targets * 2 + 64);
+        cmd.push_str("ln -s / z && cd ");
+        for _ in 0..cwd_len {
+            cmd.push('a');
+        }
+        cmd.push_str(" && ln -s -t sub");
+        for _ in 0..n_targets {
+            cmd.push_str(" a");
+        }
+        assert!(cmd.len() >= 240_000, "entrada chica: {} B", cmd.len());
+
+        let (verdict, dt) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r5 B3 is_dangerous_symlink_target ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+        assert!(
+            matches!(verdict, ak_policy::host_guard::HostVerdict::Deny(_)),
+            "RH-16 r5 B3 is_dangerous_symlink_target que agota HostBudget debe fallar cerrado en Deny"
+        );
+    }
+
+    // 2. `check_rm_on_links` con cwd largo y miles de rutas benignas (~250 KiB).
+    {
+        let cwd_len = 138 * 1024usize;
+        let n_paths = 56_000usize;
+        let mut cmd = String::with_capacity(cwd_len + n_paths * 2 + 64);
+        cmd.push_str("cd ");
+        for _ in 0..cwd_len {
+            cmd.push('a');
+        }
+        cmd.push_str(" && ln -s / x && rm -rf");
+        for _ in 0..n_paths {
+            cmd.push_str(" b");
+        }
+        assert!(cmd.len() >= 240_000, "entrada chica: {} B", cmd.len());
+
+        let (verdict, dt) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r5 B3 check_rm_on_links ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+        assert!(
+            matches!(verdict, ak_policy::host_guard::HostVerdict::Deny(_)),
+            "RH-16 r5 B3 check_rm_on_links que agota HostBudget debe fallar cerrado en Deny"
+        );
+    }
+
+    // 3. `match_char_class` con `[[:[:…z]` (~275 KiB) sin `:]`: debe quedar O(|clase|) y Allow.
+    {
+        let reps = 140_000usize; // 280 KiB de `[:`
+        let mut cmd = String::with_capacity(reps * 2 + 32);
+        cmd.push_str("ln -s / x && rm -rf [");
+        for _ in 0..reps {
+            cmd.push_str("[:");
+        }
+        cmd.push_str("z]");
+        assert!(cmd.len() >= 275_000, "entrada chica: {} B", cmd.len());
+
+        let (verdict, dt) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r5 B3 match_char_class ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+        assert_eq!(
+            verdict,
+            ak_policy::host_guard::HostVerdict::Allow,
+            "RH-16 r5 B3 [[:[:…z] benigno debe quedar en Allow en O(|clase|)"
+        );
+    }
+}
+
+/// RH-16 r6 B3: las dos causas raíz cuadráticas de r5 deben terminar en < 200 ms en `--release`:
+/// 1) `match_char_class` con `[` cerrado + `[:` sin cierre bajo retroceso de `*` (`*[[:a]<zzz…>*`,
+///    187 KiB+);
+/// 2) `pushd . × 64 && ( : ) × 1k` tras `cd` largo (38,8 KiB+) con `Rc<Vec<_>>` O(1) en clones;
+/// 3) `ln -s a b × 8k` tras `cd` largo (180 KiB+) sin clonar `SymlinkCwd`.
+#[test]
+fn rh16_r6_b3_char_class_cache_and_cow_symlink_cwd_stay_sub_200ms() {
+    let limit = if cfg!(debug_assertions) {
+        MAX_EVAL_DURATION
+    } else {
+        Duration::from_millis(200)
+    };
+
+    // 1. `*[[:a]<zzz…>*` a 187 KiB+ (~192 KiB total).
+    {
+        let link_name = "b".repeat(16_000);
+        let zzz = "z".repeat(176_000);
+        let cmd = format!("ln -s / {link_name} && rm -rf '*[[:a]{zzz}*'");
+        assert!(cmd.len() >= 187 * 1024, "entrada chica: {} B", cmd.len());
+
+        let (verdict, dt) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r6 B3 *[[:a]<zzz…>* ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+        assert_eq!(
+            verdict,
+            ak_policy::host_guard::HostVerdict::Allow,
+            "RH-16 r6 B3 *[[:a]<zzz…>* benigno debe quedar en Allow"
+        );
+    }
+
+    // 2. `cd a/a/… (15k segmentos) && pushd . × 64 && ( : ) × 1k` (38,8 KiB+).
+    {
+        let mut cwd = String::with_capacity(30_000);
+        for i in 0..15_000 {
+            if i > 0 {
+                cwd.push('/');
+            }
+            cwd.push('a');
+        }
+        let mut cmd = String::with_capacity(42_000);
+        cmd.push_str("cd ");
+        cmd.push_str(&cwd);
+        for _ in 0..64 {
+            cmd.push_str(" && pushd .");
+        }
+        for _ in 0..1_000 {
+            cmd.push_str(" && ( : )");
+        }
+        assert!(cmd.len() >= 39_500, "entrada chica: {} B", cmd.len());
+
+        let (verdict, dt) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r6 B3 pushd + subshells ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+        assert_eq!(
+            verdict,
+            ak_policy::host_guard::HostVerdict::Allow,
+            "RH-16 r6 B3 pushd + subshells benigno debe quedar en Allow"
+        );
+    }
+
+    // 3. `cd a/a/… (40k segmentos) && ln -s a b × 8k` (180 KiB+).
+    {
+        let mut cwd = String::with_capacity(80_000);
+        for i in 0..40_000 {
+            if i > 0 {
+                cwd.push('/');
+            }
+            cwd.push('a');
+        }
+        let mut cmd = String::with_capacity(200_000);
+        cmd.push_str("cd ");
+        cmd.push_str(&cwd);
+        for _ in 0..8_100 {
+            cmd.push_str(" && ln -s a b");
+        }
+        assert!(cmd.len() >= 180 * 1024, "entrada chica: {} B", cmd.len());
+
+        let (verdict, dt) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r6 B3 cd largo + ln -s a b × 8k ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+        assert_eq!(
+            verdict,
+            ak_policy::host_guard::HostVerdict::Allow,
+            "RH-16 r6 B3 cd largo + ln -s a b benigno debe quedar en Allow"
+        );
+    }
+}
+
+/// RH-16 r7 B3: `glob_literal_suffix` precalculado por patrón (sin `rfind` cuadrático en cada
+/// `'/'` ni por enlace) y `links_contains_strict_prefix` acotado por `max_dangerous_link_len`.
+#[test]
+fn rh16_r7_b3_glob_literal_suffix_and_strict_prefix_stay_bounded() {
+    let limit = if cfg!(debug_assertions) {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_millis(200)
+    };
+
+    // 1. `ln -s / x && rm -rf '*z/a/a/…'` (~166 KiB): antes vencía `DEADLINE` (5 s) en `--release`.
+    {
+        let mut cmd = String::with_capacity(170_100);
+        cmd.push_str("ln -s / x && rm -rf '*z");
+        for _ in 0..85_000 {
+            cmd.push_str("/a");
+        }
+        cmd.push('\'');
+        assert!(cmd.len() >= 166 * 1024, "entrada chica: {} B", cmd.len());
+
+        let (verdict, dt) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r7 B3 *z/a/a/… ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+        assert_eq!(
+            verdict,
+            ak_policy::host_guard::HostVerdict::Allow,
+            "RH-16 r7 B3 *z/a/a/… benigno debe quedar en Allow"
+        );
+    }
+
+    // 2. Muchos enlaces + sufijo literal largo (`rm -rf '*<170k z>'`): antes tardaba > 2,4 s.
+    {
+        let mut cmd = String::with_capacity(260_000);
+        cmd.push_str("ln -s");
+        for i in 0..4_000 {
+            cmd.push_str(&format!(" /{i:x}"));
+        }
+        cmd.push_str(" d && rm -rf '*");
+        for _ in 0..170_000 {
+            cmd.push('z');
+        }
+        cmd.push('\'');
+
+        let (_, dt) = measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r7 B3 4k links + *<170k z> ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+    }
+
+    // 3. `links_contains_strict_prefix` con ruta de 235 KiB acotada por `max_dangerous_link_len`.
+    {
+        let mut cmd = String::with_capacity(241_000);
+        cmd.push_str("ln -s / x && rm -rf a");
+        for _ in 0..120_000 {
+            cmd.push_str("/a");
+        }
+        assert!(cmd.len() >= 230 * 1024, "entrada chica: {} B", cmd.len());
+
+        let (verdict, dt) =
+            measure_bounded_limit(limit, || ak_policy::host_guard::check_command(&cmd));
+        assert!(
+            dt <= limit,
+            "RH-16 r7 B3 strict_prefix 235 KiB ({} B) tardó {dt:?} (tope {limit:?})",
+            cmd.len()
+        );
+        assert_eq!(
+            verdict,
+            ak_policy::host_guard::HostVerdict::Allow,
+            "RH-16 r7 B3 strict_prefix benigno debe quedar en Allow"
         );
     }
 }

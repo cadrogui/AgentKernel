@@ -214,9 +214,49 @@ pub(crate) struct Unwrapped<'a> {
     pub(crate) words: &'a [String],
     pub(crate) has_floor: bool,
     pub(crate) stripped_wrapper: bool,
+    pub(crate) external_wrapper: bool,
+    pub(crate) chdir_dirs: Vec<&'a str>,
     pub(crate) spawns_shell_when_empty: bool,
     pub(crate) saw_abbr_valued: bool,
     pub(crate) env_assigns: Vec<(&'a str, &'a str)>,
+}
+
+/// Verdadero si `name` es un identificador de asignación de shell válido (`[A-Za-z_][A-Za-z0-9_]*`,
+/// opcionalmente con subíndice de arreglo `[…]` balanceado y sin expansiones `$`/`` ` ``),
+/// excluyendo expansiones como `${CMD=pkill}`, `p${empty=kill}` o `s[h]$X]=1` (RH-16 r3/r4 B2b).
+fn is_shell_assign_name(name: &str) -> bool {
+    let base = match name.split_once('[') {
+        Some((prefix, rest)) => {
+            let Some(inner) = rest.strip_suffix(']') else {
+                return false;
+            };
+            let mut depth = 1usize;
+            for b in inner.bytes() {
+                if b == b'$' || b == b'`' {
+                    return false;
+                }
+                if b == b'[' {
+                    depth += 1;
+                } else if b == b']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+            }
+            if depth != 1 {
+                return false;
+            }
+            prefix
+        }
+        None => name,
+    };
+    let mut bytes = base.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Extrae `(nombre, valor)` de una asignación de shell (`VAR=val` o `VAR+=val`).
@@ -226,10 +266,46 @@ fn parse_assignment(word: &str) -> Option<(&str, &str)> {
     }
     let (raw_name, value) = word.split_once('=')?;
     let name = raw_name.strip_suffix('+').unwrap_or(raw_name);
-    if name.is_empty() {
+    if !is_shell_assign_name(name) {
         return None;
     }
     Some((name, value))
+}
+
+/// Extrae `(nombre, valor)` de una asignación aceptada por `/usr/bin/env` (`NAME=val`),
+/// permitiendo nombres no identificadores de shell (`1=2`, `a-b=1`, `a.b=1`) como en `main`, pero
+/// rechazando expansiones (`$`, `` ` ``, `{`, `}`) en el lado izquierdo (`env ${CMD=pkill}`).
+fn parse_env_assignment(word: &str) -> Option<(&str, &str)> {
+    if word.starts_with('-') || word.starts_with('=') {
+        return None;
+    }
+    let (name, value) = word.split_once('=')?;
+    if name.is_empty() || name.contains(['$', '`', '{', '}']) {
+        return None;
+    }
+    Some((name, value))
+}
+
+/// Extrae `(nombre, valor)` de una asignación con subíndice en prefijo directo del shell
+/// (`IDENT[…][+]=…`) en `LexMode::Legacy` o cuando no se dispone de `SimpleCommand::words_assign_kind`
+/// (RH-16 r12/r14 B4.2). En `LexMode::New` con `words_assign_kind` poblado, `strip_wrappers_scan`
+/// confía directamente en `AssignKind::Subscript` sin re-parsear la palabra desencapsulada.
+fn parse_shell_subscript_assignment(word: &str) -> Option<(&str, &str)> {
+    let bracket = word.find('[')?;
+    let ident = &word[..bracket];
+    if !shell::is_shell_ident(ident) {
+        return None;
+    }
+    let rest = &word[bracket + 1..];
+    if let Some(pos) = rest.rfind("]=") {
+        let eq = bracket + 1 + pos + 1;
+        return Some((&word[..eq], &word[eq + 1..]));
+    }
+    if let Some(pos) = rest.rfind("]+=") {
+        let eq = bracket + 1 + pos + 2;
+        return Some((&word[..eq - 1], &word[eq + 1..]));
+    }
+    None
 }
 
 /// Asignaciones de entorno del comando simple: prefijo directo, detrás de `env`/`sudo`, y
@@ -1170,7 +1246,15 @@ fn dir_state_for_unwrapped(
             let inner_readings: Vec<_> = parsed
                 .commands
                 .iter()
-                .map(|cmd| strip_wrappers_readings(&cmd.words, true, mode))
+                .map(|cmd| {
+                    strip_wrappers_readings_with_assigns(
+                        &cmd.words,
+                        &cmd.words_assign_kind,
+                        &cmd.words_quoted,
+                        true,
+                        mode,
+                    )
+                })
                 .collect();
             let mut inner_state = DirState::default();
             let mut hit_limit = false;
@@ -1219,7 +1303,13 @@ pub(crate) fn dir_state_for_commands(
     }
     let mut per_cmd = Vec::with_capacity(cmds.len());
     for (cmd, norm) in cmds.iter().zip(norms) {
-        let (lit_u, lit_alt) = strip_wrappers_readings(&cmd.words, true, mode);
+        let (lit_u, lit_alt) = strip_wrappers_readings_with_assigns(
+            &cmd.words,
+            &cmd.words_assign_kind,
+            &cmd.words_quoted,
+            true,
+            mode,
+        );
         let mut expanded_u = Vec::new();
         for exp in &norm.expanded {
             let (norm_u, norm_alt) = strip_wrappers_readings(exp.as_slice(), true, mode);
@@ -3947,7 +4037,13 @@ fn collect_redirect_destruction_targets(
         return;
     }
     let mode = ctx.lex_mode();
-    let (lit_u, lit_alt) = strip_wrappers_readings(&cmd.words, true, mode);
+    let (lit_u, lit_alt) = strip_wrappers_readings_with_assigns(
+        &cmd.words,
+        &cmd.words_assign_kind,
+        &cmd.words_quoted,
+        true,
+        mode,
+    );
     let mut nested_texts: Vec<String> = Vec::new();
     for unwrapped in std::iter::once(lit_u.words).chain(lit_alt.as_ref().map(|a| a.words)) {
         let Some(first) = unwrapped.first() else {
@@ -4046,7 +4142,13 @@ pub(crate) fn classify_parsed_ctx(
                     continue;
                 }
                 let any_expanded = !norm.expanded.is_empty();
-                let (mut lit_u, lit_alt) = strip_wrappers_readings(raw, true, mode);
+                let (mut lit_u, lit_alt) = strip_wrappers_readings_with_assigns(
+                    raw,
+                    &cmd.words_assign_kind,
+                    &cmd.words_quoted,
+                    true,
+                    mode,
+                );
                 if any_expanded || heredoc_floor {
                     lit_u.has_floor = true;
                 }
@@ -4171,11 +4273,31 @@ pub(crate) fn classify_command_ctx(
     redirects: &[Redirect],
     ctx: &mut ClassifyCtx,
 ) -> C {
-    classify_command_ctx_with_floor(words, redirects, ctx).0
+    classify_command_ctx_with_floor_and_assigns(words, &[], &[], redirects, ctx).0
+}
+
+pub(crate) fn classify_command_ctx_with_assigns(
+    words: &[String],
+    assign_kinds: &[shell::AssignKind],
+    words_quoted: &[bool],
+    redirects: &[Redirect],
+    ctx: &mut ClassifyCtx,
+) -> C {
+    classify_command_ctx_with_floor_and_assigns(words, assign_kinds, words_quoted, redirects, ctx).0
 }
 
 pub(crate) fn classify_command_ctx_with_floor(
     words: &[String],
+    redirects: &[Redirect],
+    ctx: &mut ClassifyCtx,
+) -> (C, bool) {
+    classify_command_ctx_with_floor_and_assigns(words, &[], &[], redirects, ctx)
+}
+
+pub(crate) fn classify_command_ctx_with_floor_and_assigns(
+    words: &[String],
+    assign_kinds: &[shell::AssignKind],
+    words_quoted: &[bool],
     redirects: &[Redirect],
     ctx: &mut ClassifyCtx,
 ) -> (C, bool) {
@@ -4198,8 +4320,18 @@ pub(crate) fn classify_command_ctx_with_floor(
         };
         return (res, rfloor_is_r3);
     }
+    let has_lex_meta = (assign_kinds.len() == words.len()
+        && (assign_kinds
+            .iter()
+            .any(|k| matches!(k, shell::AssignKind::Subscript { .. }))
+            || words.iter().any(|w| w.contains('['))))
+        || (words_quoted.len() == words.len() && words.iter().any(|w| w == "function"));
     // L-1048 + P4: `simple_cache` guarda `(C, has_r3_floor)` indexado por `(dir_state, words)`.
+    // Cuando hay metadatos léxicos de asignación (`words_assign_kind`) o `function` con
+    // `words_quoted`, evitamos colisiones en caché entre palabras desencapsuladas iguales con
+    // distinta citación.
     if redirects.is_empty()
+        && !has_lex_meta
         && let Some(cached) = ctx.get_simple(words)
     {
         return cached;
@@ -4215,7 +4347,8 @@ pub(crate) fn classify_command_ctx_with_floor(
             let norm = normalize_env_split_readings(words, true, mode);
             let any_expanded = !norm.expanded.is_empty();
             let mut readings: Vec<(&[String], Unwrapped<'_>)> = Vec::with_capacity(6);
-            let (mut lit_u, lit_alt) = strip_wrappers_readings(words, true, mode);
+            let (mut lit_u, lit_alt) =
+                strip_wrappers_readings_with_assigns(words, assign_kinds, words_quoted, true, mode);
             if any_expanded || heredoc_floor {
                 lit_u.has_floor = true;
             }
@@ -4293,7 +4426,11 @@ pub(crate) fn classify_command_ctx_with_floor(
         Some(rf) => result.max(rf.clone()),
         None => result,
     };
-    if redirects.is_empty() && !ctx.is_exhausted() && !ctx.is_redirect_scan_exhausted() {
+    if redirects.is_empty()
+        && !has_lex_meta
+        && !ctx.is_exhausted()
+        && !ctx.is_redirect_scan_exhausted()
+    {
         ctx.put_simple(words, &result, has_r3_floor);
     }
     (result, has_r3_floor)
@@ -5438,7 +5575,15 @@ fn normalize_env_split_one(
     let mut expanded = false;
     let mut saw_abbr = false;
     for _ in 0..MAX_ENV_SPLIT_PASSES {
-        let detail = strip_wrappers_scan(&current, unwrap_command_lookup, true, abbr_valued, mode);
+        let detail = strip_wrappers_scan(
+            &current,
+            &[],
+            &[],
+            unwrap_command_lookup,
+            true,
+            abbr_valued,
+            mode,
+        );
         saw_abbr |= detail.saw_abbr_valued;
         let prefix_len = current.len().saturating_sub(detail.words.len());
         let (rewritten, env_abbr) = expand_leading_env_split(detail.words, abbr_valued);
@@ -5459,7 +5604,15 @@ fn normalize_env_split_one(
         current = Cow::Owned(next);
         expanded = true;
     }
-    let detail = strip_wrappers_scan(&current, unwrap_command_lookup, true, abbr_valued, mode);
+    let detail = strip_wrappers_scan(
+        &current,
+        &[],
+        &[],
+        unwrap_command_lookup,
+        true,
+        abbr_valued,
+        mode,
+    );
     saw_abbr |= detail.saw_abbr_valued;
     let exhausted = detail
         .words
@@ -5510,8 +5663,13 @@ pub(crate) fn normalize_env_split_readings(
     }
 }
 
-pub(crate) fn strip_wrappers_detail(words: &[String], mode: LexMode) -> Unwrapped<'_> {
-    strip_wrappers_scan(words, false, false, false, mode)
+pub(crate) fn strip_wrappers_detail_with_assigns<'a>(
+    words: &'a [String],
+    assign_kinds: &[shell::AssignKind],
+    words_quoted: &[bool],
+    mode: LexMode,
+) -> Unwrapped<'a> {
+    strip_wrappers_scan(words, assign_kinds, words_quoted, false, false, false, mode)
 }
 
 /// Devuelve una lectura de `words` (sin abreviaturas de opciones largas) o dos lecturas (sin y
@@ -5522,10 +5680,36 @@ fn strip_wrappers_readings(
     unwrap_command_lookup: bool,
     mode: LexMode,
 ) -> (Unwrapped<'_>, Option<Unwrapped<'_>>) {
-    let base = strip_wrappers_scan(words, unwrap_command_lookup, false, false, mode);
-    let alt = base
-        .saw_abbr_valued
-        .then(|| strip_wrappers_scan(words, unwrap_command_lookup, false, true, mode));
+    strip_wrappers_readings_with_assigns(words, &[], &[], unwrap_command_lookup, mode)
+}
+
+fn strip_wrappers_readings_with_assigns<'a>(
+    words: &'a [String],
+    assign_kinds: &[shell::AssignKind],
+    words_quoted: &[bool],
+    unwrap_command_lookup: bool,
+    mode: LexMode,
+) -> (Unwrapped<'a>, Option<Unwrapped<'a>>) {
+    let base = strip_wrappers_scan(
+        words,
+        assign_kinds,
+        words_quoted,
+        unwrap_command_lookup,
+        false,
+        false,
+        mode,
+    );
+    let alt = base.saw_abbr_valued.then(|| {
+        strip_wrappers_scan(
+            words,
+            assign_kinds,
+            words_quoted,
+            unwrap_command_lookup,
+            false,
+            true,
+            mode,
+        )
+    });
     (base, alt)
 }
 
@@ -5533,7 +5717,16 @@ pub(crate) fn strip_wrappers_detail_readings(
     words: &[String],
     mode: LexMode,
 ) -> (Unwrapped<'_>, Option<Unwrapped<'_>>) {
-    strip_wrappers_readings(words, false, mode)
+    strip_wrappers_readings_with_assigns(words, &[], &[], false, mode)
+}
+
+pub(crate) fn strip_wrappers_detail_readings_with_assigns<'a>(
+    words: &'a [String],
+    assign_kinds: &[shell::AssignKind],
+    words_quoted: &[bool],
+    mode: LexMode,
+) -> (Unwrapped<'a>, Option<Unwrapped<'a>>) {
+    strip_wrappers_readings_with_assigns(words, assign_kinds, words_quoted, false, mode)
 }
 
 fn sudo_flag_spawns_shell(flag: &str) -> bool {
@@ -5556,18 +5749,23 @@ fn sudo_flag_spawns_shell(flag: &str) -> bool {
     false
 }
 
-fn strip_wrappers_scan(
-    words: &[String],
+fn strip_wrappers_scan<'a>(
+    words: &'a [String],
+    assign_kinds: &[shell::AssignKind],
+    words_quoted: &[bool],
     unwrap_command_lookup: bool,
     stop_before_env_split: bool,
     abbr_valued: bool,
     mode: LexMode,
-) -> Unwrapped<'_> {
+) -> Unwrapped<'a> {
     let mut i = 0;
     let mut has_floor = false;
     let mut stripped_wrapper = false;
+    let mut external_wrapper = false;
+    let mut chdir_dirs: Vec<&str> = Vec::new();
     let mut spawns_shell_when_empty = false;
     let mut saw_abbr_valued = false;
+    let mut no_unquoted_brace = false;
     let mut env_assigns = Vec::new();
     while i < words.len() {
         let w = words[i].as_str();
@@ -5589,12 +5787,25 @@ fn strip_wrappers_scan(
             }
             continue;
         }
-        if w == "function" {
+        if w == "function" && !words_quoted.get(i).copied().unwrap_or(false) {
             has_floor = true;
             i += 1;
-            // `function f { ...; }`: saltea el nombre de la función antes de `{`.
-            if words.get(i).is_some_and(|next| next != "{") {
+            let is_unquoted = |idx: usize| !words_quoted.get(idx).copied().unwrap_or(false);
+            // `function f [g …] { …; }`: si el primer token no es `{` sin comillas, salta hasta
+            // el primer `{` sin comillas posterior (evita parar en `'{'` citado o en palabras
+            // reservadas como `if`/`for` en listas de nombres de `zsh`). Si no hay `{` sin
+            // comillas en el comando, salta solo el primer nombre (p. ej. `function f if …`).
+            if i < words.len() && !(words[i] == "{" && is_unquoted(i)) {
                 i += 1;
+                if !no_unquoted_brace {
+                    if let Some(rel) =
+                        (i..words.len()).position(|idx| words[idx] == "{" && is_unquoted(idx))
+                    {
+                        i += rel;
+                    } else {
+                        no_unquoted_brace = true;
+                    }
+                }
             }
             continue;
         }
@@ -5610,18 +5821,39 @@ fn strip_wrappers_scan(
         }
         let base = w.rsplit('/').next().unwrap_or(w);
         let has_path = w.contains('/');
-        if let Some(pair) = parse_assignment(w) {
+        let has_lex_assigns = mode == LexMode::New && assign_kinds.len() == words.len();
+        let assign = if !stripped_wrapper && has_lex_assigns {
+            match assign_kinds[i] {
+                shell::AssignKind::Subscript { eq_pos } if eq_pos < w.len() => {
+                    let raw_name = &w[..eq_pos];
+                    let name = raw_name.strip_suffix('+').unwrap_or(raw_name);
+                    Some((name, &w[eq_pos + 1..]))
+                }
+                _ => parse_env_assignment(w),
+            }
+        } else {
+            parse_env_assignment(w).or_else(|| {
+                (!stripped_wrapper)
+                    .then(|| parse_shell_subscript_assignment(w))
+                    .flatten()
+            })
+        };
+        if let Some(pair) = assign {
             env_assigns.push(pair);
             i += 1;
         } else if base == "command" {
             // `command -v` / `command -V` consulta el PATH sin ejecutar el argumento.
             let mut j = i + 1;
             let mut lookup = false;
+            let mut non_builtin_flag = false;
             while j < words.len() && words[j].starts_with('-') {
                 let flag = words[j].as_str();
                 if flag == "--" {
                     j += 1;
                     break;
+                }
+                if !(flag.len() >= 2 && flag[1..].bytes().all(|b| b == b'p')) {
+                    non_builtin_flag = true;
                 }
                 if !flag.starts_with("--") && flag[1..].contains(['v', 'V']) {
                     lookup = true;
@@ -5633,6 +5865,9 @@ fn strip_wrappers_scan(
             }
             if has_path {
                 has_floor = true;
+                external_wrapper = true;
+            } else if non_builtin_flag {
+                external_wrapper = true;
             }
             stripped_wrapper = true;
             spawns_shell_when_empty = false;
@@ -5645,6 +5880,9 @@ fn strip_wrappers_scan(
                 break;
             }
             stripped_wrapper = true;
+            if has_path || !matches!(base, "builtin" | "time") {
+                external_wrapper = true;
+            }
             spawns_shell_when_empty = matches!(base, "unshare" | "nsenter");
             if FLOOR_WRAPPERS.contains(&base) || (has_path && base != "env") {
                 has_floor = true;
@@ -5658,6 +5896,9 @@ fn strip_wrappers_scan(
                     i += 1;
                     break;
                 }
+                if base == "builtin" || (base == "time" && flag != "-p") {
+                    external_wrapper = true;
+                }
                 if base == "sudo" && sudo_flag_spawns_shell(flag) {
                     spawns_shell_when_empty = true;
                 }
@@ -5668,6 +5909,11 @@ fn strip_wrappers_scan(
                         || strip_long_prefix_eq(flag, "--split-string", 3).is_some()
                     {
                         has_floor = true;
+                        i += 1;
+                        continue;
+                    }
+                    if let Some(dir) = strip_long_prefix_eq(flag, "--chdir", 3) {
+                        chdir_dirs.push(dir);
                         i += 1;
                         continue;
                     }
@@ -5684,17 +5930,30 @@ fn strip_wrappers_scan(
                             }
                             let at_end = idx + ch.len_utf8() == shorts.len();
                             if at_end {
+                                if ch == 'C'
+                                    && let Some(dir) = words.get(i + 1)
+                                {
+                                    chdir_dirs.push(dir.as_str());
+                                }
                                 if !matches!(flag, "-u" | "-P") {
                                     has_floor = true;
                                 }
                                 i += 2;
                             } else {
+                                if ch == 'C' {
+                                    chdir_dirs.push(&shorts[idx + ch.len_utf8()..]);
+                                }
                                 i += 1;
                             }
                             continue;
                         }
                     }
                     if ENV_VALUED_LONGS.contains(&flag) {
+                        if flag == "--chdir"
+                            && let Some(dir) = words.get(i + 1)
+                        {
+                            chdir_dirs.push(dir.as_str());
+                        }
                         has_floor = true;
                         i += 2;
                         continue;
@@ -5702,6 +5961,11 @@ fn strip_wrappers_scan(
                     if is_abbr_long_prefix(flag, ENV_VALUED_LONGS) {
                         saw_abbr_valued = true;
                         if abbr_valued {
+                            if is_long_prefix(flag, "--chdir", 3)
+                                && let Some(dir) = words.get(i + 1)
+                            {
+                                chdir_dirs.push(dir.as_str());
+                            }
                             has_floor = true;
                             i += 2;
                         } else {
@@ -5792,6 +6056,29 @@ fn strip_wrappers_scan(
                         (tv, XARGS_VALUED_LONGS, tv != old_valued)
                     }
                     "sudo" => {
+                        if let Some(dir) = strip_long_prefix_eq(flag, "--chdir", 3) {
+                            chdir_dirs.push(dir);
+                        } else if is_short_group
+                            && let Some((idx, ch)) = flag[1..].char_indices().find(|&(_, c)| {
+                                matches!(
+                                    c,
+                                    'u' | 'g' | 'C' | 'D' | 'h' | 'p' | 'r' | 't' | 'T' | 'U' | 'R'
+                                )
+                            })
+                            && ch == 'D'
+                        {
+                            let tail = &flag[1 + idx + ch.len_utf8()..];
+                            if !tail.is_empty() {
+                                chdir_dirs.push(tail);
+                            } else if let Some(dir) = words.get(i + 1) {
+                                chdir_dirs.push(dir.as_str());
+                            }
+                        } else if (flag == "--chdir"
+                            || (abbr_valued && is_long_prefix(flag, "--chdir", 3)))
+                            && let Some(dir) = words.get(i + 1)
+                        {
+                            chdir_dirs.push(dir.as_str());
+                        }
                         let tv = SUDO_VALUED_LONGS.contains(&flag)
                             || short_group_valued_flag(
                                 flag,
@@ -5828,6 +6115,7 @@ fn strip_wrappers_scan(
             }
         } else if base == "timeout" {
             stripped_wrapper = true;
+            external_wrapper = true;
             spawns_shell_when_empty = false;
             if has_path {
                 has_floor = true;
@@ -5862,6 +6150,8 @@ fn strip_wrappers_scan(
         words: &words[i.min(words.len())..],
         has_floor,
         stripped_wrapper,
+        external_wrapper,
+        chdir_dirs,
         spawns_shell_when_empty,
         saw_abbr_valued,
         env_assigns,
@@ -6458,8 +6748,15 @@ fn nested_with_redirects(
                 terminator: crate::shell::Terminator::End,
                 piped_to_next: false,
                 piped_base: false,
+                in_background: false,
                 group: None,
+                cwd_group: None,
                 stage: None,
+                deferred_scope: None,
+                parent_builtin: None,
+                words_assign_kind: Vec::new(),
+                words_quoted: Vec::new(),
+                pass_id: 0,
             });
         } else {
             for cmd in &mut parsed.commands {
@@ -8290,5 +8587,245 @@ mod tests {
         assert!(!sudo_flag_spawns_shell("-us"));
         assert!(!sudo_flag_spawns_shell("-ui"));
         assert!(!sudo_flag_spawns_shell("-E"));
+    }
+
+    #[test]
+    fn rh16_r12_b4_subscript_prefix_classification() {
+        for cmd in [
+            "A[$i]=1 kubectl delete ns prod",
+            "A[${i}]=1 kubectl delete ns prod",
+            "A[$((1))]=1 kubectl delete ns prod",
+            r#"A[0 + $(: $'\''; echo 1)$ZERO]=1 kubectl delete ns prod"#,
+            r#"A[0 + "$(echo "'" >/dev/null)"1$ZERO]=1 kubectl delete ns prod"#,
+            r#"A[0 + $(case [ in ?) echo 1;; esac)$ZERO]=1 kubectl delete ns prod"#,
+            r#"A[${1#[}0]=1 kubectl delete ns prod"#,
+            r#"A[${1#]}0]=1 kubectl delete ns prod"#,
+            r#"A["$i"'[']=1 kubectl delete ns prod"#,
+            "A[0 + $(# ] ' \"\necho 1)$ZERO]=1 kubectl delete ns prod",
+        ] {
+            let parsed = crate::shell::parse_with_mode(cmd, LexMode::New);
+            let mut ctx = ClassifyCtx::new(cmd.len());
+            let c = classify_parsed_ctx(&parsed.commands, cmd, &mut ctx);
+            assert_eq!(c.class, R3, "debe ser R3 en LexMode::New: {cmd}");
+        }
+        // `env ${CMD=pkill}` sigue sin aceptarse como asignación de entorno.
+        assert!(parse_env_assignment("${CMD=pkill}").is_none());
+        assert!(parse_shell_subscript_assignment("${CMD=pkill}").is_none());
+    }
+
+    #[test]
+    fn rh16_r14_b4_subscript_fail_closed_and_assign_kind_propagation() {
+        let r14_cmds = [
+            "A[0 + $(# '\ncase x in x) # '\necho 1;; esac)$ZERO]=1 kubectl delete ns prod",
+            r#"A[0 + "${1:+'}"1$ZERO]=1 kubectl delete ns prod"#,
+            "A[0 + \"$(cat <<EOF >/dev/null\n'\nEOF\n)\"1$ZERO]=1 kubectl delete ns prod",
+            r#"A[0 + $(case x in x) echo ] >/dev/null;; esac)$ZERO]=1 kubectl delete ns prod"#,
+            r#"A[']'$i]=1 kubectl delete ns prod"#,
+            r#"A["${1:+'}]'}"1$ZERO]=1 kubectl delete ns prod"#,
+            r#"A["${1:+"}]x"}"1$ZERO]=1 kubectl delete ns prod"#,
+            r#"A["$(true ");]")"1$ZERO]=1 kubectl delete ns prod"#,
+            r#"A["`true ]`"1$ZERO]=1 kubectl delete ns prod"#,
+        ];
+        for cmd in r14_cmds {
+            let parsed = crate::shell::parse_with_mode(cmd, LexMode::New);
+            let mut ctx = ClassifyCtx::new(cmd.len());
+            let c = classify_parsed_ctx(&parsed.commands, cmd, &mut ctx);
+            assert_eq!(c.class, R3, "r14 debe ser R3 en LexMode::New: {cmd}");
+        }
+        // En `LexMode::Legacy`, `parse_shell_subscript_assignment` tampoco baja respecto a `main`
+        // en subíndices que el lexer heredado mantiene en una sola palabra.
+        for cmd in [
+            r#"A[']'$i]=1 kubectl delete ns prod"#,
+            r#"A["${1:+'}]'}"1$ZERO]=1 kubectl delete ns prod"#,
+            r#"A["${1:+"}]x"}"1$ZERO]=1 kubectl delete ns prod"#,
+            r#"A["`true ]`"1$ZERO]=1 kubectl delete ns prod"#,
+        ] {
+            let parsed = crate::shell::parse_with_mode(cmd, LexMode::Legacy);
+            let mut ctx = ClassifyCtx::new_with_mode(cmd.len(), LexMode::Legacy);
+            let c = classify_parsed_ctx(&parsed.commands, cmd, &mut ctx);
+            assert_eq!(c.class, R3, "r14 debe ser R3 en LexMode::Legacy: {cmd}");
+        }
+        // El glob `s[h]$X]=1` mantiene `AssignKind::None` en `LexMode::New` y no se quita como
+        // asignación prefija.
+        let glob_parsed = crate::shell::parse_with_mode(r#"s[h]$X]=1 echo ok"#, LexMode::New);
+        assert_eq!(
+            glob_parsed.commands[0].words_assign_kind[0],
+            crate::shell::AssignKind::None
+        );
+        let (u, _) = strip_wrappers_detail_readings_with_assigns(
+            &glob_parsed.commands[0].words,
+            &glob_parsed.commands[0].words_assign_kind,
+            &glob_parsed.commands[0].words_quoted,
+            LexMode::New,
+        );
+        assert_eq!(u.words[0], "s[h]$X]=1");
+    }
+
+    #[test]
+    fn rh16_r15_b4_function_list_and_ran_mask_classification() {
+        for cmd in [
+            r#"function f g { kubectl delete ns prod; }; f"#,
+            r#": "${1#'}"'}"; A[0 + 0$ZERO]=1 kubectl delete ns prod; : '"'"#,
+            r#": "${1#'}"'}"; A[0 + 0$ZERO]=1 rm -r -f ~; : '"'"#,
+        ] {
+            let parsed = crate::shell::parse_with_mode(cmd, LexMode::New);
+            let mut ctx = ClassifyCtx::new(cmd.len());
+            let c = classify_parsed_ctx(&parsed.commands, cmd, &mut ctx);
+            assert_eq!(c.class, R3, "r15 debe ser R3 en LexMode::New: {cmd}");
+        }
+        // `strip_wrappers_scan` salta todos los nombres tras `function` antes de `{` para
+        // clasificar el comando real del cuerpo (y no `g`).
+        for (cmd, expected_prog) in [
+            (r#"function f g { dropdb agentkernel; }; f"#, "dropdb"),
+            (
+                r#"function f g { docker rm -fv beria-postgres-1; }; f"#,
+                "docker",
+            ),
+            (r#"function f g { aws s3 ls; }; f"#, "aws"),
+        ] {
+            let parsed = crate::shell::parse_with_mode(cmd, LexMode::New);
+            let (u, _) = strip_wrappers_detail_readings_with_assigns(
+                &parsed.commands[0].words,
+                &parsed.commands[0].words_assign_kind,
+                &parsed.commands[0].words_quoted,
+                LexMode::New,
+            );
+            assert_eq!(
+                u.words.first().map(String::as_str),
+                Some(expected_prog),
+                "strip_wrappers_scan debe extraer {expected_prog} en: {cmd}"
+            );
+        }
+        for cmd in [
+            r#"function f g { dropdb agentkernel; }; f"#,
+            r#"function f g { docker rm -fv beria-postgres-1; }; f"#,
+            r#"function f g { aws s3 ls; }; f"#,
+            r#": "${1#'}"'}"; A[0 + 0$ZERO]=1 dropdb agentkernel; : '"'"#,
+            r#": "${1#'}"'}"; A[0 + 0$ZERO]=1 docker rm -fv beria-postgres-1; : '"'"#,
+            r#": "${1#'}"'}"; A[0 + 0$ZERO]=1 aws s3 ls; : '"'"#,
+        ] {
+            let parsed = crate::shell::parse_with_mode(cmd, LexMode::New);
+            let mut ctx = ClassifyCtx::new(cmd.len());
+            let c = classify_parsed_ctx(&parsed.commands, cmd, &mut ctx);
+            assert_ne!(c.class, R1, "r15 no debe bajar a R1: {cmd}");
+        }
+    }
+
+    #[test]
+    fn rh16_r16_b4_function_quoted_brace_and_reserved_names() {
+        for (cmd, expected_prog) in [
+            (r#"function f if touch { claude -p hi; }; f"#, "claude"),
+            (r#"function '{' touch { claude -p hi; }; '{'"#, "claude"),
+            (r#"function f if g { dropdb agentkernel; }; f"#, "dropdb"),
+            (
+                r#"function f if g { kubectl delete ns prod; }; f"#,
+                "kubectl",
+            ),
+            (r#"function f if g { rm -r -f x/; }; f"#, "rm"),
+        ] {
+            let parsed = crate::shell::parse_with_mode(cmd, LexMode::New);
+            let (u, _) = strip_wrappers_detail_readings_with_assigns(
+                &parsed.commands[0].words,
+                &parsed.commands[0].words_assign_kind,
+                &parsed.commands[0].words_quoted,
+                LexMode::New,
+            );
+            assert_eq!(
+                u.words.first().map(String::as_str),
+                Some(expected_prog),
+                "strip_wrappers_scan r16 debe extraer {expected_prog} en: {cmd}"
+            );
+        }
+        for cmd in [
+            r#"function f if g { kubectl delete ns prod; }; f"#,
+            r#"echo 'kubectl delete ns prod' | function { :; sh; }"#,
+        ] {
+            let c = crate::Classifier::classify_text(cmd);
+            assert_eq!(c.class, R3, "r16 debe ser R3 en LexMode::New: {cmd}");
+        }
+    }
+
+    #[test]
+    fn rh16_r17_b4_func_reserved_and_compound_herestring_classification() {
+        for cmd in [
+            r#"function f case { :; }; echo 'kubectl delete ns prod' | { :; sh; }"#,
+            r#"{ :; sh; } 00<<< 'kubectl delete ns prod'"#,
+            r#"() { :; sh; } arg1 <<< 'kubectl delete ns prod'"#,
+        ] {
+            let c = crate::Classifier::classify_text(cmd);
+            assert_eq!(c.class, R3, "r17 debe ser R3 en LexMode::New: {cmd}");
+        }
+        for cmd in [
+            r#"function f case { :; }; echo 'dropdb agentkernel' | { :; sh; }"#,
+            r#"function { :; sh; } 00<<< 'dropdb agentkernel'"#,
+            r#"function { :; sh <&3; } 3<<< 'dropdb agentkernel'"#,
+            r#"function { :; sh; } arg1 <<< 'dropdb agentkernel'"#,
+        ] {
+            let c = crate::Classifier::classify_text(cmd);
+            assert_ne!(c.class, R1, "r17 no debe bajar a R1: {cmd}");
+        }
+    }
+
+    #[test]
+    fn rh16_r18_b4_close_kw_and_glob_qualifiers_classification() {
+        for cmd in [
+            r#"() { :; } case; echo 'kubectl delete ns prod' | { :; sh; }"#,
+            r#"() { :; sh; } if <<< 'kubectl delete ns prod'"#,
+            r#"() { :; sh; } /(/) <<< 'kubectl delete ns prod'"#,
+        ] {
+            let c = crate::Classifier::classify_text(cmd);
+            assert_eq!(c.class, R3, "r18 debe ser R3 en LexMode::New: {cmd}");
+        }
+        for cmd in [
+            r#"function { :; } case; echo 'dropdb agentkernel' | { :; sh; }"#,
+            r#"() { :; sh; } case <<< 'dropdb agentkernel'"#,
+            r#"() { :; sh; } *(N) <<< 'dropdb agentkernel'"#,
+            r#"() { :; sh; } (N) <<< 'dropdb agentkernel'"#,
+            r#"function { :; sh; } *(N) <<< 'dropdb agentkernel'"#,
+        ] {
+            let c = crate::Classifier::classify_text(cmd);
+            assert_ne!(c.class, R1, "r18 no debe bajar a R1: {cmd}");
+        }
+    }
+
+    #[test]
+    fn rh16_r19_b4_anon_close_cont_and_arraylit_classification() {
+        for cmd in [
+            r#"() { :; sh; } do if <<< 'kubectl delete ns prod'"#,
+            r#"() { :; sh; } a=(N) <<< 'kubectl delete ns prod'"#,
+        ] {
+            let c = crate::Classifier::classify_text(cmd);
+            assert_eq!(c.class, R3, "r19 debe ser R3 en LexMode::New: {cmd}");
+        }
+        for cmd in [
+            r#"function { :; } then case; echo 'dropdb agentkernel' | { :; sh; }"#,
+            r#"() { :; sh; } a=(N) <<< 'dropdb agentkernel'"#,
+        ] {
+            let c = crate::Classifier::classify_text(cmd);
+            assert_ne!(c.class, R1, "r19 no debe bajar a R1: {cmd}");
+        }
+    }
+
+    #[test]
+    fn rh16_r20_b4_anon_non_brace_redir_always_classification() {
+        for cmd in [
+            r#"() ( :; sh ) if <<< 'kubectl delete ns prod'"#,
+            r#"if { :; } >/dev/null then { :; sh; } <<< 'kubectl delete ns prod'; fi"#,
+            r#"{ :; } always { :; sh; } <<< 'kubectl delete ns prod'"#,
+            r#"{ :; sh; } always { :; } <<< 'kubectl delete ns prod'"#,
+        ] {
+            let c = crate::Classifier::classify_text(cmd);
+            assert_eq!(c.class, R3, "r20 debe ser R3 en LexMode::New: {cmd}");
+        }
+        for cmd in [
+            r#"() ( :; sh ) case <<< 'dropdb agentkernel'"#,
+            r#"if true; then function () { :; sh; } then case <<< 'dropdb agentkernel'; fi"#,
+            "if true; then function\n{ :; sh; } then case <<< 'dropdb agentkernel'; fi",
+            r#"if { :; } >/dev/null then { :; sh; } <<< 'dropdb agentkernel'; fi"#,
+            r#"{ :; } always { :; sh; } <<< 'dropdb agentkernel'"#,
+        ] {
+            let c = crate::Classifier::classify_text(cmd);
+            assert_ne!(c.class, R1, "r20 no debe bajar a R1: {cmd}");
+        }
     }
 }
