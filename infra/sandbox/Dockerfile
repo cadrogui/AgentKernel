@@ -97,11 +97,10 @@ COPY --from=fetch /dl/out/ /usr/local/bin/
 COPY --from=fetch --chown=root:root --chmod=0711 /dl/claude /usr/local/bin/claude
 COPY --from=hook --chmod=0755 /out/ak-sandbox-hook /usr/local/bin/ak-sandbox-hook
 COPY --from=pep --chmod=0755 /out/ak-pep /usr/local/bin/ak-pep
-COPY --chmod=0444 infra/sandbox/rtk/terraform-plan.toml /home/agent/.config/rtk/filters.toml
 
 # Sin autoupdate (la versión la fija versions.toml) ni tráfico no esencial: el
 # sandbox sale por allowlist (E3-S1). Lo que RTK escribe en ejecución (historial
-# y tee) va a ~/.cache; su directorio de datos queda solo para la confianza. La base de
+# y tee) va a ~/.cache; su directorio de datos queda inmutable. La base de
 # `rtk recall` también: por defecto va al directorio de datos, que es de root, y sin escritura RTK
 # deja de guardar las salidas recortadas sin avisar (E3-S4, L-620).
 ENV DISABLE_AUTOUPDATER=1 \
@@ -118,22 +117,20 @@ ENV DISABLE_AUTOUPDATER=1 \
 # `rtk init` en modo hook-only: registra el hook en ~/.claude/settings.json sin
 # escribir RTK.md ni tocar CLAUDE.md, para no agrandar L0 (L-001). El arnés corre
 # con --setting-sources "" y pasa el hook por --settings explícito (E3-S3).
-# --trust-filters habilita el filtro propio: RTK ignora filtros globales sin confiar.
+# Terraform corre fuera de RTK (D1, RH-29), por lo que no se instala filtro propio
+# (`filters.toml`) ni se usa `--trust-filters`.
 #
-# El filtro y su confianza son inmutables para `agent`: si pudiera borrar o
-# reemplazar el filtro, RTK volvería en silencio al filtro incluido, que corta el
-# plan. Los archivos y sus directorios son de root, y cada ancestro hasta $HOME
-# es de root con sticky bit (1775, grupo agent): `agent` puede crear entradas
-# nuevas (~/.claude.json, ~/.config/gh, ~/.gitconfig) pero no renombrar ni borrar
-# las de root. `sandbox-verify` lo prueba.
-RUN mkdir -p /home/agent/.claude /home/agent/.local/share/rtk \
- && HOME=/home/agent rtk init -g --hook-only --auto-patch --trust-filters \
+# Los directorios de configuración y datos de RTK (`~/.config/rtk` y
+# `~/.local/share/rtk`) son de root (0755), y cada ancestro hasta $HOME es de
+# root con sticky bit (1775, grupo agent): `agent` puede crear entradas nuevas
+# (~/.claude.json, ~/.config/gh, ~/.gitconfig) pero no inyectar filtros globales
+# ni confiar filtros de proyecto (`rtk trust`). `sandbox-verify` lo prueba.
+RUN mkdir -p /home/agent/.claude /home/agent/.config/rtk /home/agent/.local/share/rtk \
+ && HOME=/home/agent rtk init -g --hook-only --auto-patch \
  && rm -f /home/agent/.local/share/rtk/history.db /home/agent/.local/share/rtk/.hook_warn_last \
  && rm -rf /home/agent/.cache \
- && test -f /home/agent/.local/share/rtk/trusted_filters.json \
  && chown -R root:root /home/agent/.config/rtk /home/agent/.local/share/rtk \
  && chmod 0755 /home/agent/.config/rtk /home/agent/.local/share/rtk \
- && chmod 0444 /home/agent/.config/rtk/filters.toml /home/agent/.local/share/rtk/trusted_filters.json \
  && chown root:agent /home/agent /home/agent/.config /home/agent/.local /home/agent/.local/share \
  && chmod 1775 /home/agent /home/agent/.config /home/agent/.local /home/agent/.local/share \
  && chown -R agent:agent /home/agent/.claude \

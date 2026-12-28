@@ -63,6 +63,10 @@ mod tests {
 
     /// Corre el hook en el host con un `rtk` falso en el PATH que reescribe con prefijo.
     fn run_hook(command: &str, with_rtk: bool) -> String {
+        run_hook_with_cwd(command, "/workspace", with_rtk)
+    }
+
+    fn run_hook_with_cwd(command: &str, cwd: &str, with_rtk: bool) -> String {
         let dir = tempfile::tempdir().unwrap();
         let hook = dir.path().join(HOOK_FILE);
         std::fs::write(&hook, HOOK_SCRIPT).unwrap();
@@ -82,6 +86,7 @@ mod tests {
             "hook_event_name": "PreToolUse",
             "tool_name": "Bash",
             "tool_input": { "command": command },
+            "cwd": cwd,
         })
         .to_string();
         let mut child = Command::new("/bin/bash")
@@ -142,6 +147,53 @@ mod tests {
             assert!(out.contains("rtk falso"), "{ok}: {out}");
         }
         assert!(denied(&run_hook("git status", false)));
+        assert!(denied(&run_hook("terraform plan", false)));
+    }
+
+    #[test]
+    fn the_hook_lets_terraform_pass_without_rewriting_and_keeps_rtk_for_others() {
+        for tf in [
+            "terraform plan",
+            "terraform plan -out=tfplan",
+            "terraform show -json tfplan",
+            "terraform -chdir=infra plan",
+            "/usr/local/bin/terraform plan",
+            "./terraform version",
+            "TF_LOG=DEBUG terraform plan",
+            "TF_VAR_msg=\"a && b\" terraform plan",
+            "env FOO=1 terraform plan",
+            "command -p terraform plan",
+            "timeout 60 terraform plan",
+            "cd infra && terraform plan -out=tfplan && terraform show -json tfplan",
+            "terraform show -json tfplan | jq .",
+            "(cd infra; terraform plan)",
+            "'terraform' plan",
+            "\\terraform plan",
+        ] {
+            let out = run_hook(tf, true);
+            assert!(
+                out.is_empty(),
+                "terraform debía pasar sin reescribir ({tf}): {out}"
+            );
+        }
+
+        // Un `cwd` o argumento que menciona `terraform` no debe desactivar RTK para otros comandos.
+        for delegated in [
+            ("git status", "/workspace/terraform"),
+            ("git commit -m \"remove terraform filter\"", "/workspace"),
+            ("git commit -m \"a && terraform plan\"", "/workspace"),
+            ("git log --grep=terraform", "/workspace"),
+            ("ls infra/terraform/", "/workspace"),
+            ("terraform-docs markdown .", "/workspace"),
+            ("my-terraform plan", "/workspace"),
+        ] {
+            let out = run_hook_with_cwd(delegated.0, delegated.1, true);
+            assert!(!denied(&out), "{delegated:?}: {out}");
+            assert!(
+                out.contains("rtk falso"),
+                "debía pasar por RTK ({delegated:?}): {out}"
+            );
+        }
     }
 
     #[test]

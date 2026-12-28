@@ -4,4 +4,3 @@
 !Cargo.lock
 !crates/
 !infra/sandbox/hook/
-!infra/sandbox/rtk/

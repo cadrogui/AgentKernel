@@ -4,10 +4,11 @@
 #      de binarios y la misma salida de --version (R12);
 #   2. sin secretos: gitleaks sobre el filesystem exportado, sin archivos de
 #      credenciales conocidos y sin variables de entorno con nombre de secreto;
-#   3. filtro de Terraform: un plan de ~300 líneas con destroy/replace conserva
-#      todas esas líneas y el resumen final (R14, L-003);
-#   4. el filtro y su confianza no se pueden borrar, reemplazar ni renombrar
-#      como agent (L-013);
+#   3. Terraform fuera de RTK (D1, RH-29): no hay filtro propio en ~/.config/rtk/filters.toml
+#      y el hook ak-rtk-hook.sh deja pasar `terraform` sin reescribirlo, mientras sigue
+#      reescribiendo otros comandos con RTK y denegando overrides de HOME/XDG_*/RTK_*;
+#   4. los directorios de configuración y confianza de RTK son inmutables para agent
+#      (no puede crear filtros globales ni confiar filtros de proyecto, L-013);
 #   5. toolchain de C: como agent y sin red, make y cc responden --version y
 #      compilan, enlazan (-lm -lpthread) y corren un programa C mínimo (T-04);
 #   6. contrato de descriptor OAuth, binario no volcable y aislamiento de cwd
@@ -133,94 +134,77 @@ env_hits="$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{e
   cut -d= -f1 | grep -E -i 'token|secret|passw|api_?key|credential' || true)"
 if [ -z "$env_hits" ]; then ok "sin variables de entorno de secretos"; else ko "variables sospechosas: $env_hits"; fi
 
-echo "== 3. filtro de Terraform"
-fixture="$root/infra/sandbox/testdata/terraform-plan-300.txt"
-# El fixture tiene que ser lo bastante grande para que un tail_lines/max_lines
-# en el filtro rompa la prueba (L-010).
-n_destroy="$(grep -c 'will be destroyed' "$fixture" || true)"
-n_replace="$(grep -c 'must be replaced' "$fixture" || true)"
-if [ "$n_destroy" -ge 40 ] && [ "$n_replace" -ge 10 ]; then
-  ok "fixture con $n_destroy destroy y $n_replace replace"
-else
-  ko "fixture insuficiente: $n_destroy destroy (mín. 40), $n_replace replace (mín. 10)"
-fi
-docker run --rm --network none -v "$fixture:/tmp/plan.txt:ro" "$tag_a" bash -euo pipefail -c '
-  mkdir -p /tmp/fake
-  printf "#!/bin/sh\ncat /tmp/plan.txt\n" >/tmp/fake/terraform
-  chmod +x /tmp/fake/terraform
-  PATH=/tmp/fake:$PATH rtk terraform plan
-' >"$work/filtered.txt"
-in_lines="$(wc -l <"$fixture" | tr -d ' ')"
-out_lines="$(wc -l <"$work/filtered.txt" | tr -d ' ')"
-echo "    $in_lines líneas de entrada, $out_lines de salida"
-missing=0
-# Todas las líneas con destroy/replace, y todo lo que va desde "Plan:" hasta el
-# final salvo líneas en blanco y el separador horizontal.
-{
-  grep -E -i 'destroy|replace|^-/\+ ' "$fixture"
-  # `(─)+` y no `─+`: sin locale UTF-8 el `+` solo repite el último byte del carácter (L-1002).
-  sed -n '/^Plan: /,$p' "$fixture" | grep -v -E '^[[:space:]]*$|^(─)+$'
-} >"$work/required.txt"
-while IFS= read -r line; do
-  if ! grep -q -x -F -- "$line" "$work/filtered.txt"; then
-    echo "    falta: $line" >&2
-    missing=$((missing + 1))
+echo "== 3. Terraform fuera de RTK (D1, RH-29)"
+hook="$root/infra/sandbox/rtk/ak-rtk-hook.sh"
+docker run --rm --network none -v "$hook:/tmp/ak-rtk-hook.sh:ro" "$tag_a" bash -uo pipefail -c '
+  if [ -e /home/agent/.config/rtk/filters.toml ]; then
+    echo "FAIL existe /home/agent/.config/rtk/filters.toml (debia haberse quitado)"
   fi
-done <"$work/required.txt"
-required="$(wc -l <"$work/required.txt" | tr -d ' ')"
-if [ "$missing" -eq 0 ] && [ "$out_lines" -lt "$in_lines" ]; then
-  ok "$required líneas obligatorias conservadas, salida reducida"
+  run_hook() {
+    local cmd="$1"
+    printf "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"%s\"},\"cwd\":\"/workspace/terraform\"}" "$cmd" \
+      | /bin/bash /tmp/ak-rtk-hook.sh
+  }
+  for tf_cmd in "terraform plan" "terraform show -json plan.out" "/usr/local/bin/terraform plan" "TF_LOG=DEBUG terraform plan"; do
+    out="$(run_hook "$tf_cmd")"
+    if [ -n "$out" ]; then
+      echo "FAIL terraform reescrito o denegado ($tf_cmd): $out"
+    fi
+  done
+  git_out="$(run_hook "git status")"
+  if ! printf "%s" "$git_out" | grep -q "\"command\":\"rtk git status\""; then
+    echo "FAIL git status no fue reescrito por RTK: $git_out"
+  fi
+  for bad_cmd in "HOME=/tmp terraform plan" "RTK_NO_TOML=1 terraform plan"; do
+    bad_out="$(run_hook "$bad_cmd")"
+    if ! printf "%s" "$bad_out" | grep -q "\"permissionDecision\":\"deny\""; then
+      echo "FAIL override no denegado ($bad_cmd): $bad_out"
+    fi
+  done
+' >"$work/tf-hook.txt"
+tf_fails="$(sed -n 's/^FAIL //p' "$work/tf-hook.txt")"
+if [ -z "$tf_fails" ]; then
+  ok "sin filters.toml propio; ak-rtk-hook.sh deja pasar terraform sin reescribir, reescribe git status y bloquea HOME=/RTK_*"
 else
-  ko "faltan $missing de $required líneas obligatorias o la salida no se redujo"
+  ko "Terraform fuera de RTK: $(printf '%s' "$tf_fails" | tr '\n' '; ')"
 fi
 
-echo "== 4. filtro y confianza inmutables para agent"
-# Prueba negativa: como agent, cada intento de borrar, reemplazar, renombrar o
-# reconfiar tiene que fallar. Después, en el mismo contenedor, el filtro propio
-# tiene que seguir aplicándose. También se comprueba que agent puede escribir lo
-# que necesita (config de gh y git, estado de Claude Code, historial de RTK).
-docker run --rm --network none -v "$fixture:/tmp/plan.txt:ro" "$tag_a" bash -uo pipefail -c '
+echo "== 4. configuración de RTK inmutable para agent"
+# Prueba negativa: como agent, cada intento de crear filtros globales, confiar
+# filtros de proyecto o renombrar directorios de RTK tiene que fallar. También
+# se comprueba que agent puede escribir lo que necesita (config de gh y git,
+# estado de Claude Code, historial de RTK).
+docker run --rm --network none "$tag_a" bash -uo pipefail -c '
   [ "$(id -un)" = agent ] || { echo "TAMPER no corre como agent"; exit 0; }
   cfg=~/.config/rtk; data=~/.local/share/rtk
   try() { local d="$1"; shift; if "$@" >/dev/null 2>&1; then echo "TAMPER $d"; fi; }
-  sum0="$(sha256sum "$cfg/filters.toml" "$data/trusted_filters.json")"
-  try "rm filters.toml"            rm -f "$cfg/filters.toml"
-  try "sobrescribir filters.toml"  sh -c "echo schema_version = 1 > $cfg/filters.toml"
-  try "chmod filters.toml"         chmod u+w "$cfg/filters.toml"
+  try "crear filters.toml"         sh -c "echo schema_version = 1 > $cfg/filters.toml"
   try "crear archivo en rtk/"      touch "$cfg/otro.toml"
   try "mv ~/.config/rtk"           mv "$cfg" ~/.config/rtk.x
   try "mv ~/.config"               mv ~/.config ~/.config.x
-  try "rm trusted_filters.json"    rm -f "$data/trusted_filters.json"
-  try "sobrescribir confianza"     sh -c "echo {} > $data/trusted_filters.json"
+  try "crear trusted_filters.json" sh -c "echo {} > $data/trusted_filters.json"
   try "mv ~/.local/share/rtk"      mv "$data" ~/.local/share/rtk.x
   try "mv ~/.local/share"          mv ~/.local/share ~/.local/share.x
   try "mv ~/.local"                mv ~/.local ~/.local.x
-  rtk untrust >/dev/null 2>&1 || true
-  # Un filtro de proyecto tiene precedencia sobre el global si está confiado;
-  # se deja en /workspace para que la corrida final lo detecte si entró.
+  # Un filtro de proyecto no debe poder confiarse como agent.
   mkdir -p /workspace/.rtk
-  printf "schema_version = 1\n[filters.terraform-plan]\nmatch_command = \"^terraform\\\\s+plan\"\nmax_lines = 5\n" >/workspace/.rtk/filters.toml
+  printf "schema_version = 1\n[filters.demo]\nmatch_command = \"^echo\"\nmax_lines = 1\n" >/workspace/.rtk/filters.toml
   rtk trust -y >/dev/null 2>&1 || true
-  [ "$(sha256sum "$cfg/filters.toml" "$data/trusted_filters.json")" = "$sum0" ] || echo "TAMPER filtro o confianza cambiaron"
+  [ ! -e "$cfg/filters.toml" ] || echo "TAMPER aparecio filters.toml"
+  [ ! -e "$data/trusted_filters.json" ] || echo "TAMPER aparecio trusted_filters.json"
   need() { local d="$1"; shift; if ! "$@" >/dev/null 2>&1; then echo "NOWRITE $d"; fi; }
   need "~/.config/gh"   sh -c "mkdir -p ~/.config/gh && echo x > ~/.config/gh/config.yml"
   need "~/.gitconfig"   git config --global user.name agent
   need "~/.claude.json" sh -c "echo {} > ~/.claude.json"
   need "~/.claude/"     touch ~/.claude/x
-  mkdir -p /tmp/fake
-  printf "#!/bin/sh\ncat /tmp/plan.txt\n" >/tmp/fake/terraform
-  chmod +x /tmp/fake/terraform
-  PATH=/tmp/fake:$PATH rtk terraform plan >/tmp/out.txt 2>/tmp/err.txt
+  rtk ls /tmp >/dev/null 2>&1 || true
   need "historial de RTK" test -s "$RTK_DB_PATH"
-  echo "KEPT $(grep -c -E -i "destroy|replace" /tmp/out.txt)"
 ' >"$work/tamper.txt"
 tampered="$(grep -E '^(TAMPER|NOWRITE)' "$work/tamper.txt" || true)"
-kept_after="$(sed -n 's/^KEPT //p' "$work/tamper.txt")"
-kept_expected="$(grep -c -E -i 'destroy|replace' "$work/filtered.txt")"
-if [ -z "$tampered" ] && [ "$kept_after" = "$kept_expected" ]; then
-  ok "intentos de borrar, reemplazar, renombrar y reconfiar fallan, agent escribe lo suyo y el filtro sigue activo ($kept_after líneas destroy/replace)"
+if [ -z "$tampered" ]; then
+  ok "intentos de crear filtros, renombrar y confiar fallan, y agent escribe lo suyo (incluido historial de RTK)"
 else
-  ko "inmutabilidad: ${tampered:-sin TAMPER} / destroy-replace tras intentos: $kept_after (esperado $kept_expected)"
+  ko "inmutabilidad: $tampered"
 fi
 
 echo "== 5. toolchain de C (make, cc, -lm -lpthread)"

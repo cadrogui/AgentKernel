@@ -48,6 +48,9 @@ Remediación:
   de rollback probado antes de empezar.
 - Infraestructura como código: no hagas cambios manuales que el próximo
   despliegue vaya a pisar; si tuviste que hacerlo, dejá el cambio en código.
+  Con Terraform, guardá el plan con `-out=<archivo>` e inspeccionalo con
+  `terraform show -json <archivo>` (Terraform corre fuera de RTK y la
+  plataforma clasifica el riesgo sobre el JSON del plan).
 
 Cierre:
 - Confirmá con las mismas métricas que el síntoma desapareció.
