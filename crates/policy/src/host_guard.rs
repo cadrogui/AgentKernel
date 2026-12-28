@@ -299,6 +299,14 @@ impl SymlinkCwd {
             match seg {
                 "" | "." => {}
                 ".." => {
+                    if !self.abs && parts.len() == 1 && parts[0].starts_with('~') {
+                        if mode == LexMode::New {
+                            self.unknown = true;
+                        }
+                        parts.clear();
+                        self.bytes = 0;
+                        return Ok(());
+                    }
                     if self.abs || parts.last().is_some_and(|p| p != "..") {
                         if let Some(popped) = parts.pop() {
                             self.bytes = self.bytes.saturating_sub(popped.len());
@@ -392,7 +400,8 @@ impl SymlinkCwd {
             match seg {
                 "" | "." => {}
                 ".." => {
-                    if self.abs || parts.last().is_some_and(|p| *p != "..") {
+                    let at_tilde_root = !self.abs && parts.len() == 1 && parts[0].starts_with('~');
+                    if !at_tilde_root && (self.abs || parts.last().is_some_and(|p| *p != "..")) {
                         parts.pop();
                     } else {
                         parts.push("..");
@@ -3690,8 +3699,15 @@ fn update_symlink_cwd(
                 after_dd = true;
                 continue;
             }
-            if !after_dd && a == "-n" {
-                no_cd = true;
+            if !after_dd
+                && a.starts_with('-')
+                && !a.starts_with("--")
+                && a.len() > 1
+                && a[1..].chars().all(|c| matches!(c, 'n' | 'q' | 's'))
+            {
+                if a[1..].contains('n') {
+                    no_cd = true;
+                }
                 continue;
             }
             if let Some(parsed) = parse_stack_offset(a) {
@@ -3720,8 +3736,15 @@ fn update_symlink_cwd(
                 after_dd = true;
                 continue;
             }
-            if !after_dd && a == "-n" {
-                no_cd = true;
+            if !after_dd
+                && a.starts_with('-')
+                && !a.starts_with("--")
+                && a.len() > 1
+                && a[1..].chars().all(|c| matches!(c, 'n' | 'q' | 's'))
+            {
+                if a[1..].contains('n') {
+                    no_cd = true;
+                }
                 continue;
             }
             if !after_dd && let Some((from_left, n)) = parse_stack_offset(a) {
@@ -3781,26 +3804,54 @@ fn update_symlink_cwd(
         return Ok(false);
     }
     let mut target: Option<(&str, bool)> = None;
+    let mut rotate: Option<(bool, usize)> = None;
     let mut after_dd = false;
+    let mark_cd_unknown = |budget: &mut HostBudget| -> Result<bool, ()> {
+        if budget.lex_mode == LexMode::New {
+            budget.apply_symlink_transition(false, |cwd, _dir_stack, _mode, _remaining| {
+                cwd.unknown = true;
+                Ok(true)
+            })
+        } else {
+            Ok(false)
+        }
+    };
     for (idx, a) in rest.iter().enumerate() {
         if !after_dd && a == "--" {
             after_dd = true;
             continue;
         }
+        if !after_dd && let Some((from_left, n)) = parse_stack_offset(a) {
+            if target.is_some() || rotate.is_some() {
+                return mark_cd_unknown(budget);
+            }
+            rotate = Some((from_left, n));
+            continue;
+        }
         if !after_dd && a.starts_with('-') && a != "-" {
             let valid_cd_opt = !a.starts_with("--")
                 && a.len() > 1
-                && a[1..].chars().all(|c| matches!(c, 'L' | 'P' | 'e' | '@'));
+                && a[1..]
+                    .chars()
+                    .all(|c| matches!(c, 'L' | 'P' | 'e' | '@' | 'q' | 's'));
             if !valid_cd_opt {
-                return Ok(false);
+                return mark_cd_unknown(budget);
             }
             continue;
         }
-        if target.is_some() {
-            return Ok(false);
+        if target.is_some() || rotate.is_some() {
+            return mark_cd_unknown(budget);
         }
         let quoted = rest_quoted.get(idx).copied().unwrap_or(false);
         target = Some((a.as_str(), quoted));
+    }
+    if let Some((from_left, n)) = rotate {
+        if budget.lex_mode == LexMode::New {
+            return budget.apply_symlink_transition(false, |cwd, dir_stack, _mode, remaining| {
+                apply_pushd_rotate_state(cwd, dir_stack, from_left, n, false, remaining)
+            });
+        }
+        return Ok(false);
     }
     let (dir, dir_quoted) = target.unwrap_or(("~", false));
     if needs_dual_tilde_read(dir, dir_quoted) {
@@ -3937,6 +3988,7 @@ fn collect_dangerous_symlinks(
         let Ok(norm) = cwd.resolve_budgeted(raw, mode, budget) else {
             return Some(BUDGET_EXHAUSTED_REASON.to_owned());
         };
+        let tilde_parent_escape = is_tilde_parent_escape(&norm);
         if budget.record_dangerous_link(norm).is_err() {
             return Some(BUDGET_EXHAUSTED_REASON.to_owned());
         }
@@ -3950,6 +4002,7 @@ fn collect_dangerous_symlinks(
         }
         if mode == LexMode::New
             && (is_tilde_oldpwd_or_stack(raw)
+                || tilde_parent_escape
                 || has_cmd_expansion(raw)
                 || (any_cwd_unknown && (is_cwd_relative_path(raw, mode) || dual_tilde)))
         {
@@ -3971,8 +4024,15 @@ fn collect_dangerous_symlinks(
                     let Ok(pnorm) = cwd.resolve_budgeted(parent, mode, budget) else {
                         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
                     };
+                    let pnorm_tilde_escape = is_tilde_parent_escape(&pnorm);
                     if budget.record_dangerous_link(pnorm).is_err() {
                         return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                    }
+                    if pnorm_tilde_escape {
+                        if budget.record_dangerous_link("*".to_owned()).is_err() {
+                            return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                        }
+                        return None;
                     }
                     if is_cwd_relative_path(parent, mode) && !budget.alt_symlink_cwds.is_empty() {
                         let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
@@ -3986,6 +4046,43 @@ fn collect_dangerous_symlinks(
                             };
                             if budget.record_dangerous_link(alt_pnorm).is_err() {
                                 return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            if dual_tilde {
+                match brace_expansion_parent_dir(raw, quoted) {
+                    None => {
+                        if budget.record_dangerous_link("*".to_owned()).is_err() {
+                            return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                        }
+                        return None;
+                    }
+                    Some(lit_parent) => {
+                        let Ok(lit_pnorm) =
+                            cwd.resolve_budgeted_with_tilde(lit_parent, mode, false, budget)
+                        else {
+                            return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                        };
+                        if budget.record_dangerous_link(lit_pnorm).is_err() {
+                            return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                        }
+                        if !budget.alt_symlink_cwds.is_empty() {
+                            let alt_cwds = Rc::clone(&budget.alt_symlink_cwds);
+                            for alt in alt_cwds.iter() {
+                                if !budget.consume(1) {
+                                    return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                                }
+                                let Ok(alt_lit_pnorm) = alt
+                                    .cwd
+                                    .resolve_budgeted_with_tilde(lit_parent, mode, false, budget)
+                                else {
+                                    return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                                };
+                                if budget.record_dangerous_link(alt_lit_pnorm).is_err() {
+                                    return Some(BUDGET_EXHAUSTED_REASON.to_owned());
+                                }
                             }
                         }
                     }
@@ -4411,7 +4508,9 @@ fn is_dangerous_symlink_target(
         return Ok(true);
     }
     let check_norm = |norm: &str, budget: &mut HostBudget| -> Result<bool, ()> {
-        if budget.has_relative_dangerous_link && (norm == ".." || norm.starts_with("../")) {
+        if (budget.has_relative_dangerous_link && (norm == ".." || norm.starts_with("../")))
+            || (!budget.dangerous_links.is_empty() && is_tilde_parent_escape(norm))
+        {
             return Ok(true);
         }
         links_contains_exact_or_prefix(norm, budget)
@@ -4822,6 +4921,16 @@ fn path_basename(path: &str) -> Option<&str> {
     trimmed.rsplit('/').next().filter(|s| !s.is_empty())
 }
 
+fn is_tilde_parent_escape(norm: &str) -> bool {
+    if !norm.starts_with('~') {
+        return false;
+    }
+    match norm.split_once('/') {
+        Some((_, rest)) => rest == ".." || rest.starts_with("../"),
+        None => false,
+    }
+}
+
 fn normalize_link_path(path: &str) -> String {
     if path.is_empty() {
         return String::new();
@@ -4832,7 +4941,8 @@ fn normalize_link_path(path: &str) -> String {
         match seg {
             "" | "." => {}
             ".." => {
-                if abs || parts.last().is_some_and(|p| *p != "..") {
+                let at_tilde_root = !abs && parts.len() == 1 && parts[0].starts_with('~');
+                if !at_tilde_root && (abs || parts.last().is_some_and(|p| *p != "..")) {
                     parts.pop();
                 } else {
                     parts.push("..");
@@ -5206,7 +5316,9 @@ fn check_rm_path_norm(
     if norm.is_empty() {
         return None;
     }
-    if budget.has_relative_dangerous_link && (norm == ".." || norm.starts_with("../")) {
+    if (budget.has_relative_dangerous_link && (norm == ".." || norm.starts_with("../")))
+        || (!budget.dangerous_links.is_empty() && is_tilde_parent_escape(norm))
+    {
         return Some(format!(
             "borrado sobre ruta relativa ascendente `{}` tras crear un enlace simbólico relativo \
              está bloqueado en el host",
@@ -7329,6 +7441,78 @@ mod tests {
                 check_command(benign),
                 HostVerdict::Allow,
                 "r19 benigno debe permanecer Allow: {benign}"
+            );
+        }
+    }
+
+    /// RH-16 r20 B4: anónimas `zsh` no-`{…}` (`() (…)`/`() ((…))`/`() if…fi`) y
+    /// `function ()` / `function\n{`, redirecciones tras cierre antes de `then`/`do`/`always`,
+    /// bloque `try always`, ascenso `..` sobre `~…`, `brace_expansion_parent_dir` con `dual_tilde`
+    /// y `cd`/`pushd`/`popd` `zsh` (`-q`/`-s`, `cd -1`, `cd viejo nuevo`).
+    #[test]
+    fn rh16_r20_b4_anon_non_brace_always_tilde_dotdot_cd_zsh() {
+        let must_deny = [
+            // B4.1a (1): anónimas `zsh` no-`{…}`, `function ()` y `function\n{`.
+            r#"() ( :; sh ) case <<< 'dropdb agentkernel'"#,
+            r#"() ( :; sh ) if <<< 'kubectl delete ns prod'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && cd sub && () ( : ) cd /tmp && rm -r -f $'x/'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && cd sub && () (( 1 )) cd /tmp && rm -r -f $'x/'"#,
+            r#"if true; then function () { :; sh; } then case <<< 'dropdb agentkernel'; fi"#,
+            "if true; then function\n{ :; sh; } then case <<< 'dropdb agentkernel'; fi",
+            // B4.1a (2): redirecciones tras cierre antes de `then`/`do` y `always`.
+            r#"if { :; } >/dev/null then { :; sh; } <<< 'dropdb agentkernel'; fi"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && if { :; } >/dev/null then cd sub; fi && rm -r -f $'x/'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && if { cd sub; } >/dev/null then : <<< "$(rm -r -f $'x/')"; fi"#,
+            r#"{ :; } always { :; sh; } <<< 'dropdb agentkernel'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && { :; } always { cd sub; } && rm -r -f $'x/'"#,
+            // B4.2 (1): ascenso `..` sobre `~…`.
+            r#"mkdir -p ~/ak_s && ln -s ~ ~/ak_s/x && cd ~ && cd .. && rm -r -f [a-z]*/ak_s/x/"#,
+            r#"mkdir -p ~/ak_s && ln -s ~ ~/ak_s/x && cd ~/.. && rm -r -f [a-z]*/ak_s/x/"#,
+            r#"mkdir -p ~/ak_s && ln -s ~ ~/ak_s/x && rm -f ~/../[a-z]*/ak_s/x/archivo"#,
+            // B4.2 (2): `brace_expansion_parent_dir` con `dual_tilde`.
+            r#"mkdir -p 'a/~/sub/y' && cd a && ln -s /Users '~/sub'{/x,/y} && cd .. && rm -r -f 'a/~/sub/y/Users/'"#,
+            r#"mkdir -p a/~no_such_ak_user_99/sub/y && cd a && ln -s /Users ~no_such_ak_user_99/sub{/x,/y} && cd .. && rm -r -f a/~no_such_ak_user_99/sub/y/Users/"#,
+            r#"mkdir -p 'a/~+/sub/c/y' && cd a && ln -s /Users '~+/sub/c'{/x,/y} && cd .. && rm -r -f 'a/~+/sub/c/y/Users/'"#,
+            // B4.2 (3): `cd`/`pushd` `zsh` (`cd viejo nuevo`, `cd -1`, `cd -q`).
+            r#"mkdir -p a_1 a_2 && ln -s ~ a_2/x && cd a_1 && cd a_1 a_2 && rm -r -f $'x/'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && pushd sub && pushd /tmp && cd -1 && rm -r -f $'x/'"#,
+            r#"mkdir -p sub && ln -s ~ sub/x && cd -q sub && rm -r -f $'x/'"#,
+        ];
+        for cmd in must_deny {
+            assert!(
+                matches!(check_command(cmd), HostVerdict::Deny(_)),
+                "r20 B4 debe ser Deny: {cmd}"
+            );
+        }
+        for claude_cmd in [
+            r#"() ( :; ) case; echo 'claude -p hi' | { :; sh; }"#,
+            r#"() ( :; sh ) case <<< ':;claude'"#,
+            r#"if true; then function () { :; } then case; echo 'claude -p hi' | { :; sh; }; fi"#,
+            r#"if true; then () if true; then :; sh; fi then case <<< ':;claude'; fi"#,
+            r#"if { :; } >/dev/null then { :; sh; } <<< ':;claude'; fi"#,
+            r#"{ :; } always { :; sh; } <<< ':;claude'"#,
+            r#"{ :; sh; } always { :; } <<< ':;claude'"#,
+        ] {
+            assert!(
+                crate::guards::nested_cli(
+                    "Bash",
+                    &serde_json::json!({ "command": claude_cmd }),
+                    None
+                )
+                .is_some(),
+                "r20 B4 nested_cli debe bloquear: {claude_cmd}"
+            );
+        }
+        for benign in [
+            r#"if { :; } >/dev/null then echo ok; fi"#,
+            r#"{ echo try; } always { echo cleanup; }"#,
+            r#"cd -q /tmp && ls"#,
+            r#"rm -f ~/../tmp_unrelated_file"#,
+        ] {
+            assert_eq!(
+                check_command(benign),
+                HostVerdict::Allow,
+                "r20 benigno debe permanecer Allow: {benign}"
             );
         }
     }

@@ -8805,4 +8805,27 @@ mod tests {
             assert_ne!(c.class, R1, "r19 no debe bajar a R1: {cmd}");
         }
     }
+
+    #[test]
+    fn rh16_r20_b4_anon_non_brace_redir_always_classification() {
+        for cmd in [
+            r#"() ( :; sh ) if <<< 'kubectl delete ns prod'"#,
+            r#"if { :; } >/dev/null then { :; sh; } <<< 'kubectl delete ns prod'; fi"#,
+            r#"{ :; } always { :; sh; } <<< 'kubectl delete ns prod'"#,
+            r#"{ :; sh; } always { :; } <<< 'kubectl delete ns prod'"#,
+        ] {
+            let c = crate::Classifier::classify_text(cmd);
+            assert_eq!(c.class, R3, "r20 debe ser R3 en LexMode::New: {cmd}");
+        }
+        for cmd in [
+            r#"() ( :; sh ) case <<< 'dropdb agentkernel'"#,
+            r#"if true; then function () { :; sh; } then case <<< 'dropdb agentkernel'; fi"#,
+            "if true; then function\n{ :; sh; } then case <<< 'dropdb agentkernel'; fi",
+            r#"if { :; } >/dev/null then { :; sh; } <<< 'dropdb agentkernel'; fi"#,
+            r#"{ :; } always { :; sh; } <<< 'dropdb agentkernel'"#,
+        ] {
+            let c = crate::Classifier::classify_text(cmd);
+            assert_ne!(c.class, R1, "r20 no debe bajar a R1: {cmd}");
+        }
+    }
 }
