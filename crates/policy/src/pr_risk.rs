@@ -643,36 +643,48 @@ fn evaluate_hunk(terraform: &TerraformConfig, state: &HunkState) -> Option<PrCon
     }
 
     // 2. Kubernetes contextual en manifiestos (`*.yaml`, `*.yml`, `*.json`).
-    // `kind: ConfigMap` solo suprime `data:` si es literal en columna 0, no eliminado (`-`),
-    // no comentado, en el mismo documento YAML (reseteado en `---`) y sin ningún otro `kind:`.
+    // Pre-escaneamos cada documento YAML (delimitado por `---`/`...`): `kind: ConfigMap` solo
+    // suprime `data:` si aparece como línea de **contexto** (`Context`, nunca `+` ni `-`),
+    // literal en columna 0, y NO aparece ningún otro `kind:` distinto en todo ese documento.
     if state.is_k8s_manifest_ext() {
         if let Some(hit) = scan_k8s_line(&state.hunk_ctx, true, false) {
             return Some(hit);
         }
-        let mut doc_is_configmap = is_literal_col0_configmap_kind(&state.hunk_ctx);
-        let mut doc_has_other_kind = extract_k8s_kinds(&state.hunk_ctx)
-            .into_iter()
-            .any(|k| k != "ConfigMap");
-        for (kind, line) in &state.all_hunk_lines {
-            let trimmed = line.trim();
-            if trimmed == "---" || trimmed.starts_with("--- ") || trimmed == "..." {
-                doc_is_configmap = false;
-                doc_has_other_kind = false;
-                continue;
+        let mut doc_start = 0usize;
+        let len = state.all_hunk_lines.len();
+        let mut is_first_doc = true;
+        while doc_start <= len {
+            let doc_end = state.all_hunk_lines[doc_start..]
+                .iter()
+                .position(|(_, l)| {
+                    let t = l.trim();
+                    t == "---" || t.starts_with("--- ") || t == "..."
+                })
+                .map_or(len, |rel| doc_start + rel);
+            let doc_slice = &state.all_hunk_lines[doc_start..doc_end];
+            let has_ctx_configmap = (is_first_doc
+                && is_literal_col0_configmap_kind(&state.hunk_ctx))
+                || doc_slice
+                    .iter()
+                    .any(|(k, l)| *k == LineKind::Context && is_literal_col0_configmap_kind(l));
+            let has_other_kind = (is_first_doc
+                && extract_k8s_kinds(&state.hunk_ctx)
+                    .into_iter()
+                    .any(|k| k != "ConfigMap"))
+                || doc_slice
+                    .iter()
+                    .any(|(_, l)| extract_k8s_kinds(l).into_iter().any(|k| k != "ConfigMap"));
+            let suppress_data = has_ctx_configmap && !has_other_kind;
+            for (_, line) in doc_slice {
+                if let Some(hit) = scan_k8s_line(line, true, suppress_data) {
+                    return Some(hit);
+                }
             }
-            if *kind != LineKind::Removed && is_literal_col0_configmap_kind(line) {
-                doc_is_configmap = true;
+            if doc_end == len {
+                break;
             }
-            if extract_k8s_kinds(line)
-                .into_iter()
-                .any(|k| k != "ConfigMap")
-            {
-                doc_has_other_kind = true;
-            }
-            let suppress_data = doc_is_configmap && !doc_has_other_kind;
-            if let Some(hit) = scan_k8s_line(line, true, suppress_data) {
-                return Some(hit);
-            }
+            doc_start = doc_end + 1;
+            is_first_doc = false;
         }
     }
 
@@ -752,15 +764,61 @@ enum TopLevelScope {
     Unsafe,
 }
 
-/// Evalúa si una línea en columna 0 (sin sangría) abre o cierra un bloque HCL de nivel superior.
-/// Exige cabecera completa con `{` en la misma línea (p. ej. `resource "aws_instance" "web" {` o
-/// `variable "x" {` / `output "x" {` / `locals {`); nunca acepta `output "ok"` sin `{` ni líneas
-/// sangradas como `  provider = aws.prod`.
+/// Cuenta `{` y `}` fuera de strings `"..."` tras eliminar comentarios HCL.
+fn hcl_brace_counts(line: &str) -> (usize, usize) {
+    let clean = strip_hcl_comments(line);
+    let bytes = clean.as_bytes();
+    let mut opens = 0usize;
+    let mut closes = 0usize;
+    let mut i = 0;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if in_str {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+        } else {
+            match bytes[i] {
+                b'"' => in_str = true,
+                b'{' => opens += 1,
+                b'}' => closes += 1,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    (opens, closes)
+}
+
+/// Detecta si una línea (incluso sangrada) abre un bloque no-seguro (`resource`, `module`,
+/// `removed`, `provider`, `terraform`, `import`) o contiene comentario de bloque `/*`.
+fn line_introduces_unsafe_hcl(line: &str) -> bool {
+    if line.contains("/*") {
+        return true;
+    }
+    let clean = strip_hcl_comments(line);
+    let tokens = tokenize_hcl(clean.trim());
+    let Some(first) = tokens.first().map(String::as_str) else {
+        return false;
+    };
+    matches!(
+        first,
+        "resource" | "module" | "removed" | "provider" | "terraform" | "import"
+    ) && tokens.get(1).is_some_and(|t| t != "=")
+}
+
+/// Evalúa si una línea en columna 0 (sin sangría) abre un bloque HCL seguro de nivel superior que
+/// **permanece abierto** al final de la línea (`opens > closes`). Un bloque que se cierra en la
+/// misma línea (p. ej. `data "aws_region" "current" {}` o `locals {}`) devuelve `Unsafe`.
 fn classify_col0_hcl_header(
     terraform: &TerraformConfig,
     line: &str,
     allow_indented: bool,
-) -> Option<TopLevelScope> {
+) -> Option<(TopLevelScope, usize)> {
     if !allow_indented && line.starts_with(|c: char| c.is_whitespace()) {
         return None;
     }
@@ -770,8 +828,10 @@ fn classify_col0_hcl_header(
         return None;
     }
     if trimmed.starts_with('}') {
-        return Some(TopLevelScope::Unsafe);
+        return Some((TopLevelScope::Unsafe, 0));
     }
+    let (opens, closes) = hcl_brace_counts(line);
+    let net_open = opens.saturating_sub(closes);
     let tokens = tokenize_hcl(trimmed);
     let first = tokens.first()?.as_str();
     match first {
@@ -780,44 +840,46 @@ fn classify_col0_hcl_header(
                 .get(1)
                 .is_some_and(|t| t.starts_with('"') && t.ends_with('"') && t.len() >= 2);
             let has_brace = tokens.get(2).is_some_and(|t| t == "{");
-            Some(if has_name && has_brace {
-                TopLevelScope::Safe
+            if has_name && has_brace && net_open > 0 {
+                Some((TopLevelScope::Safe, net_open))
             } else {
-                TopLevelScope::Unsafe
-            })
+                Some((TopLevelScope::Unsafe, 0))
+            }
         }
-        "locals" => Some(if tokens.get(1).is_some_and(|t| t == "{") {
-            TopLevelScope::Safe
-        } else {
-            TopLevelScope::Unsafe
-        }),
+        "locals" => {
+            if tokens.get(1).is_some_and(|t| t == "{") && net_open > 0 {
+                Some((TopLevelScope::Safe, net_open))
+            } else {
+                Some((TopLevelScope::Unsafe, 0))
+            }
+        }
         "resource" | "data" => {
             let Some(tf_type) = tokens
                 .get(1)
                 .and_then(|t| t.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
             else {
-                return Some(TopLevelScope::Unsafe);
+                return Some((TopLevelScope::Unsafe, 0));
             };
             let has_name = tokens
                 .get(2)
                 .is_some_and(|t| t.starts_with('"') && t.ends_with('"') && t.len() >= 2);
             let has_brace = tokens.get(3).is_some_and(|t| t == "{");
-            if !has_name || !has_brace {
-                return Some(TopLevelScope::Unsafe);
+            if !has_name || !has_brace || net_open == 0 {
+                return Some((TopLevelScope::Unsafe, 0));
             }
             let lower = tf_type.to_ascii_lowercase();
             let is_sensitive = classify_tf_type(terraform, &lower, true).is_some();
-            Some(if is_sensitive {
-                TopLevelScope::Unsafe
+            if is_sensitive {
+                Some((TopLevelScope::Unsafe, 0))
             } else {
-                TopLevelScope::Safe
-            })
+                Some((TopLevelScope::Safe, net_open))
+            }
         }
         "provider" | "removed" | "terraform" | "module" | "import" => {
             if tokens.get(1).is_some_and(|t| t == "=") {
                 None
             } else {
-                Some(TopLevelScope::Unsafe)
+                Some((TopLevelScope::Unsafe, 0))
             }
         }
         _ => None,
@@ -825,26 +887,41 @@ fn classify_col0_hcl_header(
 }
 
 /// Comprueba que **toda** línea modificada (`Added`/`Removed`) de un hunk `.tf` caiga dentro de un
-/// bloque de nivel superior seguro y completamente identificado (por `@@ ... @@ <ctx>` o por una
-/// línea de **contexto** en columna 0 anterior al cambio en el mismo hunk). Una línea `+` o `-`
-/// nunca puede establecer `scope = Safe` (impide inyectar `+locals {` dentro de un heredoc).
+/// bloque de nivel superior seguro y abierto (llevando profundidad de `{`/`}`): nunca permite que
+/// una línea `+`/`-` abra `Safe`, ni que un bloque cerrado en la misma línea (`data ... {}`) deje
+/// `Safe` abierto, ni ignora `}` o `resource`/`module` sangrados.
 fn all_tf_changes_in_safe_scope(
     terraform: &TerraformConfig,
     hunk_ctx: &str,
     lines: &[(LineKind, String)],
 ) -> bool {
-    let mut scope =
-        classify_col0_hcl_header(terraform, hunk_ctx, true).unwrap_or(TopLevelScope::Unsafe);
+    let (mut scope, mut depth) =
+        classify_col0_hcl_header(terraform, hunk_ctx, true).unwrap_or((TopLevelScope::Unsafe, 0));
     for (kind, line) in lines {
-        if let Some(next_scope) = classify_col0_hcl_header(terraform, line, false) {
-            if *kind == LineKind::Context {
-                scope = next_scope;
-            } else if next_scope == TopLevelScope::Unsafe {
-                scope = TopLevelScope::Unsafe;
-            }
+        if *kind == LineKind::Context
+            && depth == 0
+            && let Some((next_scope, next_depth)) = classify_col0_hcl_header(terraform, line, false)
+        {
+            scope = next_scope;
+            depth = next_depth;
+            continue;
+        }
+        if line_introduces_unsafe_hcl(line) {
+            scope = TopLevelScope::Unsafe;
+            depth = 0;
         }
         if *kind != LineKind::Context && scope != TopLevelScope::Safe {
             return false;
+        }
+        if scope == TopLevelScope::Safe {
+            let (opens, closes) = hcl_brace_counts(line);
+            let after_open = depth.saturating_add(opens);
+            if closes >= after_open {
+                depth = 0;
+                scope = TopLevelScope::Unsafe;
+            } else {
+                depth = after_open - closes;
+            }
         }
     }
     true
@@ -1036,10 +1113,8 @@ fn scan_k8s_line(
         ));
     }
 
-    let trimmed = line.trim();
-    let without_dash = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim_start();
-    if starts_with_yaml_or_json_key(
-        without_dash,
+    if contains_k8s_key(
+        line,
         &["roleRef", "subjects", "apiGroups", "nonResourceURLs"],
     ) {
         return Some(PrContentRisk::new(
@@ -1048,7 +1123,7 @@ fn scan_k8s_line(
             "pr_diff_k8s_rbac",
         ));
     }
-    if starts_with_yaml_or_json_key(without_dash, &["stringData", "binaryData"]) {
+    if contains_k8s_key(line, &["stringData", "binaryData"]) {
         return Some(PrContentRisk::new(
             RiskClass::R3,
             RiskReason::Secrets,
@@ -1056,14 +1131,14 @@ fn scan_k8s_line(
         ));
     }
     if is_manifest_ext {
-        if starts_with_yaml_or_json_key(without_dash, &["rules", "verbs", "resources"]) {
+        if contains_k8s_key(line, &["rules", "verbs", "resources"]) {
             return Some(PrContentRisk::new(
                 RiskClass::R3,
                 RiskReason::Iam,
                 "pr_diff_k8s_rbac",
             ));
         }
-        if !has_explicit_configmap && starts_with_yaml_or_json_key(without_dash, &["data"]) {
+        if !has_explicit_configmap && contains_k8s_key(line, &["data"]) {
             return Some(PrContentRisk::new(
                 RiskClass::R3,
                 RiskReason::Secrets,
@@ -1074,19 +1149,47 @@ fn scan_k8s_line(
     None
 }
 
-fn starts_with_yaml_or_json_key(s: &str, keys: &[&str]) -> bool {
-    for &key in keys {
-        if let Some(rest) = s.strip_prefix(key)
-            && rest.starts_with(':')
-        {
-            return true;
+/// Busca cualquiera de `keys` como clave YAML/JSON en **cualquier posición** de la línea
+/// (soportando sin comillas, `'key'`, `"key"`, y espacio/tab horizontal opcional antes de `:`),
+/// operando 100% sobre `&[u8]` (O(N) y UTF-8 seguro).
+fn contains_k8s_key(line: &str, keys: &[&str]) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        for &key in keys {
+            let kb = key.as_bytes();
+            // Caso 1: `"key"` o `'key'` seguido de espacio/tab opcional y `:`.
+            if (rest.starts_with(b"\"") || rest.starts_with(b"'"))
+                && rest.len() > kb.len() + 1
+                && &rest[1..1 + kb.len()] == kb
+                && rest[1 + kb.len()] == rest[0]
+            {
+                let mut j = i + 2 + kb.len();
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b':') {
+                    return true;
+                }
+            }
+            // Caso 2: `key` sin comillas en frontera izquierda válida, seguido de espacio/tab
+            // opcional y `:`.
+            if rest.starts_with(kb) {
+                let boundary_ok =
+                    i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'-' | b'{' | b',' | b'[');
+                if boundary_ok {
+                    let mut j = i + kb.len();
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b':') {
+                        return true;
+                    }
+                }
+            }
         }
-        if let Some(rest) = s.strip_prefix('"').and_then(|r| r.strip_prefix(key))
-            && let Some(after_quote) = rest.strip_prefix('"')
-            && after_quote.trim_start().starts_with(':')
-        {
-            return true;
-        }
+        i += 1;
     }
     false
 }
@@ -1095,10 +1198,14 @@ fn starts_with_yaml_or_json_key(s: &str, keys: &[&str]) -> bool {
 /// `kind: "ConfigMap"` / `kind: 'ConfigMap'`), sin sangría, sin comentarios previos ni texto
 /// extra; impide falsificar `ConfigMap` dentro de comentarios o strings.
 fn is_literal_col0_configmap_kind(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("kind:") else {
+    let Some(rest) = line.strip_prefix("kind") else {
         return false;
     };
-    let val = rest
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let Some(after_colon) = rest.strip_prefix(':') else {
+        return false;
+    };
+    let val = after_colon
         .split('#')
         .next()
         .unwrap_or("")
@@ -1107,9 +1214,9 @@ fn is_literal_col0_configmap_kind(line: &str) -> bool {
     val == "ConfigMap"
 }
 
-/// Devuelve **todos** los valores de `kind:` / `"kind":` / `'kind':` presentes en la línea,
-/// operando 100% sobre `&[u8]` (sin panic en UTF-8 multibyte y sin detenerse en el primer `kind`,
-/// p. ej. `labels: {"kind":"app"}, "kind":"Secret"`).
+/// Devuelve **todos** los valores de `kind:` / `kind :` / `"kind":` / `'kind':` presentes en la
+/// línea, operando 100% sobre `&[u8]` (sin panic en UTF-8 multibyte y sin detenerse en el primer
+/// `kind`, p. ej. `labels: {"kind":"app"}, "kind":"Secret"`).
 fn extract_k8s_kinds(line: &str) -> Vec<&str> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
@@ -1118,7 +1225,7 @@ fn extract_k8s_kinds(line: &str) -> Vec<&str> {
         let rest = &bytes[i..];
         let after_colon_offset = if rest.starts_with(b"\"kind\"") || rest.starts_with(b"'kind'") {
             let mut j = i + 6;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                 j += 1;
             }
             if bytes.get(j) == Some(&b':') {
@@ -1126,10 +1233,22 @@ fn extract_k8s_kinds(line: &str) -> Vec<&str> {
             } else {
                 None
             }
-        } else if rest.starts_with(b"kind:") {
+        } else if rest.starts_with(b"kind") {
             let boundary_ok =
                 i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'-' | b'{' | b',' | b'[');
-            if boundary_ok { Some(i + 5) } else { None }
+            if boundary_ok {
+                let mut j = i + 4;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b':') {
+                    Some(j + 1)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1159,11 +1278,10 @@ fn extract_k8s_kinds(line: &str) -> Vec<&str> {
 }
 
 /// Limpia comentarios SQL (`/* /* ... */ */` anidados y `-- ...`), identificadores `"..."` (con
-/// `""`), dollar-quoting (`$$...$$` y `$tag$...$tag$`, sin tragar el resto del hunk si falta el
-/// cierre porque el bloque abrió antes del hunk), literales `E'...'` (con `\'`/`\\`) y `'...'`
-/// (con `''`). En archivos que no son `.sql`, nunca trunca por `#` ni `//` (evita romper
-/// `r#"..."#` y URLs `postgres://...`) ni vacía `'...'` (evita romper `&'static str`).
-fn sanitize_sql(input: &str, is_sql_file: bool) -> String {
+/// `""`), y trata `$$` / `$tag$` como separadores (conservando el interior para escanear SQL
+/// dentro de bloques `DO $$ ... $$` y funciones PL/pgSQL en estricto `O(N)`). Opcionalmente
+/// vacía literales `E'...'` y `'...'` (`strip_single_quotes`).
+fn sanitize_sql_file(input: &str, strip_single_quotes: bool) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -1186,7 +1304,7 @@ fn sanitize_sql(input: &str, is_sql_file: bool) -> String {
             out.push(b' ');
             continue;
         }
-        // 2. Comentario de línea SQL `-- ...` (nunca truncar por `#` ni `//` en código fuente).
+        // 2. Comentario de línea SQL `-- ...`.
         if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
@@ -1194,44 +1312,34 @@ fn sanitize_sql(input: &str, is_sql_file: bool) -> String {
             out.push(b' ');
             continue;
         }
-        // 3. En archivos `.sql`: identificadores `"..."`, dollar-quoting, `E'...'` y `'...'`.
-        if is_sql_file {
-            if bytes[i] == b'"' {
-                out.extend_from_slice(b" _id ");
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'"' {
-                        if bytes.get(i + 1) == Some(&b'"') {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
+        // 3. Identificadores con comillas dobles `"..."` (con escape `""`).
+        if bytes[i] == b'"' {
+            out.extend_from_slice(b" _id ");
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        i += 2;
+                        continue;
                     }
                     i += 1;
+                    break;
                 }
-                continue;
+                i += 1;
             }
-            if bytes[i] == b'$'
-                && let Some(tag_end) = parse_dollar_tag(bytes, i)
-            {
-                let tag = &bytes[i..=tag_end];
-                let mut scan = tag_end + 1;
-                let mut close_end = None;
-                while scan + tag.len() <= bytes.len() {
-                    if &bytes[scan..scan + tag.len()] == tag {
-                        close_end = Some(scan + tag.len());
-                        break;
-                    }
-                    scan += 1;
-                }
-                // Si el `$tag$` tiene cierre en el hunk, se vacía el literal completo; si NO
-                // tiene cierre (p. ej. cierra un `$body$` abierto antes del hunk), solo se salta
-                // la etiqueta sin tragarse las sentencias posteriores.
-                i = close_end.unwrap_or(tag_end + 1);
-                out.push(b' ');
-                continue;
-            }
+            continue;
+        }
+        // 4. `$$` y `$tag$` tratados como separadores en O(N) (sin vaciar el interior ni
+        //    re-escanear hasta EOF).
+        if bytes[i] == b'$'
+            && let Some(tag_end) = parse_dollar_tag(bytes, i)
+        {
+            out.push(b' ');
+            i = tag_end + 1;
+            continue;
+        }
+        // 5. Literales `E'...'` y `'...'` (cuando `strip_single_quotes`).
+        if strip_single_quotes {
             if matches!(bytes[i], b'E' | b'e')
                 && bytes.get(i + 1) == Some(&b'\'')
                 && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
@@ -1278,6 +1386,24 @@ fn sanitize_sql(input: &str, is_sql_file: bool) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
+/// Prepara texto de código fuente no-`.sql` reemplazando secuencias escapadas `\n`, `\r`, `\t`
+/// por espacios sin truncar nunca por `--`, `/*`, `//`, `#` ni `'`.
+fn unescape_non_sql_whitespace(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'n' | b'r' | b't') {
+            out.push(b' ');
+            i += 2;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
 /// Si `bytes[start..]` comienza con `$$` o `$tag$` (`tag` = `[A-Za-z_][A-Za-z0-9_]*`), devuelve el
 /// índice del `$` de cierre.
 fn parse_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
@@ -1307,7 +1433,26 @@ fn parse_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
 
 /// Detecta SQL destructivo o de permisos (IAM) sobre el stream de líneas agregadas de un hunk.
 fn scan_sql_stream(raw: &str, is_sql_file: bool) -> Option<PrContentRisk> {
-    let clean = sanitize_sql(raw, is_sql_file);
+    if is_sql_file {
+        let clean = sanitize_sql_file(raw, true);
+        if let Some(hit) = scan_sql_statements(&clean) {
+            return Some(hit);
+        }
+        // Si el SQL usa dollar-quoting (`$$`/`$tag$`), un apóstrofo dentro de `$$don't$$` podría
+        // haber abierto un `'...'` en el primer pase: un segundo pase O(N) sin vaciar `'...'`
+        // garantiza detectar `SELECT $$don't$$; DROP TABLE users;` sin falsos positivos en SQL sin `$`.
+        if raw.contains('$') {
+            let clean_no_sq = sanitize_sql_file(raw, false);
+            return scan_sql_statements(&clean_no_sq);
+        }
+        None
+    } else {
+        let expanded = unescape_non_sql_whitespace(raw);
+        scan_sql_statements(&expanded)
+    }
+}
+
+fn scan_sql_statements(clean: &str) -> Option<PrContentRisk> {
     for stmt in clean.split(';') {
         let tokens = tokenize_sql(stmt);
         if tokens.is_empty() {
@@ -1866,6 +2011,176 @@ diff --git a/infra/s.tf.json b/infra/s.tf.json
                 "url_before_sql",
                 "src/db.rs",
                 "+connect(\"postgres://localhost/prod\"); db.exec(\"DROP TABLE users;\");",
+            ),
+        ] {
+            let n = body.lines().count();
+            let diff = format!(
+                "diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -0,0 +1,{n} @@\n{body}\n"
+            );
+            let c = classify_pr_content(&tf, Some(&[file.into()]), Some(&diff));
+            assert_eq!(
+                (c.class, c.reason),
+                (RiskClass::R3, RiskReason::DataDestruction),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn carbon_r4_evasion_vectors_and_dollar_tag_linearity() {
+        let tf = tf_config();
+
+        // 1. Linealidad O(N) con 20k tags `$t0$$t1$...` en `.sql`.
+        let tags: String = (0..20_000).map(|i| format!("$t{i}$")).collect();
+        let dollar_diff = format!(
+            "diff --git a/migrations/01.sql b/migrations/01.sql\n--- a/migrations/01.sql\n+++ b/migrations/01.sql\n@@ -0,0 +1 @@\n+{tags}\n"
+        );
+        let t0 = std::time::Instant::now();
+        let c = classify_pr_content(&tf, Some(&["migrations/01.sql".into()]), Some(&dollar_diff));
+        let elapsed = t0.elapsed();
+        assert_eq!(c.class, RiskClass::R1);
+        #[cfg(not(debug_assertions))]
+        assert!(
+            elapsed.as_millis() < 50,
+            "20k dollar tags took {elapsed:?} in --release"
+        );
+        #[cfg(debug_assertions)]
+        assert!(
+            elapsed.as_millis() < 2_000,
+            "20k dollar tags took {elapsed:?} in debug"
+        );
+
+        // 2. K8s: `+kind: ConfigMap` (Added) no suprime `data:`, otro `kind:` en el mismo doc,
+        // espacio antes de `:`, comillas simples y claves en mitad de línea.
+        for (name, file, diff, expected_reason) in [
+            (
+                "added_configmap_mid_hunk",
+                "k8s/s.yaml",
+                "diff --git a/k8s/s.yaml b/k8s/s.yaml\n--- a/k8s/s.yaml\n+++ b/k8s/s.yaml\n@@ -8,2 +8,3 @@\n data:\n+kind: ConfigMap\n   tok: c2VjcmV0\n",
+                RiskReason::Secrets,
+            ),
+            (
+                "added_configmap_with_sealed_secret",
+                "k8s/s.yaml",
+                "diff --git a/k8s/s.yaml b/k8s/s.yaml\n--- a/k8s/s.yaml\n+++ b/k8s/s.yaml\n@@ -1,3 +1,4 @@\n+kind: ConfigMap\n data:\n   tok: c2VjcmV0\n kind: SealedSecret\n",
+                RiskReason::Secrets,
+            ),
+            (
+                "kind_space_before_colon",
+                "k8s/s.yaml",
+                "diff --git a/k8s/s.yaml b/k8s/s.yaml\n--- a/k8s/s.yaml\n+++ b/k8s/s.yaml\n@@ -0,0 +1 @@\n+kind : Secret\n",
+                RiskReason::Secrets,
+            ),
+            (
+                "single_quoted_data_key",
+                "k8s/s.yaml",
+                "diff --git a/k8s/s.yaml b/k8s/s.yaml\n--- a/k8s/s.yaml\n+++ b/k8s/s.yaml\n@@ -0,0 +1 @@\n+'data':\n",
+                RiskReason::Secrets,
+            ),
+            (
+                "single_quoted_stringdata_key",
+                "k8s/s.yaml",
+                "diff --git a/k8s/s.yaml b/k8s/s.yaml\n--- a/k8s/s.yaml\n+++ b/k8s/s.yaml\n@@ -0,0 +1 @@\n+'stringData':\n",
+                RiskReason::Secrets,
+            ),
+            (
+                "data_space_before_colon",
+                "k8s/s.yaml",
+                "diff --git a/k8s/s.yaml b/k8s/s.yaml\n--- a/k8s/s.yaml\n+++ b/k8s/s.yaml\n@@ -0,0 +1 @@\n+data :\n",
+                RiskReason::Secrets,
+            ),
+            (
+                "inline_rbac_flow_map",
+                "k8s/r.yaml",
+                "diff --git a/k8s/r.yaml b/k8s/r.yaml\n--- a/k8s/r.yaml\n+++ b/k8s/r.yaml\n@@ -0,0 +1 @@\n+  - { apiGroups: [\"*\"], resources: [\"secrets\"], verbs: [\"*\"] }\n",
+                RiskReason::Iam,
+            ),
+            (
+                "json_midline_data_key",
+                "k8s/secret.json",
+                "diff --git a/k8s/secret.json b/k8s/secret.json\n--- a/k8s/secret.json\n+++ b/k8s/secret.json\n@@ -0,0 +1 @@\n+  \"type\": \"Opaque\", \"data\": {\"k\": \"c2VjcmV0\"}\n",
+                RiskReason::Secrets,
+            ),
+        ] {
+            let c = classify_pr_content(&tf, Some(&[file.into()]), Some(diff));
+            assert_eq!(
+                (c.class, c.reason),
+                (RiskClass::R3, expected_reason),
+                "{name}"
+            );
+        }
+
+        // 3. Terraform `.tf`: bloque cerrado en una línea en `@@ ... @@`, cierre `  }` y
+        // `  resource` sangrado.
+        let tf_closed_data = "\
+diff --git a/infra/iam.tf b/infra/iam.tf
+--- a/infra/iam.tf
++++ b/infra/iam.tf
+@@ -7,2 +7,2 @@ data \"aws_region\" \"current\" {}
+-  Action = \"s3:GetObject\"
++  Action = \"*\"
+ }
+";
+        let c = classify_pr_content(&tf, Some(&["infra/iam.tf".into()]), Some(tf_closed_data));
+        assert_eq!(
+            (c.class, c.detail),
+            (RiskClass::R3, "pr_diff_terraform_unscoped_edit")
+        );
+
+        let tf_comment_res = "\
+diff --git a/infra/iam.tf b/infra/iam.tf
+--- a/infra/iam.tf
++++ b/infra/iam.tf
+@@ -7,3 +7,3 @@ data \"aws_region\" \"current\" {}
+ /* prod */ resource \"aws_iam_role_policy\" \"p\" {
+-  Action = \"s3:GetObject\"
++  Action = \"*\"
+ }
+";
+        let c = classify_pr_content(&tf, Some(&["infra/iam.tf".into()]), Some(tf_comment_res));
+        assert_eq!(c.class, RiskClass::R3);
+
+        let tf_indented_close = "\
+diff --git a/infra/iam.tf b/infra/iam.tf
+--- a/infra/iam.tf
++++ b/infra/iam.tf
+@@ -1,4 +1,4 @@ variable \"x\" {
+   default = \"a\"
+   }
+   resource \"aws_iam_role_policy\" \"p\" {
+-  action = \"read\"
++  action = \"*\"
+";
+        let c = classify_pr_content(&tf, Some(&["infra/iam.tf".into()]), Some(tf_indented_close));
+        assert_eq!(c.class, RiskClass::R3);
+
+        // 4. SQL: `DO $$ ... $$`, `$body$` con otro `$body$` después, y no-`.sql` con `--`,
+        // `retries--` y `"/*"`.
+        for (name, file, body) in [
+            (
+                "do_dollar_drop",
+                "migrations/01.sql",
+                "+DO $$ BEGIN DROP TABLE users; END $$;",
+            ),
+            (
+                "closing_body_then_new_body",
+                "migrations/01.sql",
+                "+$body$ LANGUAGE plpgsql;\n+DROP\n+  TABLE users;\n+CREATE FUNCTION f() AS $body$ SELECT 1; $body$;",
+            ),
+            (
+                "rust_escaped_newline_comment",
+                "src/db.rs",
+                "+sqlx::query(\"-- hdr\\nDROP TABLE users;\");",
+            ),
+            (
+                "rust_decrement_before_sql",
+                "src/db.rs",
+                "+retries--; db.exec(\"DROP TABLE users;\");",
+            ),
+            (
+                "rust_slash_star_string_before_sql",
+                "src/db.rs",
+                "+let pat = \"/*\"; db.exec(\"DROP TABLE users;\");",
             ),
         ] {
             let n = body.lines().count();

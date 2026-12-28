@@ -459,11 +459,15 @@ const PREFIX_RULES: &[PrefixRule] = &[
 const MAX_URL_SCHEME_LEN: usize = 32;
 
 /// Estado lineal compartido durante un pase de [`find_secret`] para evitar re-escaneos `O(N^2)`
-/// sobre tramos repetidos (p. ej. `"-eyJ".repeat(...)` o `"&secret=abc".repeat(...)`).
+/// sobre tramos repetidos (p. ej. `"-eyJ".repeat(...)`, `"-eyJ"...eyJ...` o `"&secret=abc"...`).
 #[derive(Default)]
 struct ScanCache {
-    /// Fin del último tramo contiguo `is_b64url` ya medido.
+    /// Fin del último tramo contiguo `is_b64url` ya medido (1.er segmento JWT).
     b64_end: usize,
+    /// Caché del 2.º segmento JWT asociado a `jwt_seg2_at` (todos los `-eyJ` del 1.er segmento
+    /// comparten el mismo `second_at`).
+    jwt_seg2_at: usize,
+    jwt_seg2_end: usize,
     /// Fin del último tramo contiguo de valor (`password=`/`secret=`) ya inspeccionado.
     val_end: usize,
     val_has_digit: bool,
@@ -566,10 +570,18 @@ fn structured_at(bytes: &[u8], start: usize, cache: &mut ScanCache) -> Option<Se
                 .get(second_at..)
                 .is_some_and(|s| s.starts_with(b"eyJ"))
         {
-            let second = run_len(bytes, second_at, is_b64url);
-            let third_at = second_at + second + 1;
+            let second_end = if second_at == cache.jwt_seg2_at {
+                cache.jwt_seg2_end
+            } else {
+                let end = second_at + run_len(bytes, second_at, is_b64url);
+                cache.jwt_seg2_at = second_at;
+                cache.jwt_seg2_end = end;
+                end
+            };
+            let second = second_end - second_at;
+            let third_at = second_end + 1;
             if second >= 10
-                && bytes.get(second_at + second) == Some(&b'.')
+                && bytes.get(second_end) == Some(&b'.')
                 && has_run_at_least(bytes, third_at, 10, is_b64url)
             {
                 return Some(SecretRule::Jwt);
@@ -836,6 +848,18 @@ mod tests {
         let cases: &[(&str, String)] = &[
             ("a+_2m", "a+".repeat(1_000_000)),
             ("-eyJ_2m", "-eyJ".repeat(500_000)),
+            (
+                "-eyJ_seg2_1.7m",
+                format!("{}.eyJ{}", "-eyJ".repeat(120_000), "a".repeat(1_200_000)),
+            ),
+            (
+                "-eyJ_seg3_1.4m",
+                format!(
+                    "{}.eyJ{}.short",
+                    "-eyJ".repeat(100_000),
+                    "a".repeat(1_000_000)
+                ),
+            ),
             ("&secret=abc_2m", "&secret=abc".repeat(180_000)),
             ("://_2m", "://".repeat(500_000)),
             ("a_2m", "a".repeat(2_000_000)),
