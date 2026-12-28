@@ -1,19 +1,27 @@
 # ============================================================================
 # BORRADOR · PENDIENTE DE REVISIÓN HUMANA (invariante 7, CODEOWNERS)
-# Lo propuso el agente de E8-S5 (ADR-0052).
+# Actualizado por RH-17 (D14, ADR-0052).
 # ============================================================================
 #
-# Rutas que exigen revisión humana antes de un merge autónomo, por repo. Cedar no compara
-# patrones contra una lista de archivos, así que el worker lo calcula con la lista de archivos
-# del PR que da la forja (nunca el workspace del agente) y pasa a `merge.cedar` el booleano
-# `context.human_review`. Un PR con más archivos de los que se pueden listar cuenta como que
-# toca rutas marcadas (falla hacia más estricto).
+# Reglas de merge autónomo por repo:
+#   - `human_review`: patrones de rutas que exigen aprobación humana explícita antes de mergear.
+#     Cedar no compara globs contra una lista de archivos, así que el worker lo calcula con la
+#     lista de archivos del PR que da la forja (nunca el workspace del agente) y pasa a
+#     `merge.cedar` el booleano `context.human_review`. Si los archivos se truncan o el diff no
+#     se puede leer completo, el worker falla cerrado a R3.
+#   - `allowed_base_branches`: ramas base exactas permitidas para mergear en cada repo (sin
+#     comodines). Si un repo no está declarado o la lista está vacía, todo PR se rechaza
+#     (`disallowed_base_branch`, falla cerrado).
+#   - `approvers`: identidades humanas (logins de GitHub) habilitadas para aprobar PRs que tocan
+#     rutas `human_review`. Suma `[default].approvers` y `[[repo]].approvers`. Vacío = nadie
+#     puede aprobar (falla cerrado; nunca basta "cualquiera que no sea el agente").
 #
 # Patrones: relativos a la raíz del repo, separados por `/`. `**` es cualquier cantidad de
 # segmentos (también ninguno), `*` cualquier texto dentro de un segmento. `dir/**` cubre todo
 # lo que está debajo de `dir`.
 #
-# `default` aplica a todo repo; cada `[[repo]]` suma sus rutas.
+# D14: EL MERGE AUTÓNOMO QUEDA APAGADO POR DEFECTO (sin `[[repo]]` activos ni aprobadores)
+# hasta que un humano habilite explícitamente cada repo por PR revisado.
 
 [default]
 human_review = [
@@ -27,7 +35,14 @@ human_review = [
     # GitHub lee CODEOWNERS de la raíz, de `.github/` y de `docs/` (QA de E8-S5).
     "**/CODEOWNERS",
 ]
+# Lista vacía por defecto (falla cerrado): declarar logins humanos reales al encender D14.
+approvers = []
 
-[[repo]]
-name = "acme/api"
-human_review = ["infra/**", "deploy/**"]
+# Plantilla para encender un repo por PR revisado (junto con `permit` en `policies/merge.cedar`
+# y la credencial dedicada `github-merge` en `policies/credentials.toml` y `credentials.cedar`):
+#
+# [[repo]]
+# name = "dueño/repo"
+# allowed_base_branches = ["main"]
+# approvers = ["login-humano"]
+# human_review = ["infra/**", "deploy/**"]

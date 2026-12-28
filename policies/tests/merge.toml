@@ -1,31 +1,34 @@
 # ============================================================================
 # BORRADOR · PENDIENTE DE REVISIÓN HUMANA (invariante 7, CODEOWNERS)
-# Fixtures de la política de merge de E8-S5 (ADR-0052). Corren en
+# Fixtures de la política de merge de E8-S5 / RH-17 (D14, ADR-0052). Corren en
 # `crates/policy/tests/pdp.rs` contra `policies/merge.cedar`.
+# D14: el merge autónomo está APAGADO por defecto (ningún repo permitido).
 # ============================================================================
 
 [[merge]]
-name = "dev mergea solo en acme/api sin rutas marcadas"
+name = "D14: dev en acme/api queda denegado por defecto (no_permit)"
 role = "dev"
 env = "dev"
 repo = "acme/api"
 risk = "R1"
 human_review = false
 human_approved = false
-expect = "allow"
+expect = "deny"
+reason = "no_permit"
 
 [[merge]]
-name = "también en prod: la política es por repo, no por entorno"
+name = "D14: sre en prod en acme/api queda denegado por defecto (no_permit)"
 role = "sre"
 env = "prod"
 repo = "acme/api"
 risk = "R2"
 human_review = false
 human_approved = false
-expect = "allow"
+expect = "deny"
+reason = "no_permit"
 
 [[merge]]
-name = "rutas human_review sin aprobación humana: espera revisión"
+name = "rutas human_review sin aprobación humana: exige revisión"
 role = "dev"
 env = "dev"
 repo = "acme/api"
@@ -36,17 +39,18 @@ expect = "deny"
 reason = "human_review_required"
 
 [[merge]]
-name = "rutas human_review con aprobación humana en la forja"
+name = "D14: rutas human_review con aprobación humana sigue denegado sin permit"
 role = "dev"
 env = "dev"
 repo = "acme/api"
 risk = "R1"
 human_review = true
 human_approved = true
-expect = "allow"
+expect = "deny"
+reason = "no_permit"
 
 [[merge]]
-name = "un issue R3 nunca se mergea solo"
+name = "un issue o PR R3 nunca se mergea solo"
 role = "dev"
 env = "dev"
 repo = "acme/api"
@@ -56,10 +60,10 @@ human_approved = true
 expect = "approval_required"
 
 [[merge]]
-name = "repo no listado"
+name = "D14: repo real no listado queda denegado"
 role = "dev"
 env = "dev"
-repo = "acme/infra"
+repo = "limceron-lang/limceron"
 risk = "R1"
 human_review = false
 human_approved = false
